@@ -13,8 +13,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .settings import SettingsManager
 from ..agent.tools import AgentContext
-from ..agent.runner import AgentRunner, get_agent_system_prompt
+from ..agent.runner import AgentRunner, _strip_xml_tool_calls_clean, get_agent_system_prompt
 from ..agent.tool_specs import get_native_tool_schemas
+from .agent_loop import append_tool_turn_messages, execute_tool_batch
 from .providers import stream_chat_completion
 
 
@@ -54,15 +55,16 @@ class SessionRuntime:
         )
 
     def _subagent_target(self) -> Tuple[str, str]:
-        """Resolve (provider, model) for subagents from settings.subagent_model or current model."""
+        """Resolve (provider, model) for subagents from settings.subagent_model/subagent_provider."""
         raw = str(self.settings.config.get("subagent_model") or "").strip()
+        sub_prov = str(self.settings.config.get("subagent_provider") or "").strip()
         if raw:
             if ":" in raw:
                 p, m = raw.split(":", 1)
                 if p.strip() and m.strip():
                     return p.strip(), m.strip()
-            return self.current_provider, raw
-        return self.current_provider, self.current_model_id
+            return (sub_prov or self.current_provider), raw
+        return (sub_prov or self.current_provider), self.current_model_id
 
     def run_turn(
         self,
@@ -73,11 +75,14 @@ class SessionRuntime:
         on_tool_finish: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         on_tool_stream: Optional[Callable[[str, str, int, str], None]] = None,
         on_subagent_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_shot_captured: Optional[Callable[[Dict[str, Any]], None]] = None,
         max_steps: int = 15,
         images: Optional[List[str]] = None,
     ) -> str:
         """Run a full autonomous agent turn for the given prompt."""
         self.abort_requested = False
+        if self.agent_runner is not None:
+            self.agent_runner.on_shot_captured = on_shot_captured
 
         saved_paths: List[str] = []
         preview_urls: List[str] = []
@@ -111,6 +116,14 @@ class SessionRuntime:
 
         gen_params = self.settings.config.get("generation", {})
         final_answer = ""
+        if not hasattr(self, "_session_start_hook_ctx"):
+            self._session_start_hook_ctx = ""
+            try:
+                from .custom_extensions import run_session_start_hooks
+                self._session_start_hook_ctx = run_session_start_hooks(self.workdir)
+            except Exception:
+                self._session_start_hook_ctx = ""
+        stop_nudged = False
 
         for step in range(max_steps):
             if self.abort_requested:
@@ -121,11 +134,19 @@ class SessionRuntime:
                 isinstance(m, dict) and bool(m.get("images"))
                 for m in self.messages
             )
+            try:
+                from .rules import extract_candidate_paths
+                _active_paths = extract_candidate_paths(self.messages, workdir=self.workdir)
+            except Exception:
+                _active_paths = None
             sys_prompt = get_agent_system_prompt(
                 self.workdir,
                 mode=self.mode,
                 vision=not has_attached_images,
+                active_paths=_active_paths,
             )
+            if self._session_start_hook_ctx:
+                sys_prompt += f"\n\n[SESSION START HOOK CONTEXT]\n{self._session_start_hook_ctx}"
             if has_attached_images:
                 sys_prompt += (
                     "\n\nIMAGE INPUT INSTRUCTION:\n"
@@ -207,6 +228,7 @@ class SessionRuntime:
                         on_token(joined[_emitted_prose_len:safe_end])
                         _emitted_prose_len = safe_end
 
+            step_usage: Dict[str, Any] = {}
             try:
                 if self.current_provider == "local_gguf":
                     from .engine import SimpleGGUFLoader
@@ -229,8 +251,37 @@ class SessionRuntime:
                         tools=native_tools,
                         on_token=_step_token,
                         on_thinking=on_thinking,
+                        on_usage=step_usage.update,
                         is_aborted=lambda: self.abort_requested,
                     )
+                    from .providers import is_retryable_api_error_text, parse_fallback_model
+                    fb = parse_fallback_model(
+                        str(self.settings.config.get("fallback_model") or ""), self.current_provider
+                    )
+                    if (
+                        fb
+                        and fb != (self.current_provider, self.current_model_id)
+                        and not self.abort_requested
+                        and is_retryable_api_error_text(resp)
+                    ):
+                        step_chunks.clear()
+                        step_usage.clear()
+                        _emitted_prose_len = 0
+                        _in_tool_tag = False
+                        if on_token:
+                            on_token(f"\n[Fallback] Primary model failed — retrying with {fb[0]}:{fb[1]}\n")
+                        resp, think = stream_chat_completion(
+                            provider_id=fb[0],
+                            model_id=fb[1],
+                            messages=payload_messages,
+                            api_key=self.settings.get_api_key(fb[0]) or "",
+                            generation_params=gen_params,
+                            tools=native_tools if fb[0] not in ("local_gguf", "localllmapi") else None,
+                            on_token=_step_token,
+                            on_thinking=on_thinking,
+                            on_usage=step_usage.update,
+                            is_aborted=lambda: self.abort_requested,
+                        )
             except Exception as e:
                 err_msg = f"Error during model completion: {e}"
                 if on_token:
@@ -245,38 +296,53 @@ class SessionRuntime:
                 full_resp = resp
             else:
                 full_resp = streamed_text or resp or ""
-            self.messages.append({"role": "assistant", "content": full_resp})
             self.transcript.append({"kind": "assistant", "text": full_resp})
             final_answer = full_resp
 
             # Check if assistant invoked tools (XML or synthesized native tool_calls)
             tool_calls = self.agent_runner.parse_xml_tool_calls(full_resp)
             if not tool_calls:
+                self.messages.append({"role": "assistant", "content": full_resp})
+                if not self.abort_requested and not stop_nudged:
+                    try:
+                        from .custom_extensions import run_stop_hooks
+                        stop_res = run_stop_hooks(self.workdir, summary=final_answer)
+                        if stop_res.get("blocked"):
+                            stop_nudged = True
+                            self.messages.append({
+                                "role": "user",
+                                "content": f"Stop hook requires action before finishing: {stop_res.get('reason', '')}",
+                            })
+                            continue
+                    except Exception:
+                        pass
                 # No more tools called -> turn completed!
                 break
 
-            # Execute consecutive read-only tools in parallel (matching CLI worker_mixin.py)
-            _READ_ONLY = {"read", "ls", "glob", "search", "code_search", "git_status", "git_diff"}
-            if len(tool_calls) > 1 and all(t_name in _READ_ONLY for t_name, _ in tool_calls):
-                from concurrent.futures import ThreadPoolExecutor
-                for t_name, t_args in tool_calls:
-                    if on_tool_start:
-                        on_tool_start(t_name, str(t_args))
-                with ThreadPoolExecutor(max_workers=min(6, len(tool_calls))) as pool:
-                    futures = [
-                        (t_name, t_args, pool.submit(self.agent_runner.execute_tool, t_name, t_args))
-                        for t_name, t_args in tool_calls
-                    ]
-                    for t_name, t_args, fut in futures:
-                        if self.abort_requested:
-                            break
-                        tool_res = fut.result()
-                        if on_tool_finish:
-                            on_tool_finish(t_name, str(t_args), tool_res)
-                        formatted_res = self.agent_runner.format_tool_result_for_llm(t_name, tool_res)
-                        self.messages.append({"role": "user", "content": formatted_res})
-                        self.transcript.append({"kind": "tool_result", "name": t_name, "result": tool_res})
+            # Execute consecutive read-only tools in parallel via shared agent_loop
+            from .agent_loop import READ_ONLY_TOOLS
+            if len(tool_calls) > 1 and all(t_name in READ_ONLY_TOOLS for t_name, _ in tool_calls):
+                batch_res = execute_tool_batch(
+                    self.agent_runner,
+                    tool_calls,
+                    ctx=self.agent_ctx,
+                    on_tool_start=on_tool_start,
+                    on_tool_finish=on_tool_finish,
+                    ask=False,
+                    is_aborted=lambda: self.abort_requested,
+                )
+                for t_name, _t_args, tool_res in batch_res:
+                    self.transcript.append({"kind": "tool_result", "name": t_name, "result": tool_res})
+                append_tool_turn_messages(
+                    self.messages,
+                    full_resp,
+                    step_usage.get("native_tool_calls"),
+                    batch_res,
+                    strip_fn=_strip_xml_tool_calls_clean,
+                    format_fn=self.agent_runner.format_tool_result_for_llm,
+                )
             else:
+                self.messages.append({"role": "assistant", "content": full_resp})
                 idx_tc = 0
                 while idx_tc < len(tool_calls):
                     if self.abort_requested:

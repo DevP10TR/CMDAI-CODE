@@ -132,7 +132,13 @@ class UIMixin:
         """
         try:
             forget_uncached_capabilities()
-            cap = get_model_capability(self.current_model_id, self.current_provider)
+            cap_mod, cap_prov = self.current_model_id, self.current_provider
+            if cap_prov == "orchestrator":
+                preset = self.settings.get_orchestrator_preset(cap_mod)
+                if preset:
+                    cap_mod = str(preset.get("planner_model") or cap_mod)
+                    cap_prov = str(preset.get("planner_provider") or cap_prov)
+            cap = get_model_capability(cap_mod, cap_prov)
             # Kept so Ctrl+T never touches the network: it used to call
             # get_model_capability from the key handler, and a cold cache meant
             # a 3s freeze on every press.
@@ -253,9 +259,27 @@ class UIMixin:
                 self.start_generation("", resume_existing=True)
 
 
+    def _display_model_name(self, model_id: str, provider_id: str = "") -> str:
+        """Resolve user-facing model label (mapping Orchestrator preset IDs to preset names)."""
+        mid = str(model_id or "").strip()
+        pid = str(provider_id or "").strip()
+        if pid == "orchestrator" or mid.startswith("orch_"):
+            preset = self.settings.get_orchestrator_preset(mid)
+            if preset and str(preset.get("name") or "").strip():
+                return str(preset["name"]).strip()
+            return "Orchestrator"
+        return mid
+
     def _get_meta_left_text(self) -> str:
-        """The model name, with a marker that runs for the whole turn."""
-        disp = clean_model_name(self.current_model_id)
+        """The model name, compacted to fit cleanly on the bottom bar."""
+        def _cap(s: str, limit: int) -> str:
+            t = " ".join(str(s or "").split())
+            return t if len(t) <= limit else t[: max(1, limit - 1)].rstrip() + "…"
+
+        if self.current_provider == "orchestrator":
+            disp = _cap(self._display_model_name(self.current_model_id, self.current_provider), 22)
+        else:
+            disp = _cap(clean_model_name(self.current_model_id), 22)
         from ...agent.tasks import BackgroundTaskManager
         bg_mgr = BackgroundTaskManager.get_instance()
         curr_sid = str(getattr(self, "current_session_id", "") or "")
@@ -332,6 +356,11 @@ class UIMixin:
                 hero_think.styles.display = "none"
                 hero_think.update("")
             self.query_one("#hero-meta-right", Static).update(f"[dim]{rel_work}[/dim]")
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_refresh_queue_bar"):
+                self._refresh_queue_bar()
         except Exception:
             pass
 
@@ -436,6 +465,8 @@ class UIMixin:
                 # Code mode: the checkpoint lands only after the user accepts.
                 self._create_turn_checkpoint()
                 self.notify("Changes approved.", timeout=2.5)
+                if hasattr(self, "_drain_prompt_queue"):
+                    self._drain_prompt_queue()
         elif msg.action == "reject":
             if bar:
                 bar.hide_request()
@@ -447,6 +478,8 @@ class UIMixin:
                 files_hint = msg.details.get("files", []) if msg.details else []
                 self._revert_files(files_hint)
                 self.notify("Changes rejected and reverted.", severity="warning", timeout=2.5)
+                if hasattr(self, "_drain_prompt_queue"):
+                    self._drain_prompt_queue()
         elif msg.action == "diff":
             self._open_diff_window()
 

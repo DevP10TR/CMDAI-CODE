@@ -113,14 +113,9 @@ class UpdateSettingsModal(ModalScreen[str]):
                 yield Static("Update Settings", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield OptionList(id="modal-list")
-            with Horizontal(id="modal-footer"):
-                yield Static("[enter: Toggle / Run]")
-                yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
         self.rebuild_options()
-        self.query_one("#modal-footer-right", Static).update(
-            "[dim]a pull rewrites the working tree[/dim]")
         self.query_one("#modal-list", OptionList).focus()
 
     def rebuild_options(self) -> None:

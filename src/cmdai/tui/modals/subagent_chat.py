@@ -149,7 +149,7 @@ class SubagentChatModal(ModalScreen[None]):
         Binding("escape", "dismiss_modal", "Close"),
         Binding("ctrl+q", "dismiss_modal", "Close"),
         Binding("k", "kill_agent", "Stop subagent"),
-        Binding("ctrl+b", "send_to_background", "Tło", show=False),
+        Binding("ctrl+b", "send_to_background", "Background", show=False),
         Binding("left", "prev_agent", "Prev", show=False),
         Binding("right", "next_agent", "Next", show=False),
     ]

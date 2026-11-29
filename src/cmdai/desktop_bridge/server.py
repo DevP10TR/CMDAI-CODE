@@ -545,7 +545,7 @@ def _compute_hunks(old_text: str, new_text: str, rel_path: str) -> Dict[str, Any
 
 
 _INTERNAL_TREE_SKIP_NAMES = {
-    ".git", ".cmdai_code_project", ".cmdai", "__pycache__", "node_modules", ".venv", "venv",
+    ".git", ".cmdai_code_project", ".cmdaicode", ".cmdai", "__pycache__", "node_modules", ".venv", "venv",
     "target", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", "models",
     "cache", "logs", "cmdai_code.egg-info",
 }
@@ -739,7 +739,10 @@ class GeneralSettingsReq(BaseModel):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     repetition_penalty: Optional[float] = None
+    max_tokens: Optional[int] = None
     max_steps: Optional[int] = None
+    agent_enabled: Optional[bool] = None
+    subagent_provider: Optional[str] = None
     subagent_model: Optional[str] = None
     auto_repo_map: Optional[bool] = None
     auto_approve_readonly: Optional[bool] = None
@@ -762,7 +765,10 @@ class GeneralSettingsReq(BaseModel):
     hide_context_on_type: Optional[bool] = None
     check_on_start: Optional[bool] = None
     auto_update: Optional[bool] = None
+    interval_hours: Optional[int] = None
     cli_repo_path: Optional[str] = None
+    server_enabled: Optional[bool] = None
+    server_host: Optional[str] = None
     server_port: Optional[int] = None
     active_loader: Optional[str] = None
     visible_models: Optional[List[str]] = None
@@ -797,7 +803,10 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
         "temperature": float(gen_cfg.get("temperature") if gen_cfg.get("temperature") is not None else 0.2),
         "top_p": float(gen_cfg.get("top_p") if gen_cfg.get("top_p") is not None else 0.95),
         "repetition_penalty": float(gen_cfg.get("repetition_penalty") if gen_cfg.get("repetition_penalty") is not None else 1.1),
+        "max_tokens": int(gen_cfg.get("max_tokens") or 0),
         "max_steps": int(agent_cfg.get("max_steps") or agent_cfg.get("max_iterations") or 25),
+        "agent_enabled": bool(agent_cfg.get("enabled", True)),
+        "subagent_provider": str(cfg.get("subagent_provider") or ""),
         "subagent_model": str(cfg.get("subagent_model") or ""),
         "auto_repo_map": bool(agent_cfg.get("auto_repo_map", True)),
         "auto_approve_readonly": bool(agent_cfg.get("auto_approve_readonly", True)),
@@ -816,7 +825,10 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
         "hide_context_on_type": bool(set_cfg.get("hide_context_on_type", True)),
         "check_on_start": bool(upd_cfg.get("check_on_start", True)),
         "auto_update": bool(upd_cfg.get("auto_update", False)),
+        "interval_hours": int(upd_cfg.get("interval_hours") or 24),
         "cli_repo_path": default_cli_path,
+        "server_enabled": bool(srv_cfg.get("enabled", True)),
+        "server_host": str(srv_cfg.get("host") or "127.0.0.1"),
         "server_port": int(srv_cfg.get("port") or 8080),
         "active_loader": str(cfg.get("active_loader") or "cpu").lower(),
         "theme": theme_raw,
@@ -883,6 +895,8 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         "known_workspaces": [resolved_workdir, resolved_root, resolved_root.parent / "CMDAI CODE"],
         "subagents": [],
         "pending_approvals": {},
+        "share_procs": [],
+        "hf_download": {"running": False, "repo_id": "", "filename": "", "pct": 0.0, "status": "idle", "error": "", "path": ""},
     }
 
     def _norm_ws_path(p_val: Any) -> str:
@@ -1517,43 +1531,53 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                 pass
             return default_desc
 
-        skills_dir = target / ".cmdai" / "skills"
-        if skills_dir.is_dir():
-            try:
-                for item in sorted(skills_dir.iterdir(), key=lambda p: p.name.lower()):
-                    if item.is_dir() and (item / "SKILL.md").is_file():
-                        sm = item / "SKILL.md"
-                        skills.append({
-                            "name": item.name,
-                            "scope": "Workspace",
-                            "path": str(sm.relative_to(target)).replace("\\", "/"),
-                            "desc": _first_desc(sm, "Workspace skill"),
-                        })
-                    elif item.is_file() and item.suffix.lower() == ".md":
-                        skills.append({
-                            "name": item.stem,
-                            "scope": "Workspace",
-                            "path": str(item.relative_to(target)).replace("\\", "/"),
-                            "desc": _first_desc(item, "Workspace skill"),
-                        })
-            except Exception:
-                pass
-
-        for sub_name, label in (("rules", "Rule"), ("commands", "Command")):
-            sub_dir = target / ".cmdai" / sub_name
-            if sub_dir.is_dir():
+        seen_skill_names: set[str] = set()
+        for base_cfg_dir in (".cmdaicode", ".cmdai"):
+            skills_dir = target / base_cfg_dir / "skills"
+            if skills_dir.is_dir():
                 try:
-                    for f in sorted(sub_dir.glob("*.md"), key=lambda p: p.name.lower()):
-                        customizations.append({
-                            "name": f.stem,
-                            "kind": label,
-                            "path": str(f.relative_to(target)).replace("\\", "/"),
-                            "desc": _first_desc(f, f"{label} file"),
-                        })
+                    for item in sorted(skills_dir.iterdir(), key=lambda p: p.name.lower()):
+                        if item.is_dir() and (item / "SKILL.md").is_file() and item.name not in seen_skill_names:
+                            seen_skill_names.add(item.name)
+                            sm = item / "SKILL.md"
+                            skills.append({
+                                "name": item.name,
+                                "scope": "Workspace",
+                                "path": str(sm.relative_to(target)).replace("\\", "/"),
+                                "desc": _first_desc(sm, "Workspace skill"),
+                            })
+                        elif item.is_file() and item.suffix.lower() == ".md" and item.stem not in seen_skill_names:
+                            seen_skill_names.add(item.stem)
+                            skills.append({
+                                "name": item.stem,
+                                "scope": "Workspace",
+                                "path": str(item.relative_to(target)).replace("\\", "/"),
+                                "desc": _first_desc(item, "Workspace skill"),
+                            })
                 except Exception:
                     pass
 
-        for root_file in ("AGENTS.md", "CLAUDE.md", ".cursorrules", ".cmdai/memory.md"):
+        seen_cust_paths: set[str] = set()
+        for base_cfg_dir in (".cmdaicode", ".cmdai"):
+            for sub_name, label in (("rules", "Rule"), ("commands", "Command")):
+                sub_dir = target / base_cfg_dir / sub_name
+                if sub_dir.is_dir():
+                    try:
+                        for f in sorted(sub_dir.glob("*.md"), key=lambda p: p.name.lower()):
+                            cust_key = f"{sub_name}/{f.stem}"
+                            if cust_key in seen_cust_paths:
+                                continue
+                            seen_cust_paths.add(cust_key)
+                            customizations.append({
+                                "name": f.stem,
+                                "kind": label,
+                                "path": str(f.relative_to(target)).replace("\\", "/"),
+                                "desc": _first_desc(f, f"{label} file"),
+                            })
+                    except Exception:
+                        pass
+
+        for root_file in ("AGENTS.md", "CLAUDE.md", ".cursorrules", ".cmdaicode/memory.md", ".cmdai/memory.md"):
             rf = target / root_file
             if rf.is_file():
                 customizations.append({
@@ -1592,8 +1616,14 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             steps_val = max(1, min(100, int(req.max_steps)))
             mgr.config.setdefault("agent", {})["max_steps"] = steps_val
             mgr.config.setdefault("agent", {})["max_iterations"] = steps_val
+        if req.subagent_provider is not None:
+            mgr.config["subagent_provider"] = req.subagent_provider.strip()
         if req.subagent_model is not None:
             mgr.config["subagent_model"] = req.subagent_model.strip()
+        if req.agent_enabled is not None:
+            mgr.config.setdefault("agent", {})["enabled"] = bool(req.agent_enabled)
+        if req.max_tokens is not None:
+            mgr.config.setdefault("generation", {})["max_tokens"] = max(0, int(req.max_tokens))
         if req.auto_repo_map is not None:
             mgr.config.setdefault("agent", {})["auto_repo_map"] = bool(req.auto_repo_map)
         if req.auto_approve_readonly is not None:
@@ -1653,6 +1683,12 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             mgr.config.setdefault("updates", {})["check_on_start"] = bool(req.check_on_start)
         if req.auto_update is not None:
             mgr.config.setdefault("updates", {})["auto_update"] = bool(req.auto_update)
+        if req.interval_hours is not None:
+            mgr.config.setdefault("updates", {})["interval_hours"] = max(1, min(720, int(req.interval_hours)))
+        if req.server_enabled is not None:
+            mgr.config.setdefault("server", {})["enabled"] = bool(req.server_enabled)
+        if req.server_host is not None and req.server_host.strip():
+            mgr.config.setdefault("server", {})["host"] = req.server_host.strip()
         if req.server_port is not None:
             mgr.config.setdefault("server", {})["port"] = max(1024, min(65535, int(req.server_port)))
         if req.active_loader is not None and req.active_loader.strip().lower() in ("cpu", "cuda", "vulkan"):
@@ -2487,12 +2523,30 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                         def _fmt_tool_args(a: Any, tool_name: str = "") -> str:
                             if not a:
                                 return ""
+                            tl = str(tool_name or "").lower()
                             d = _parse_args_dict(a)
                             if d is not None:
-                                tl = str(tool_name or "").lower()
                                 p_val = d.get("path") or d.get("file_path") or d.get("target_file") or d.get("file") or d.get("dest")
                                 if tl in ("write", "edit", "multi_edit", "patch", "read", "ls", "list") and p_val:
+                                    if tl == "multi_edit" and isinstance(d.get("edits"), list):
+                                        return f"{p_val} ({len(d['edits'])} edits)"[:140]
                                     return str(p_val)[:140]
+                                if tl == "glob":
+                                    pat = d.get("pattern") or ""
+                                    sub_d = d.get("dir") or ""
+                                    return f"{pat} ({sub_d})".strip() if sub_d else str(pat)[:140]
+                                if tl == "code_search":
+                                    return str(d.get("query") or "")[:140]
+                                if tl == "git_diff":
+                                    return str(d.get("path") or ("staged" if d.get("staged") else "working tree"))[:140]
+                                if tl == "git_status":
+                                    return "working tree"
+                                if tl == "bugs":
+                                    return "workspace diagnostics"
+                                if tl == "screenshot":
+                                    return str(d.get("target") or d.get("selector") or "auto")[:140]
+                                if tl == "shots":
+                                    return str(d.get("url") or d.get("task") or "")[:140]
                                 skip_keys = {"content", "code", "old", "new", "old_str", "new_str", "old_content", "new_content", "replacement", "edits"}
                                 parts = [f"{k}={v}" for k, v in d.items() if v not in ("", None) and str(k).lower() not in skip_keys]
                                 if not parts and p_val:
@@ -2503,13 +2557,13 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                                 return ""
                             import re as _re
                             pm = _re.search(r"""(?:path|file_path|target_file|file)\s*[:=]\s*["']?([^"',}\r\n]+)["']?""", s, _re.IGNORECASE)
-                            if pm and str(tool_name or "").lower() in ("write", "edit", "patch", "read", "ls"):
+                            if pm and tl in ("write", "edit", "multi_edit", "patch", "read", "ls"):
                                 return pm.group(1).strip()[:140]
                             return s[:120]
 
                         def _build_tool_diff(tool_name: str, args: Any, res: Any) -> Optional[Dict[str, Any]]:
                             tl = str(tool_name or "").lower()
-                            if tl not in ("write", "edit", "patch"):
+                            if tl not in ("write", "edit", "multi_edit", "patch"):
                                 return None
                             d = _parse_args_dict(args) or {}
                             fpath = str(d.get("path") or d.get("file_path") or d.get("target_file") or d.get("file") or "").strip()
@@ -2520,6 +2574,22 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                             new_txt = str(d.get("new") or d.get("new_str") or d.get("new_content") or d.get("content") or d.get("code") or "")
                             if isinstance(res, dict) and res.get("diff"):
                                 uni = str(res["diff"])
+                            elif tl == "multi_edit" and isinstance(d.get("edits"), list):
+                                chunks: List[str] = []
+                                for ed in d["edits"]:
+                                    if not isinstance(ed, dict):
+                                        continue
+                                    eo = str(ed.get("old") or "")
+                                    en = str(ed.get("new") or "")
+                                    if eo or en:
+                                        chunks.append("\n".join(difflib.unified_diff(
+                                            eo.splitlines(),
+                                            en.splitlines(),
+                                            fromfile=f"a/{fpath}",
+                                            tofile=f"b/{fpath}",
+                                            lineterm="",
+                                        )))
+                                uni = "\n".join(c for c in chunks if c)
                             elif old_txt or new_txt:
                                 uni = "\n".join(difflib.unified_diff(
                                     old_txt.splitlines(),
@@ -2555,6 +2625,18 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                                         q.put_nowait,
                                         ("todo_update", {"todos": list(runtime.agent_ctx.todo_list)}),
                                     )
+                                if name in ("screenshot", "shots") and ok:
+                                    caps = res.get("captures")
+                                    if isinstance(caps, list):
+                                        for c_it in caps:
+                                            if isinstance(c_it, dict):
+                                                _emit_shot(c_it)
+                                    elif res.get("screenshot_path") or res.get("path"):
+                                        _emit_shot({
+                                            "path": res.get("screenshot_path") or res.get("path"),
+                                            "label": str(res.get("target") or _fmt_tool_args(args, name) or "Screenshot"),
+                                            "url": str(res.get("url") or ""),
+                                        })
                             elif res:
                                 summary = str(res)[:140]
                             diff_obj = _build_tool_diff(name, args, res) if ok else None
@@ -2623,6 +2705,32 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                         def _on_browser_ev(bev: Dict[str, Any]):
                             loop.call_soon_threadsafe(q.put_nowait, ("browser_event", bev))
 
+                        seen_shot_paths: set[str] = set()
+
+                        def _emit_shot(cap: Dict[str, Any]):
+                            if not isinstance(cap, dict):
+                                return
+                            from cmdai.core.images import encode_image_data_url
+                            raw_p = str(cap.get("path") or cap.get("screenshot_path") or "").strip()
+                            if not raw_p or raw_p in seen_shot_paths:
+                                return
+                            seen_shot_paths.add(raw_p)
+                            d_url = encode_image_data_url(raw_p, max_dim=720)
+                            if not d_url:
+                                return
+                            loop.call_soon_threadsafe(
+                                q.put_nowait,
+                                ("shot_captured", {
+                                    "label": str(cap.get("label") or cap.get("target") or Path(raw_p).name or "Screenshot"),
+                                    "url": str(cap.get("url") or ""),
+                                    "path": raw_p,
+                                    "data_url": d_url,
+                                }),
+                            )
+
+                        def _on_shot_captured(cap: Dict[str, Any]):
+                            _emit_shot(cap)
+
                         _b_eng.add_listener(_on_browser_ev)
                         try:
                             max_steps_cfg = int((cfg.get("agent") or {}).get("max_iterations") or 50)
@@ -2634,6 +2742,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                                 on_tool_finish=_on_tool_finish,
                                 on_tool_stream=_on_tool_stream,
                                 on_subagent_event=_on_subagent_event,
+                                on_shot_captured=_on_shot_captured,
                                 max_steps=max(15, max_steps_cfg),
                                 images=saved_image_paths,
                             )
@@ -2686,10 +2795,10 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
 
             if req.use_live:
                 hint = (
-                    f"Brak aktywnego klucza API dla dostawcy `{provider}` "
-                    + ("oraz lokalny serwer modeli nie odpowiada pod skonfigurowanym adresem." if is_local_api else f"(model `{model}`).")
-                    + "\n\nOtwórz **Models & Engine** w lewym panelu, wklej klucz API dla dostawcy "
-                    "lub uruchom **LocalLLMAPI / Ollama** i wybierz model lokalny."
+                    f"No active API key for provider `{provider}` "
+                    + ("and the local model server is not responding at the configured address." if is_local_api else f"(model `{model}`).")
+                    + "\n\nOpen **Models & Engine** in the left sidebar, paste an API key for the provider, "
+                    "or start **LocalLLMAPI / Ollama** and select a local model."
                 )
                 yield emit("token", {"text": hint})
                 yield emit("done", {"text": hint, "session_id": session_id})
@@ -2763,12 +2872,12 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
 
             answer_md = (
                 f"### Workspace Analysis Complete (`{model}`)\n\n"
-                f"Przeanalizowałem strukturę projektu **{wd.name}** w trybie **{req.mode.upper()}** "
-                f"(poziom rozumowania: `{req.thinking_level}`).\n\n"
-                f"- **Sprawdzony moduł**: `{target_rel}`\n"
-                f"- **Graf AST (`/map`)**: wykryto `{len(graph.get('nodes', []))}` węzłów oraz `{len(graph.get('edges', []))}` powiązań importów.\n"
-                f"- **Rdzeń Pythona + Rust**: warstwa `agent/`, `core/`, `indexer/`, `mcp/`, `editor/core/` obsługuje podpowiedzi `@` i `/` bezpośrednio w czacie.\n\n"
-                f"Możesz otworzyć **Open in Editor** na podglądzie diffa lub wybrać z menu **Overview** w prawym górnym rogu (`Files`, `Review`, `Mind Map`, `Terminal`)."
+                f"Analyzed workspace **{wd.name}** in **{req.mode.upper()}** mode "
+                f"(thinking level: `{req.thinking_level}`).\n\n"
+                f"- **Inspected module**: `{target_rel}`\n"
+                f"- **AST Graph (`/map`)**: detected `{len(graph.get('nodes', []))}` nodes and `{len(graph.get('edges', []))}` import edges.\n"
+                f"- **Python + Rust core**: `agent/`, `core/`, `indexer/`, `mcp/`, and `editor/core/` power `@` file mentions and `/` commands directly in chat.\n\n"
+                f"You can open **Open in Editor** on the diff preview or pick a view from the **Overview** menu in the top-right (`Files`, `Review`, `Mind Map`, `Terminal`)."
             )
 
             words = answer_md.split(" ")
@@ -2961,6 +3070,484 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
     def browser_close_api() -> Dict[str, Any]:
         from cmdai.browser import get_browser_engine
         return {"ok": True, **get_browser_engine().close()}
+
+    # ---------------- FULL CLI PARITY ENDPOINTS ----------------
+
+    _DEFAULT_SYSTEM_PROMPTS = [
+        {
+            "name": "Code Agent (Standard)",
+            "text": "You are CMDAI CODE, an autonomous terminal AI programming agent running on Windows. Help the user analyze, write, debug, and test code accurately.",
+        },
+        {
+            "name": "Senior Software Architect",
+            "text": "You are a Senior Principal Software Engineer. Focus on modular system design, clean architecture, performance, security, and enterprise engineering best practices.",
+        },
+        {
+            "name": "Code Reviewer & Security Analyst",
+            "text": "You are an expert security and code reviewer. Analyze code for bugs, logic errors, edge cases, vulnerabilities, and optimization opportunities.",
+        },
+        {
+            "name": "Concise Minimalist",
+            "text": "Answer with extreme brevity and precision. Output code directly with minimal prose and zero unnecessary filler.",
+        },
+    ]
+
+    @app.post("/api/providers/{provider_id}/models/add")
+    def api_add_custom_model(provider_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        model_id = str((payload or {}).get("model_id") or "").strip()
+        if not model_id:
+            raise HTTPException(status_code=400, detail="model_id is required")
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        mgr.add_custom_model(provider_id, model_id)
+        _invalidate_providers_cache()
+        return {"ok": True, "provider_id": provider_id, "model_id": model_id, "models_state": _build_providers_payload(mgr, force_refresh=True)}
+
+    @app.get("/api/prompts")
+    def api_prompts_list() -> Dict[str, Any]:
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        stored = list(mgr.config.get("system_prompts") or [])
+        if not stored:
+            stored = [dict(p) for p in _DEFAULT_SYSTEM_PROMPTS]
+        active = str(mgr.config.get("active_system_prompt") or "Code Agent (Standard)")
+        if active == "default":
+            active = "Code Agent (Standard)"
+        return {"ok": True, "active": active, "prompts": stored}
+
+    @app.post("/api/prompts/select")
+    def api_prompts_select(payload: Dict[str, Any]) -> Dict[str, Any]:
+        name = str((payload or {}).get("name") or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Prompt name required")
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        mgr.config["active_system_prompt"] = "default" if name == "Code Agent (Standard)" else name
+        mgr.save_config()
+        return {"ok": True, "active": name}
+
+    @app.post("/api/prompts/save")
+    def api_prompts_save(payload: Dict[str, Any]) -> Dict[str, Any]:
+        name = str((payload or {}).get("name") or "").strip()
+        text = str((payload or {}).get("text") or "").strip()
+        if not name or not text:
+            raise HTTPException(status_code=400, detail="Name and prompt text are required")
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        prompts = list(mgr.config.get("system_prompts") or _DEFAULT_SYSTEM_PROMPTS)
+        updated = False
+        for item in prompts:
+            if isinstance(item, dict) and str(item.get("name") or "").strip() == name:
+                item["text"] = text
+                updated = True
+                break
+        if not updated:
+            prompts.append({"name": name, "text": text})
+        mgr.config["system_prompts"] = prompts
+        mgr.config["active_system_prompt"] = "default" if name == "Code Agent (Standard)" else name
+        mgr.save_config()
+        return {"ok": True, "active": name, "prompts": prompts}
+
+    @app.delete("/api/prompts")
+    def api_prompts_delete(name: str = Query(...)) -> Dict[str, Any]:
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        prompts = [
+            p for p in (mgr.config.get("system_prompts") or _DEFAULT_SYSTEM_PROMPTS)
+            if isinstance(p, dict) and str(p.get("name") or "").strip() != name.strip()
+        ]
+        mgr.config["system_prompts"] = prompts or [dict(p) for p in _DEFAULT_SYSTEM_PROMPTS]
+        if str(mgr.config.get("active_system_prompt") or "").strip() == name.strip():
+            mgr.config["active_system_prompt"] = "default"
+        mgr.save_config()
+        act = str(mgr.config.get("active_system_prompt") or "Code Agent (Standard)").strip()
+        if act == "default":
+            act = "Code Agent (Standard)"
+        return {"ok": True, "prompts": mgr.config["system_prompts"], "active": act}
+
+    @app.get("/api/memory")
+    def api_memory_get() -> Dict[str, Any]:
+        from cmdai.core.memory import get_memory_file_path, list_memory_entries
+        wd = str(state["workdir"])
+        data = list_memory_entries(workdir=wd)
+        proj_path = str(get_memory_file_path(workdir=wd))
+        entries = list(data.get("project") or [])
+        return {
+            "ok": True,
+            "path": proj_path,
+            "entries": entries,
+            "project_path": proj_path,
+            "project_entries": entries,
+        }
+
+    @app.post("/api/memory/add")
+    def api_memory_add(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.memory import add_memory_entry
+        content = str((payload or {}).get("content") or "").strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="Memory content is required")
+        res = add_memory_entry(str(state["workdir"]), content)
+        ok = bool(res.get("success", False))
+        msg = str(res.get("error") or ("Saved to project memory" if ok else "Failed to save memory"))
+        return {"ok": ok, "message": msg, **api_memory_get()}
+
+    @app.post("/api/memory/remove")
+    def api_memory_remove(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.memory import remove_memory_entry
+        idx_raw = (payload or {}).get("index")
+        q_raw = str((payload or {}).get("query") or "")
+        res = remove_memory_entry(
+            str(state["workdir"]),
+            index=int(idx_raw) if idx_raw is not None else 0,
+            query=q_raw,
+        )
+        ok = bool(res.get("success", False))
+        msg = str(res.get("error") or ("Removed memory entry" if ok else "Failed to remove memory entry"))
+        return {"ok": ok, "message": msg, **api_memory_get()}
+
+    @app.post("/api/memory/clear")
+    def api_memory_clear(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        from cmdai.core.memory import clear_memory
+        _ = payload
+        res = clear_memory(str(state["workdir"]))
+        return {"ok": bool(res.get("success", True)), "message": "Project memory cleared", **api_memory_get()}
+
+    @app.get("/api/extensions/custom")
+    def api_custom_extensions_get() -> Dict[str, Any]:
+        from cmdai.core.custom_extensions import list_custom_commands, load_hooks
+        wd = str(state["workdir"])
+        return {"ok": True, "commands": list_custom_commands(wd), "hooks": load_hooks(wd)}
+
+    @app.post("/api/extensions/custom/command")
+    def api_custom_command_save(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.custom_extensions import list_custom_commands, save_custom_command
+        name = str((payload or {}).get("name") or "").strip()
+        content = str((payload or {}).get("content") or "").strip()
+        if not name or not content:
+            raise HTTPException(status_code=400, detail="Command name and content required")
+        wd = str(state["workdir"])
+        out_p = save_custom_command(wd, name, content)
+        return {"ok": True, "path": out_p, "commands": list_custom_commands(wd)}
+
+    @app.post("/api/extensions/custom/hook")
+    def api_custom_hook_add(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.custom_extensions import HOOK_EVENTS, add_hook, apply_hook_preset, load_hooks
+        p = payload or {}
+        wd = str(state["workdir"])
+        preset = str(p.get("preset") or "").strip()
+        if preset:
+            out_p = apply_hook_preset(wd, preset)
+            if not out_p:
+                raise HTTPException(status_code=400, detail=f"Unknown hook preset: {preset}")
+            return {"ok": True, "path": out_p, "hooks": load_hooks(wd)}
+        ev = str(p.get("event") or "PostToolUse").strip()
+        if ev not in HOOK_EVENTS:
+            ev = "PostToolUse"
+        default_matcher = "*" if ev in ("SessionStart", "Stop") else "write|edit"
+        matcher = str(p.get("matcher") or "").strip() or default_matcher
+        command = str(p.get("command") or "").strip()
+        if not command:
+            raise HTTPException(status_code=400, detail="Hook command is required")
+        out_p = add_hook(wd, ev, matcher, command)
+        return {"ok": True, "path": out_p, "hooks": load_hooks(wd)}
+
+    def _disabled_plugins_set() -> set[str]:
+        mgr = _load_merged_settings(state["workdir"], resolved_root)
+        raw = (mgr.config or {}).get("disabled_plugins") or []
+        return {str(x).strip().lower() for x in raw if str(x).strip()}
+
+    @app.get("/api/plugins")
+    def api_plugins_list() -> Dict[str, Any]:
+        from cmdai.core.plugins import discover_plugins
+        return {"ok": True, "plugins": discover_plugins(str(state["workdir"]), disabled_plugins=_disabled_plugins_set())}
+
+    @app.post("/api/plugins/toggle")
+    def api_plugins_toggle(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.plugins import discover_plugins, set_plugin_enabled
+        pid = str((payload or {}).get("id") or "").strip()
+        enabled = bool((payload or {}).get("enabled", True))
+        if not pid:
+            raise HTTPException(status_code=400, detail="Plugin id required")
+        ok = set_plugin_enabled(pid, enabled, base_dir=str(resolved_root))
+        return {"ok": ok, "plugins": discover_plugins(str(state["workdir"]), disabled_plugins=_disabled_plugins_set())}
+
+    @app.post("/api/plugins/create")
+    def api_plugins_create(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.plugins import create_sample_plugin, discover_plugins
+        name = str((payload or {}).get("name") or "").strip()
+        desc = str((payload or {}).get("description") or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Plugin name required")
+        p_path = create_sample_plugin(str(state["workdir"]), name, description=desc)
+        return {"ok": True, "path": p_path, "plugins": discover_plugins(str(state["workdir"]), disabled_plugins=_disabled_plugins_set())}
+
+    @app.post("/api/plugins/delete")
+    def api_plugins_delete(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.plugins import delete_plugin, discover_plugins
+        raw_p = str((payload or {}).get("path") or "").strip()
+        if not raw_p:
+            raise HTTPException(status_code=400, detail="Plugin path required")
+        norm_p = raw_p.replace("\\", "/")
+        if "/.cmdaicode/plugins/" not in norm_p and "/.cmdai/plugins/" not in norm_p:
+            raise HTTPException(status_code=403, detail="Invalid plugin directory path")
+        ok = delete_plugin(raw_p)
+        return {"ok": ok, "plugins": discover_plugins(str(state["workdir"]), disabled_plugins=_disabled_plugins_set())}
+
+    @app.get("/api/releases")
+    async def api_releases_get(refresh: bool = False) -> Dict[str, Any]:
+        from cmdai.core.releases import get_display_version, get_releases
+        rels, src = await asyncio.to_thread(get_releases, refresh)
+        return {
+            "ok": True,
+            "current_version": get_display_version(str(resolved_root)),
+            "source": src,
+            "releases": rels[:15],
+        }
+
+    @app.post("/api/update/run")
+    async def api_update_run() -> Dict[str, Any]:
+        from cmdai.core.updater import run_update
+
+        steps_log: List[Dict[str, str]] = []
+        msgs_log: List[str] = []
+
+        class _WebReporter:
+            def step(self, label, work_fn, min_time=0.0, timeout=180.0, header="", gap=0.0):
+                try:
+                    status, detail = work_fn()
+                except Exception as exc:
+                    status, detail = "FAIL", str(exc)
+                steps_log.append({"label": str(label), "status": str(status), "detail": str(detail or "")})
+                return status, detail
+
+            def message(self, text: str) -> None:
+                msgs_log.append(str(text))
+
+            def finish(self, text: str) -> None:
+                msgs_log.append(str(text))
+
+        res = await asyncio.to_thread(run_update, str(resolved_root), _WebReporter())
+        return {
+            "ok": bool(getattr(res, "ok", False)),
+            "version_before": str(getattr(res, "version_before", "") or ""),
+            "version_after": str(getattr(res, "version_after", "") or ""),
+            "steps": steps_log,
+            "messages": msgs_log,
+        }
+
+    @app.get("/api/hf/files")
+    async def api_hf_files(repo_id: str = Query(...)) -> Dict[str, Any]:
+        from cmdai.core.hf_hub import get_system_ram_gb, list_repo_gguf_files
+        files = await asyncio.to_thread(list_repo_gguf_files, repo_id)
+        return {"ok": True, "repo_id": repo_id, "ram_gb": round(get_system_ram_gb(), 1), "files": files}
+
+    @app.post("/api/hf/download")
+    def api_hf_download(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.hf_hub import download_gguf_model
+        repo_id = str((payload or {}).get("repo_id") or "").strip()
+        filename = str((payload or {}).get("filename") or "").strip()
+        if not repo_id or not filename:
+            raise HTTPException(status_code=400, detail="repo_id and filename are required")
+        dl = state["hf_download"]
+        if dl.get("running"):
+            return {"ok": False, "error": "Another GGUF download is already running.", **dl}
+        dl.update({"running": True, "repo_id": repo_id, "filename": filename, "pct": 0.0, "status": "starting", "error": "", "path": ""})
+
+        def _dl_worker():
+            try:
+                def _on_prog(info: Dict[str, Any]):
+                    dl["pct"] = round(float(info.get("percent") or 0.0), 1)
+                    dl["status"] = f"{dl['pct']}% ({round(float(info.get('speed_bps') or 0) / (1024 * 1024), 1)} MB/s)"
+                dest = download_gguf_model(repo_id, filename, on_progress=_on_prog)
+                dl.update({"running": False, "pct": 100.0, "status": "completed", "path": dest})
+            except Exception as exc:
+                dl.update({"running": False, "status": "error", "error": str(exc)})
+
+        threading.Thread(target=_dl_worker, daemon=True).start()
+        return {"ok": True, **dl}
+
+    @app.get("/api/hf/download/status")
+    def api_hf_download_status() -> Dict[str, Any]:
+        return {"ok": True, **state["hf_download"]}
+
+    @app.get("/api/context/inspect")
+    def api_context_inspect(session_id: str = Query("")) -> Dict[str, Any]:
+        from cmdai.agent.runner import get_agent_system_prompt, inspect_project_rules
+        from cmdai.core.memory import format_memory_for_prompt
+        from cmdai.core.resource_limits import estimate_token_count, get_dynamic_context_limit
+
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        cfg = mgr.config or {}
+        provider = str(cfg.get("default_provider") or "openrouter")
+        model = str(cfg.get("default_model") or "")
+        sys_p = get_agent_system_prompt(str(wd), mode=_normalize_mode((cfg.get("agent") or {}).get("mode")))
+        rules_info = inspect_project_rules(wd)
+        mem_txt = format_memory_for_prompt(str(wd)) or ""
+
+        msgs: List[Dict[str, Any]] = []
+        if session_id:
+            loaded = SessionManager(project_dir=str(wd)).load_session(session_id)
+            if loaded and isinstance(loaded.get("messages"), list):
+                msgs = list(loaded["messages"])
+
+        sys_toks = estimate_token_count([{"role": "system", "content": sys_p}]) if sys_p else 0
+        msg_toks = estimate_token_count(msgs) if msgs else 0
+        mem_toks = max(0, len(mem_txt) // 4) if mem_txt else 0
+        rules_toks = int(rules_info.get("tokens") or 0)
+        cap_obj = get_model_capability(model, provider) if model else None
+        try:
+            limit = int(get_dynamic_context_limit(model_id=model, provider_id=provider, workdir=str(wd)) or 0) if model else 0
+        except Exception:
+            limit = 0
+        if limit <= 0 and cap_obj is not None:
+            limit = int(getattr(cap_obj, "context_length", 0) or getattr(cap_obj, "context_limit", 0) or 0)
+        if limit <= 0:
+            limit = 32768
+        total = sys_toks + msg_toks + mem_toks
+        return {
+            "ok": True,
+            "model": model,
+            "provider": provider,
+            "limit": limit,
+            "total_tokens": total,
+            "pct": round(min(100.0, (total / max(1, limit)) * 100.0), 1),
+            "breakdown": [
+                {"label": "System Prompt & Tools", "tokens": sys_toks},
+                {"label": "Conversation Messages", "tokens": msg_toks},
+                {"label": "Project AGENTS.md", "tokens": rules_toks},
+                {"label": "Persistent Memory", "tokens": mem_toks},
+            ],
+        }
+
+    @app.get("/api/stats")
+    def api_stats_get(session_id: str = Query("")) -> Dict[str, Any]:
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        cfg = mgr.config or {}
+        loaded = SessionManager(project_dir=str(wd)).load_session(session_id) if session_id else None
+        msgs = list((loaded or {}).get("messages") or [])
+        transcript = list((loaded or {}).get("transcript") or [])
+        user_turns = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
+        tool_calls = sum(1 for t in transcript if isinstance(t, dict) and t.get("kind") in ("tool", "tool_result"))
+        toks = (loaded or {}).get("tokens") or {}
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "title": str((loaded or {}).get("title") or "Current Workspace"),
+            "provider": str(cfg.get("default_provider") or ""),
+            "model": str((loaded or {}).get("model_id") or cfg.get("default_model") or ""),
+            "mode": _normalize_mode((cfg.get("agent") or {}).get("mode")),
+            "workdir": str(wd),
+            "user_turns": user_turns,
+            "message_count": len(msgs),
+            "tool_calls": tool_calls,
+            "tokens_in": int(toks.get("input") or 0),
+            "tokens_out": int(toks.get("output") or 0),
+            "tokens_total": int(toks.get("total") or 0),
+        }
+
+    @app.get("/api/tools/catalog")
+    def api_tools_catalog() -> Dict[str, Any]:
+        from cmdai.agent.tool_specs import TOOL_DEFINITIONS
+        wd: Path = state["workdir"]
+        mgr = _load_merged_settings(wd, resolved_root)
+        perms = (mgr.config or {}).get("permissions") or {}
+        items: List[Dict[str, Any]] = []
+        for td in TOOL_DEFINITIONS:
+            if not isinstance(td, dict):
+                continue
+            nm = str(td.get("name") or "")
+            raw_pol = perms.get(nm, "ask" if nm in ("write", "edit", "multi_edit", "command", "browser") else "allow")
+            if isinstance(raw_pol, dict):
+                raw_pol = raw_pol.get("*", "ask")
+            items.append({
+                "name": nm,
+                "description": str(td.get("description") or ""),
+                "policy": str(raw_pol),
+            })
+        return {"ok": True, "tools": items}
+
+    @app.get("/api/share/status")
+    def api_share_status() -> Dict[str, Any]:
+        from cmdai.core.tunnel import find_cloudflared, get_rust_web_binary
+        active = [
+            rec for rec in state["share_procs"]
+            if rec.get("proc") is not None and rec["proc"].poll() is None
+        ]
+        state["share_procs"] = active
+        return {
+            "ok": True,
+            "cloudflared_installed": bool(find_cloudflared()),
+            "rust_web_ready": bool(get_rust_web_binary()),
+            "active_count": len(active),
+            "active": [{"mode": r["mode"], "pin": r.get("pin", ""), "title": r.get("title", "")} for r in active],
+        }
+
+    @app.post("/api/share/launch")
+    def api_share_launch(payload: Dict[str, Any]) -> Dict[str, Any]:
+        import secrets
+        from cmdai.core.exporter import export_session_to_html
+        from cmdai.core.tunnel import find_cloudflared, launch_tunnel_terminal, write_temp_share_html
+
+        mode = str((payload or {}).get("mode") or "share").strip().lower()
+        if mode not in ("tunnel", "share", "live"):
+            raise HTTPException(status_code=400, detail="mode must be tunnel, share, or live")
+        if not find_cloudflared():
+            return {"ok": False, "error": "cloudflared is not installed yet. Run /tunnel in CLI once or install cloudflared."}
+
+        wd: Path = state["workdir"]
+        sid = str((payload or {}).get("session_id") or "").strip()
+        tok = secrets.token_urlsafe(18)
+        pin = f"{secrets.randbelow(1_000_000):06d}" if mode == "tunnel" else ""
+        share_html_path = ""
+        title = "CMDAI CODE"
+
+        if mode == "share":
+            sm = SessionManager(project_dir=str(wd))
+            loaded = sm.load_session(sid) if sid else None
+            if not loaded:
+                sessions = sm.list_sessions(str(wd)) or []
+                if sessions:
+                    sid = str(sessions[0].get("id") or "")
+                    loaded = sm.load_session(sid)
+            if not loaded:
+                return {"ok": False, "error": "No saved conversation found to share yet."}
+            title = str(loaded.get("title") or "CMDAI Session")
+            tmp_target = write_temp_share_html("", session_id=sid or "session")
+            share_html_path = export_session_to_html(
+                session_id=sid or "session",
+                messages=list(loaded.get("messages") or []),
+                stats=dict(loaded.get("stats") or {}),
+                model_id=str(loaded.get("model_id") or ""),
+                workdir=str(wd),
+                output_path=tmp_target,
+            )
+
+        proc = launch_tunnel_terminal(
+            mode=mode,
+            token=tok,
+            pin=pin,
+            share_html_path=share_html_path,
+            session_title=title,
+            session_id=sid,
+        )
+        state["share_procs"].append({"mode": mode, "pin": pin, "title": title, "proc": proc})
+        return {"ok": True, "mode": mode, "pin": pin, "title": title}
+
+    @app.post("/api/share/stop")
+    def api_share_stop() -> Dict[str, Any]:
+        stopped = 0
+        for rec in list(state["share_procs"]):
+            p = rec.get("proc")
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                    stopped += 1
+                except Exception:
+                    pass
+        state["share_procs"] = []
+        return {"ok": True, "stopped": stopped}
 
     ui_dir = resolved_root / "web" / "ui"
     if not ui_dir.is_dir():

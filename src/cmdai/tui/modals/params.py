@@ -43,13 +43,10 @@ class ParamEditScreen(ModalScreen[Optional[Dict[str, Any]]]):
             yield Input(value=str(self._current), id="param-value", select_on_focus=False)
             if self._key == "max_tokens":
                 yield Static("[dim]0 = unlimited / default model maximum[/dim]")
-
-            with Horizontal(id="modal-footer"):
-                yield Static(
-                    f"[dim]{self._lo:g} – {self._hi:g} · [/][b #58a6ff]Save[/] enter   [dim]Cancel[/] esc",
-                    id="modal-footer-left",
-                )
-                yield Static("", id="modal-footer-right")
+            yield Static(
+                f"[#6e7681]Range {self._lo:g} – {self._hi:g}[/]",
+                id="param-range-hint",
+            )
 
     def on_mount(self) -> None:
         self.query_one("#param-value", Input).focus()
@@ -66,13 +63,13 @@ class ParamEditScreen(ModalScreen[Optional[Dict[str, Any]]]):
         try:
             val = self._cast(raw)
         except ValueError:
-            self.query_one("#modal-footer-left", Static).update(
+            self.query_one("#param-range-hint", Static).update(
                 f"[b #f85149]Not a valid number: {raw}[/]"
             )
             return
 
         if val < self._lo or val > self._hi:
-            self.query_one("#modal-footer-left", Static).update(
+            self.query_one("#param-range-hint", Static).update(
                 f"[b #f85149]{self._key} must be between {self._lo:g} and {self._hi:g}[/]"
             )
             return
@@ -104,10 +101,6 @@ class ParamsModal(ModalScreen[None]):
                 yield Static("[dim]esc[/]", id="modal-esc")
 
             yield OptionList(id="modal-list")
-
-            with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Edit[/] enter", id="modal-footer-left")
-                yield Static("[dim]changes apply immediately[/]", id="modal-footer-right")
 
     def on_mount(self) -> None:
         self._refresh_options()

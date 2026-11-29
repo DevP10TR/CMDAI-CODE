@@ -7,7 +7,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 
@@ -151,7 +151,7 @@ class CommitModal(ModalScreen[Optional[str]]):
                     yield Static("", id="diff-content-body")
 
             with Vertical(id="commit-box"):
-                yield Static("[bold white]Commit Message:[/] [dim](press Enter to commit)[/dim]", id="commit-label")
+                yield Static("[dim]Commit message[/dim]", id="commit-label")
                 yield Input(
                     value=self.suggested_msg,
                     placeholder="e.g. feat: update files",
@@ -160,9 +160,8 @@ class CommitModal(ModalScreen[Optional[str]]):
                 )
 
             with Horizontal(id="modal-footer"):
-                yield Static("[b #3fb950]Commit[/] enter in input   [b #58a6ff]Select file[/] ↑/↓   [dim]Cancel[/] esc", id="modal-footer-left")
-                cnt = len(self.file_list)
-                yield Static(f"[dim]{cnt} file{'s' if cnt != 1 else ''}[/]", id="modal-footer-right")
+                with Horizontal(id="diff-footer-actions"):
+                    yield Button("Commit", id="diff-commit-btn", variant="success")
 
     def on_mount(self) -> None:
         ol = self.query_one("#diff-file-list", OptionList)
@@ -170,6 +169,7 @@ class CommitModal(ModalScreen[Optional[str]]):
             ol.highlighted = 0
             self._display_file_diff(self.file_list[0])
         else:
+            self.query_one("#diff-preview-header", Static).styles.display = "none"
             body = self.query_one("#diff-content-body", Static)
             body.update("[dim]Workspace is clean. No uncommitted modifications found.[/dim]")
         self.query_one("#commit-input", Input).focus()
@@ -206,6 +206,10 @@ class CommitModal(ModalScreen[Optional[str]]):
             else:
                 t.append(line + "\n", style="#c9d1d9")
         body.update(t)
+
+    @on(Button.Pressed, "#diff-commit-btn")
+    def on_commit_btn_pressed(self, event: Button.Pressed) -> None:
+        self.action_do_commit()
 
     @on(Input.Submitted, "#commit-input")
     def on_input_submitted(self, event: Input.Submitted) -> None:

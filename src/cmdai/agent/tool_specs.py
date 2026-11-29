@@ -172,13 +172,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "system": {"type": "string", "description": "System instructions for the subagent"},
                 "task": {"type": "string", "description": "Task description to execute"},
                 "background": {"type": "boolean", "description": "Optional: set true to run the subagent in the background"},
+                "worktree": {"type": "boolean", "description": "Optional: run this subagent in an isolated git worktree branch under .cmdaicode/worktrees/"},
             },
             "required": ["name", "task"],
         },
     },
     {
         "name": "memory",
-        "description": "Save, list, remove, or clear persistent cross-session memory entries (project or global).",
+        "description": "Save, list, remove, or clear persistent cross-session project memory entries (.cmdaicode/memory.md).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -190,8 +191,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "content": {"type": "string", "description": "Fact or preference to remember (for 'add')."},
                 "scope": {
                     "type": "string",
-                    "enum": ["project", "global", "all"],
-                    "description": "Memory scope: 'project' (.cmdai/memory.md) or 'global' (~/.cmdai/memory.md).",
+                    "enum": ["project"],
+                    "description": "Memory scope: 'project' (.cmdaicode/memory.md).",
                 },
                 "index": {"type": "integer", "description": "1-based entry index to remove."},
                 "query": {"type": "string", "description": "Substring match to remove."},
@@ -305,15 +306,53 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["url", "task"],
         },
     },
+    {
+        "name": "exit_plan_mode",
+        "description": "Hand off the completed implementation plan from Planner to the Coder model for execution.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "plan": {"type": "string", "description": "Concrete step-by-step plan including files, changes, verification, and re-plan triggers."},
+            },
+            "required": ["plan"],
+        },
+    },
+    {
+        "name": "enter_plan_mode",
+        "description": "Hand control back from Coder to the Planner model when blocked, a verification failed twice, or a design decision is needed.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "What needs Planner review or re-planning."},
+                "summary": {"type": "string", "description": "Optional status summary of what was completed and what failed."},
+            },
+            "required": ["reason"],
+        },
+    },
 ]
 
 
 _PLAN_DISABLED_TOOLS = frozenset({"write", "edit", "multi_edit", "command"})
+_ORCHESTRATOR_ONLY_TOOLS = frozenset({"exit_plan_mode", "enter_plan_mode"})
+_TINY_CORE_TOOLS = frozenset({
+    "read",
+    "write",
+    "edit",
+    "multi_edit",
+    "ls",
+    "glob",
+    "search",
+    "command",
+    "git_status",
+    "git_diff",
+})
 
 
-def get_native_tool_schemas(mode: str = "auto") -> List[Dict[str, Any]]:
+def get_native_tool_schemas(mode: str = "auto", profile: str = "full") -> List[Dict[str, Any]]:
     """Return list of standard JSON Schema tool objects formatted for OpenAI/OpenRouter/Anthropic API calls."""
-    is_plan = str(mode or "auto").strip().lower() == "plan"
+    mode_l = str(mode or "auto").strip().lower()
+    prof_l = str(profile or "full").strip().lower()
+    is_plan = mode_l in ("plan", "orchestrator_plan")
     browser_on = False
     try:
         from ..core.settings import get_settings
@@ -322,14 +361,21 @@ def get_native_tool_schemas(mode: str = "auto") -> List[Dict[str, Any]]:
         pass
     schemas = []
     for tool in TOOL_DEFINITIONS:
-        if is_plan and tool.get("name") in _PLAN_DISABLED_TOOLS:
+        tname = str(tool.get("name") or "")
+        if prof_l == "tiny" and tname not in _TINY_CORE_TOOLS:
             continue
-        if tool.get("name") == "browser" and not browser_on:
+        if tname == "exit_plan_mode" and mode_l != "orchestrator_plan":
+            continue
+        if tname == "enter_plan_mode" and mode_l != "orchestrator_exec":
+            continue
+        if is_plan and tname in _PLAN_DISABLED_TOOLS:
+            continue
+        if tname == "browser" and not browser_on:
             continue
         schemas.append({
             "type": "function",
             "function": {
-                "name": tool["name"],
+                "name": tname,
                 "description": tool["description"],
                 "parameters": tool["parameters"],
             },
@@ -388,6 +434,13 @@ def format_tool_call_as_xml(tool_name: str, args: Dict[str, Any]) -> str:
         if system:
             return f'<tool:subagent name="{s_name}" system="{system}"{bg_attr}>{task}</tool:subagent>'
         return f'<tool:subagent name="{s_name}"{bg_attr}>{task}</tool:subagent>'
+    elif name == "exit_plan_mode":
+        plan_body = str(args.get("plan") or args.get("content") or args.get("text") or "")
+        return f'<tool:exit_plan_mode>{plan_body}</tool:exit_plan_mode>'
+    elif name == "enter_plan_mode":
+        reason_attr = _esc_attr(args.get("reason", ""))
+        summary_body = str(args.get("summary") or args.get("content") or args.get("text") or "")
+        return f'<tool:enter_plan_mode reason="{reason_attr}">{summary_body}</tool:enter_plan_mode>'
     else:
         # Generic attribute formatting
         attr_strs = [f'{k}="{_esc_attr(v)}"' for k, v in args.items() if isinstance(v, (str, int, float, bool))]

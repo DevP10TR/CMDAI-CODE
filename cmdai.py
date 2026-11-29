@@ -370,6 +370,25 @@ def main():
         from cmdai.core.doctor import run_doctor
         sys.exit(run_doctor())
 
+    if args.command == "tiny" or (args.command == "code" and str(args.path or "").lower() == "tiny"):
+        from cmdai.core.tiny_cli import run_tiny_cli
+        extra_dir = ""
+        for idx_a, raw_a in enumerate(sys.argv[1:]):
+            if raw_a.lower() == "tiny" and idx_a + 1 < len(sys.argv[1:]):
+                cand = sys.argv[1 + idx_a + 1]
+                if not cand.startswith("-"):
+                    extra_dir = cand
+                break
+        tiny_wd = os.path.abspath(args.workdir or extra_dir or os.getcwd())
+        sys.exit(
+            run_tiny_cli(
+                workdir=tiny_wd,
+                provider=args.provider,
+                model=args.model,
+                continue_session=args.continue_session,
+            )
+        )
+
     if args.command == "web" or (args.command == "code" and str(args.path or "").lower() == "web"):
         from cmdai.core.web_runner import run_web_ui
         # Do NOT force terminal CWD as workspace; let web_runner use saved workspace
@@ -449,6 +468,7 @@ def main():
   \x1b[1;97mUsage\x1b[0m
   \x1b[90m────────────────────────────────────────────────────────────────\x1b[0m
     \x1b[36mcmdai code [dir]\x1b[0m               Launch CMDAI CODE in the workspace
+    \x1b[36mcmdai code tiny [dir]\x1b[0m          Launch inline lightweight terminal mode (no alt-screen)
     \x1b[36mcmdai code web [--port 8787]\x1b[0m   Launch Rust-hosted CMDAI CODE Web UI locally
     \x1b[36mcmdai code tunnel\x1b[0m              Open Remote Tunnel (QR + PIN) in a new terminal
     \x1b[36mcmdai code help\x1b[0m                Show this CLI help without starting TUI

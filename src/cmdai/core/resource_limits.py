@@ -744,10 +744,47 @@ def should_summarize(current_token_count: int, context_limit: int) -> bool:
 
 
 def estimate_token_count(messages: List[Dict[str, Any]]) -> int:
+    import re
+    _B64_IMG_RE = re.compile(r"data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+", re.IGNORECASE)
     total_toks = 0
-    for m in messages:
-        c = str(m.get("content", ""))
-        total_toks += max(len(c.split()) * 4 // 3, len(c) // 3) + 4
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            s = str(m or "")
+            total_toks += max(len(s.split()) * 4 // 3, len(s) // 4) + 4
+            continue
+        content = m.get("content", "")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    ps = str(part or "")
+                    total_toks += max(len(ps.split()) * 4 // 3, len(ps) // 4)
+                    continue
+                ptype = str(part.get("type") or "").lower()
+                if ptype in ("image_url", "image"):
+                    total_toks += 765
+                else:
+                    txt = str(part.get("text") or part.get("content") or "")
+                    if "data:image/" in txt and ";base64," in txt:
+                        n_img = len(_B64_IMG_RE.findall(txt))
+                        txt = _B64_IMG_RE.sub("", txt)
+                        total_toks += n_img * 765
+                    total_toks += max(len(txt.split()) * 4 // 3, len(txt) // 4)
+        else:
+            c = "" if content is None else str(content)
+            if "data:image/" in c and ";base64," in c:
+                n_img = len(_B64_IMG_RE.findall(c))
+                c = _B64_IMG_RE.sub("", c)
+                total_toks += n_img * 765
+            total_toks += max(len(c.split()) * 4 // 3, len(c) // 4)
+
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    tc_str = f"{fn.get('name', '')} {fn.get('arguments', '')}"
+                    total_toks += max(len(tc_str.split()) * 4 // 3, len(tc_str) // 4) + 8
+        total_toks += 4
     return max(1, total_toks)
 
 

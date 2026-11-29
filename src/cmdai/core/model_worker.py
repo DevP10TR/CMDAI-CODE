@@ -217,6 +217,28 @@ class ModelWorker:
         chat_handler = _create_vision_chat_handler(path, mmproj_path) if mmproj_path else None
 
         def _create_llama(ctx_len: int, gpu_layers: int):
+            from .llama_server_runner import (
+                LlamaServerProxy,
+                find_llama_server_binary,
+                find_matching_dspark,
+                needs_llama_server_proxy,
+            )
+
+            dspark_path = find_matching_dspark(path)
+            srv_exe = find_llama_server_binary()
+            if srv_exe and (dspark_path is not None or needs_llama_server_proxy(path)):
+                return (
+                    LlamaServerProxy(
+                        model_path=path,
+                        n_gpu_layers=gpu_layers,
+                        n_ctx=ctx_len,
+                        mmproj_path=mmproj_path or None,
+                        dspark_path=dspark_path,
+                        server_exe=srv_exe,
+                    ),
+                    ctx_len,
+                )
+
             kwargs: Dict[str, Any] = {
                 "model_path": path,
                 "n_ctx": ctx_len,
@@ -236,6 +258,18 @@ class ModelWorker:
                 kwargs.pop("type_v", None)
                 return Llama(**kwargs), ctx_len
             except Exception:
+                if srv_exe:
+                    return (
+                        LlamaServerProxy(
+                            model_path=path,
+                            n_gpu_layers=gpu_layers,
+                            n_ctx=ctx_len,
+                            mmproj_path=mmproj_path or None,
+                            dspark_path=dspark_path,
+                            server_exe=srv_exe,
+                        ),
+                        ctx_len,
+                    )
                 if ctx_len > 8192:
                     kwargs["n_ctx"] = 8192
                     return Llama(**kwargs), 8192
@@ -243,6 +277,10 @@ class ModelWorker:
 
         try:
             if self.llm is not None:
+                try:
+                    self.llm.close()
+                except Exception:
+                    pass
                 del self.llm
                 self.llm = None
 

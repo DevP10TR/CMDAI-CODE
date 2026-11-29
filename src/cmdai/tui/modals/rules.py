@@ -37,11 +37,17 @@ class RulesModal(ModalScreen[Optional[str]]):
         color: #8b949e;
         margin: 0 0 1 0;
     }
-    RulesModal #sp-text {
+    RulesModal #sp-text,
+    RulesModal #sp-text:focus {
         height: 1fr;
         min-height: 10;
-        background: #161b22;
+        background: #0d1117;
+        background-tint: transparent;
         border: none;
+    }
+    RulesModal #sp-text .text-area--cursor {
+        background: #ffffff;
+        color: #0d1117;
     }
     """
 
@@ -64,8 +70,8 @@ class RulesModal(ModalScreen[Optional[str]]):
                 placeholder="Write project instructions for AGENTS.md... Press Ctrl+S to save.",
             )
             with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Save[/] ctrl+s", id="modal-footer-left")
-                yield Static("[dim]esc close[/]", id="modal-footer-right")
+                yield Static("[#8b949e]Ctrl+S[/] [#6e7681]Save[/]", id="modal-footer-left")
+                yield Static("", id="modal-footer-right")
 
     def _update_meta(self, content: str) -> None:
         tok = _estimate_rule_tokens(content)

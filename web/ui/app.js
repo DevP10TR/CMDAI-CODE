@@ -98,24 +98,21 @@ const DEFAULT_VISIBLE_MODELS = [
 
 const MODE_ORDER = ["auto", "code", "plan"];
 
-// CLI agent commands only (synced from CMDAI CODE CLI COMMANDS_DOC, excluding modal/exit navigation)
+// CLI agent workflow commands for the input `/` autocomplete popup (other commands remain executable in runSlashCommand)
 const SLASH_COMMANDS = [
   { cmd: "/summarize", icon: "file-text", desc: "Summarize conversation history into compact context handoff" },
-  { cmd: "/plan", icon: "list-check", desc: "Switch to read-only planning mode and create a step-by-step plan" },
+  { cmd: "/plan", icon: "list-check", desc: "Switch to read-only planning mode and inspect plan checklist" },
   { cmd: "/todo", icon: "checkbox", desc: "Project tasks & TODO checklist manager" },
   { cmd: "/diff", icon: "git-compare", desc: "Review working changes and diff hunks" },
   { cmd: "/commit", icon: "git-commit", desc: "Inspect git changes and draft a clean commit message" },
-  { cmd: "/revert", icon: "history", desc: "Revert file modifications from current turn" },
+  { cmd: "/revert", icon: "history", desc: "Open checkpoints / revert file modifications" },
   { cmd: "/map", icon: "sparkles", desc: "Preview the AST Repo Map sent to the model" },
-  { cmd: "/ctx", icon: "bulb", desc: "Inspect context token usage and pinned files" },
+  { cmd: "/ctx", icon: "bulb", desc: "Inspect context token usage and manage pinned files" },
   { cmd: "/add", icon: "checkup", desc: "Pin files to conversation context (@)" },
-  { cmd: "/drop", icon: "eraser", desc: "Remove pinned files from conversation context" },
-  { cmd: "/memory", icon: "file-text", desc: "View and manage cross-session persistent memory (.cmdai/memory.md)" },
+  { cmd: "/drop", icon: "eraser", desc: "Remove pinned files or attached images from context" },
+  { cmd: "/memory", icon: "file-text", desc: "View and manage cross-session project memory (.cmdaicode/memory.md)" },
   { cmd: "/rules", icon: "file-text", desc: "View and edit project instructions (AGENTS.md)" },
-  { cmd: "/mode", icon: "tool", desc: "Toggle/cycle agent execution mode (auto / code / plan)" },
-  { cmd: "/thinking", icon: "bulb", desc: "Show or set thinking effort level" },
-  { cmd: "/system", icon: "sparkles", desc: "Inspect or switch system prompt" },
-  { cmd: "/new", icon: "eraser", desc: "Start a fresh conversation" },
+  { cmd: "/system", icon: "sparkles", desc: "Pick, create or switch system prompt" },
 ];
 
 function getSlashCommandIconHtml(iconKey) {
@@ -1276,6 +1273,7 @@ function togglePinnedFile(path, forcePin = null) {
     else if (!add && idx !== -1) state.pinnedFiles.splice(idx, 1);
   }
   renderPinnedChips();
+  syncChatBottomPadding();
 }
 
 async function loadCheckpointsOverlay() {
@@ -2351,6 +2349,18 @@ function appendUserBubble(text, timeStr = "", images = []) {
 
 function formatCliToolTitle(name = "") {
   const n = String(name || "").toLowerCase();
+  if (n === "multi_edit") return "Multi Edit";
+  if (n === "code_search") return "Code Search";
+  if (n === "git_status") return "Git Status";
+  if (n === "git_diff") return "Git Diff";
+  if (n === "bugs") return "Bugs Search";
+  if (n === "screenshot") return "Screenshot";
+  if (n === "shots") return "Shots";
+  if (n === "vision") return "Vision";
+  if (n === "memory") return "Memory";
+  if (n === "glob") return "Glob";
+  if (n === "subagent") return "Subagent";
+  if (n === "browser") return "Browser";
   if (n.includes("read")) return "Read";
   if (n.includes("write") || n.includes("create")) return "Write";
   if (n.includes("edit") || n.includes("patch") || n.includes("replace")) return "Edit";
@@ -2390,11 +2400,15 @@ function getToolIconSvg(name = "") {
   const n = String(name || "").toLowerCase();
   let d = `<path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/>`;
   if (n.includes("read")) d = `<path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/><path d="M9 9l1 0"/><path d="M9 13l6 0"/><path d="M9 17l6 0"/>`;
-  else if (n.includes("write") || n.includes("edit") || n.includes("patch")) d = `<path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4"/><path d="M13.5 6.5l4 4"/>`;
+  else if (n.includes("write") || n.includes("edit") || n.includes("patch") || n === "multi_edit") d = `<path d="M4 20h4l10.5 -10.5a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4"/><path d="M13.5 6.5l4 4"/>`;
   else if (n.includes("run") || n.includes("command") || n.includes("shell") || n.includes("cmd")) d = `<path d="M8 9l3 3l-3 3"/><path d="M13 15l3 0"/><path d="M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z"/>`;
-  else if (n.includes("search") || n.includes("grep") || n.includes("glob") || n.includes("find")) d = `<path d="M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/>`;
+  else if (n === "bugs") d = `<path d="M9 9v-1a3 3 0 0 1 6 0v1"/><path d="M8 9h8a6 6 0 0 1 1 3v3a5 5 0 0 1 -10 0v-3a6 6 0 0 1 1 -3"/><path d="M3 13l4 0"/><path d="M17 13l4 0"/><path d="M12 20l0 -6"/>`;
+  else if (n === "screenshot" || n === "shots" || n === "vision") d = `<path d="M5 7h1a2 2 0 0 0 2 -2a1 1 0 0 1 1 -1h6a1 1 0 0 1 1 1a2 2 0 0 0 2 2h1a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2"/><path d="M9 13a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/>`;
+  else if (n === "git_status" || n === "git_diff") d = `<path d="M6 3v12"/><path d="M18 9a3 3 0 1 0 0 -6a3 3 0 0 0 0 6z"/><path d="M6 21a3 3 0 1 0 0 -6a3 3 0 0 0 0 6z"/><path d="M18 9a9 9 0 0 1 -9 9"/>`;
+  else if (n === "memory") d = `<path d="M15.5 13a3.5 3.5 0 0 0 -3.5 3.5v1a3.5 3.5 0 0 0 7 0v-1.8"/><path d="M8.5 13a3.5 3.5 0 0 1 3.5 3.5v1a3.5 3.5 0 0 1 -7 0v-1.8"/><path d="M12 16v-11a3 3 0 0 1 6 0v2"/><path d="M12 5a3 3 0 0 0 -6 0v2"/>`;
+  else if (n.includes("search") || n.includes("grep") || n.includes("glob") || n.includes("find") || n === "code_search") d = `<path d="M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/>`;
   else if (n.includes("ls") || n.includes("list") || n.includes("dir")) d = `<path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"/>`;
-  else if (n.includes("web")) d = `<path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/>`;
+  else if (n.includes("web") || n === "browser") d = `<path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/>`;
   else if (n.includes("todo") || n.includes("scratch")) d = `<path d="M9 11l3 3l8 -8"/><path d="M20 12v6a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2h9"/>`;
   return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 }
@@ -2495,16 +2509,19 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
       <span class="cli-loading-text">Generating...</span>
     </div>
     <div class="turn-flow"></div>
+    <div class="turn-shots-slot"></div>
     <div class="diff-slot"></div>
     <div class="files-changed-slot"></div>
   `;
   const loadingEl = card.querySelector(".cli-loading-block");
   const hideLoading = () => loadingEl?.classList.add("hidden");
   const turnFlow = card.querySelector(".turn-flow");
+  const shotsSlot = card.querySelector(".turn-shots-slot");
   const diffSlot = card.querySelector(".diff-slot");
   const fcSlot = card.querySelector(".files-changed-slot");
   const pendingTools = [];
   const changedFilesMap = new Map();
+  const capturedShots = [];
 
   let curSegType = null; // "thinking" | "tools" | "md"
   let curThinkBody = null;
@@ -2721,7 +2738,7 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
         bodyEl.textContent = lines.join("\n");
       }
       const tLow = String(ev.name || "").toLowerCase();
-      if (ok && (tLow === "write" || tLow === "edit" || tLow === "patch" || ev.diff)) {
+      if (ok && (tLow === "write" || tLow === "edit" || tLow === "patch" || tLow === "multi_edit" || ev.diff)) {
         const fPath = String(ev.diff?.path || "").trim() || (() => {
           const pMatch = argsText.match(/path=([^,]+)/i);
           return (pMatch ? pMatch[1] : argsText).trim().replace(/^['"]|['"]$/g, "");
@@ -2730,7 +2747,7 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
           const entry = {
             path: fPath,
             added: Number(ev.diff?.added ?? 1),
-            removed: Number(ev.diff?.removed ?? (tLow === "edit" ? 1 : 0)),
+            removed: Number(ev.diff?.removed ?? (tLow === "edit" || tLow === "multi_edit" ? 1 : 0)),
             unified: String(ev.diff?.unified || preview || ""),
           };
           changedFilesMap.set(fPath, entry);
@@ -2738,6 +2755,29 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
           state.sessionChanges.set(fPath, entry);
         }
       }
+    },
+    addShotCapture(cap) {
+      if (!cap || !shotsSlot) return;
+      const imgSrc = String(cap.data_url || cap.thumbnail || "").trim();
+      if (!imgSrc) return;
+      if (capturedShots.some((s) => (cap.path && s.path === cap.path) || s.data_url === imgSrc)) return;
+      capturedShots.push({ ...cap, data_url: imgSrc });
+      let strip = shotsSlot.querySelector(".turn-shots-strip");
+      if (!strip) {
+        strip = document.createElement("div");
+        strip.className = "turn-shots-strip";
+        shotsSlot.appendChild(strip);
+      }
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "turn-shot-card";
+      const lbl = String(cap.label || "Screenshot");
+      const sub = String(cap.url || cap.path || "");
+      item.innerHTML = `<img src="${imgSrc}" alt="${escapeHtml(lbl)}" /><div class="turn-shot-cap" title="${escapeHtml(sub || lbl)}">${escapeHtml(lbl)}</div>`;
+      item.addEventListener("click", () => openImageLightbox(imgSrc, sub ? `${lbl} · ${sub}` : lbl));
+      strip.appendChild(item);
+      const cs = document.getElementById("chat-scroll");
+      if (cs && cs.scrollHeight - cs.scrollTop - cs.clientHeight < 260) cs.scrollTop = cs.scrollHeight;
     },
     showDiff(diff) {
       hideLoading();
@@ -3082,6 +3122,7 @@ async function dispatchAgentPrompt(promptText, attachedImages = null) {
         else if (ev.type === "todo_update") renderComposerTodoBar(ev.todos || []);
         else if (ev.type === "approval_request") showApprovalBar(ev);
         else if (ev.type === "diff_proposal") card.showDiff(ev.diff);
+        else if (ev.type === "shot_captured") card.addShotCapture(ev);
         else if (ev.type === "token") {
           card.appendToken(ev.text || "");
           const cs = document.getElementById("chat-scroll");
@@ -3157,6 +3198,7 @@ function openSettingsAtTab(tabId) {
   document.querySelectorAll(".settings-pane").forEach((p) => p.classList.remove("active"));
   document.querySelector(`.settings-tab[data-stab="${tabId}"]`)?.classList.add("active");
   document.getElementById(`stab-${tabId}`)?.classList.add("active");
+  if (tabId === "permissions") loadToolsCatalog();
 }
 
 function openRulesModal() {
@@ -3423,7 +3465,7 @@ async function renderProjectSettingsPane(wsPath, opts = {}) {
           <div class="ag-card-row">
             <div>
               <div class="ag-row-title">No workspace skills defined</div>
-              <div class="ag-row-desc">Add markdown skills inside <code>.cmdai/skills/</code> in this repository to enable project-specific skills.</div>
+              <div class="ag-row-desc">Add markdown skills inside <code>.cmdaicode/skills/</code> in this repository to enable project-specific skills.</div>
             </div>
           </div>`;
       } else {
@@ -3455,6 +3497,135 @@ async function runSlashCommand(rawInput) {
   switch (cmd) {
     case "/new":
       startNewConversation(true);
+      toast("Started new conversation");
+      return true;
+    case "/help":
+      openSettingsAtTab("shortcuts");
+      return true;
+    case "/models":
+      openModelsView("show_in_input");
+      return true;
+    case "/hf":
+      openModelsView("hf");
+      return true;
+    case "/voicemodel":
+      openModelsView("voice");
+      return true;
+    case "/loader":
+      openModelsView("engine");
+      return true;
+    case "/modelinfo": {
+      const m = await ensureModelMeta(state.activeProvider, state.activeModel);
+      toast(`${m?.name || state.activeModel} · thinking=${m?.thinking ? state.reasoningLevel : "no"} · source=${m?.source || "catalog"}`);
+      return true;
+    }
+    case "/mode": {
+      const target = arg.toLowerCase();
+      if (["auto", "plan", "code"].includes(target)) {
+        state.mode = normalizeMode(target);
+        updateModeUI();
+        await fetch("/api/settings/general", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: state.mode }),
+        }).catch(() => {});
+        toast(`Agent mode: ${state.mode}`);
+      } else {
+        await cycleAgentMode();
+      }
+      return true;
+    }
+    case "/thinking": {
+      const lvl = arg.toLowerCase();
+      if (["off", "low", "medium", "high"].includes(lvl)) {
+        state.reasoningLevel = lvl;
+        await fetch("/api/settings/general", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reasoning_level: lvl }),
+        }).catch(() => {});
+        syncReasoningUI(findModelMeta(state.activeProvider, state.activeModel));
+        toast(`Thinking level: ${lvl}`);
+      } else {
+        await cycleThinkingLevel();
+      }
+      return true;
+    }
+    case "/plan":
+      state.mode = "plan";
+      updateModeUI();
+      await fetch("/api/settings/general", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "plan" }),
+      }).catch(() => {});
+      if (arg) await dispatchAgentPrompt(arg);
+      else await openPlanModal();
+      return true;
+    case "/sessions":
+      document.getElementById("left-sidebar")?.classList.remove("collapsed");
+      document.getElementById("btn-expand-sidebar")?.classList.add("hidden");
+      toast(`${state.sessions.length} conversations across ${state.workspaces.length} projects`);
+      return true;
+    case "/tunnel":
+      if (arg.toLowerCase() === "stop") await stopShareTunnels();
+      else await openShareTunnelModal("tunnel");
+      return true;
+    case "/share":
+      await openShareTunnelModal("share");
+      return true;
+    case "/live":
+      if (arg.toLowerCase() === "stop") await stopShareTunnels();
+      else await openShareTunnelModal("live");
+      return true;
+    case "/unshare":
+      await stopShareTunnels();
+      return true;
+    case "/browser": {
+      const sub = arg.toLowerCase();
+      if (!sub || sub === "status") {
+        await openSecondaryPanel("browser");
+      } else if (sub === "on" || sub === "off") {
+        const enabled = sub === "on";
+        const resp = await fetch("/api/settings/general", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ browser_enabled: enabled }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (state.bootstrap) state.bootstrap.general_settings = data.general_settings;
+          applyGeneralSettingsToModal(data.general_settings || {});
+        }
+        toast(`Browser Control ${enabled ? "enabled" : "disabled"}`);
+      } else if (sub === "close") {
+        const res = await fetch("/api/browser/close", { method: "POST" });
+        if (res.ok) applyBrowserState({ running: false, has_frame: false, console_logs: [], console_errors: 0 });
+        toast("Headless browser closed");
+      } else if (sub.startsWith("open ")) {
+        const url = arg.slice(5).trim();
+        await openSecondaryPanel("browser");
+        if (url) {
+          const res = await fetch("/api/browser/open", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (data.state) applyBrowserState(data.state);
+          if (!data.ok && data.error) toast(data.error);
+        }
+      } else {
+        await openSecondaryPanel("browser");
+      }
+      return true;
+    }
+    case "/bg":
+      await openSecondaryPanel("tasks");
+      return true;
+    case "/todo":
+      if (arg) await dispatchAgentPrompt(arg);
+      else toggleComposerPopover("popover-tasks", true, true);
       return true;
     case "/files":
     case "/editor":
@@ -3462,72 +3633,53 @@ async function runSlashCommand(rawInput) {
       return true;
     case "/diff":
     case "/review":
-    case "/revert":
       await openSecondaryPanel("review");
       return true;
-    case "/map":
-      await openSecondaryPanel("map");
-      return true;
-    case "/terminal":
+    case "/verify":
       await openSecondaryPanel("terminal");
+      toast(arg ? `Run in terminal: ${arg}` : "Terminal opened — run your test command (e.g. pytest -q, npm test, cargo check)");
       return true;
-    case "/models":
-      openModelsView("show_in_input");
-      return true;
-    case "/modelinfo": {
-      const m = await ensureModelMeta(state.activeProvider, state.activeModel);
-      toast(`${m?.name || state.activeModel} · thinking=${m?.thinking ? state.reasoningLevel : "no"} · source=${m?.source || "catalog"}`);
-      return true;
-    }
-    case "/mode":
-      await cycleAgentMode();
-      return true;
-    case "/thinking":
-      await cycleThinkingLevel();
-      return true;
-    case "/settings":
-    case "/params":
-      openSettingsAtTab("agent");
-      return true;
-    case "/rules":
-    case "/agents":
-      await openRulesModal();
-      return true;
-    case "/loader":
-    case "/updatesettings":
-      openModelsView("engine");
-      return true;
-    case "/bg":
-      await openSecondaryPanel("tasks");
-      return true;
-    case "/mcp":
-      await openSecondaryPanel("mcp");
-      return true;
+    case "/revert":
     case "/checkpoints":
       await openSecondaryPanel("checkpoints");
-      return true;
-    case "/sync":
-      await openSecondaryPanel("sync");
-      return true;
-    case "/help":
-      openSettingsAtTab("shortcuts");
-      return true;
-    case "/sessions":
-      document.getElementById("left-sidebar")?.classList.remove("collapsed");
-      document.getElementById("btn-expand-sidebar")?.classList.add("hidden");
-      toast(`${state.sessions.length} conversations across ${state.workspaces.length} projects`);
+      toast("Checkpoints opened — select a snapshot to revert");
       return true;
     case "/branch":
     case "/git":
       await populateBranchPopover();
       toggleComposerPopover("popover-branch", true, true);
       return true;
-    case "/cd":
-      if (arg) await switchWorkspacePath(arg);
-      else openNewProjectPane();
+    case "/worktree":
+      toast("Isolated worktrees are created in CLI/TUI (`cmdai --worktree` or `/worktree create|merge|remove`) or via `subagent` with `worktree: true`.");
+      return true;
+    case "/commit":
+      await dispatchAgentPrompt("Inspect git status and git diff, then propose a concise conventional commit message.");
+      return true;
+    case "/summarize":
+      await dispatchAgentPrompt("Summarize the key decisions, files changed, and next steps from this conversation into a concise handoff.");
+      return true;
+    case "/ctx":
+      await openContextModal();
+      return true;
+    case "/map":
+      await openSecondaryPanel("map");
+      return true;
+    case "/stats":
+      await openStatsModal();
+      return true;
+    case "/settings":
+    case "/params":
+      openSettingsAtTab("agent");
+      return true;
+    case "/updatesettings":
+      openSettingsAtTab("agent");
+      setTimeout(() => document.getElementById("settings-updates-section")?.scrollIntoView({ behavior: "smooth" }), 50);
+      return true;
+    case "/tools":
+      openSettingsAtTab("permissions");
       return true;
     case "/add":
-      if (arg && state.filePaths.includes(arg)) {
+      if (arg) {
         togglePinnedFile(arg, true);
       } else {
         const inp = document.getElementById("composer-input");
@@ -3538,60 +3690,82 @@ async function runSlashCommand(rawInput) {
         }
       }
       return true;
-    case "/drop":
-      state.pinnedFiles = [];
-      state.attachedImages = [];
-      renderPinnedChips();
-      syncChatBottomPadding();
-      toast("Cleared attached context and images");
-      return true;
-    case "/ctx":
-      toast(`Project: ${state.workdir} · Attached files: ${state.pinnedFiles.length}`);
-      return true;
-    case "/stats": {
-      const turns = document.querySelectorAll(".msg-assistant-turn").length;
-      toast(`Session stats: ${turns} turns · Model: ${state.activeModel} · Mode: ${state.mode}`);
+    case "/drop": {
+      if (arg) {
+        const needle = arg.replace(/^@/, "").trim().toLowerCase();
+        const dropped = [];
+        state.pinnedFiles = (state.pinnedFiles || []).filter((p) => {
+          const norm = String(p || "").toLowerCase();
+          const base = norm.split("/").pop();
+          const match = norm === needle || norm.endsWith(`/${needle}`) || base === needle;
+          if (match) dropped.push(p);
+          return !match;
+        });
+        state.attachedImages = (state.attachedImages || []).filter((img) => {
+          const nm = String(img?.name || "").toLowerCase();
+          const match = nm === needle || nm.includes(needle);
+          if (match) dropped.push(img.name || "image");
+          return !match;
+        });
+        renderPinnedChips();
+        syncChatBottomPadding();
+        if (dropped.length) toast(`Dropped ${dropped.length} item(s): ${dropped.join(", ")}`);
+        else toast(`No attached file or image matching "${arg}"`);
+      } else {
+        const total = (state.pinnedFiles?.length || 0) + (state.attachedImages?.length || 0);
+        if (!total) {
+          toast("No pinned files or images to drop (use @ to pin a file or drop an image)");
+        } else {
+          state.pinnedFiles = [];
+          state.attachedImages = [];
+          renderPinnedChips();
+          syncChatBottomPadding();
+          toast(`Dropped ${total} attached item(s) from context`);
+        }
+      }
       return true;
     }
-    case "/memory":
-      await openSecondaryPanel("files");
-      await editor.openFile(".cmdai/memory.md", 1).catch(() => toast("No .cmdai/memory.md yet"));
-      return true;
-    case "/custom":
-    case "/plugins":
-      openProjectSettings(state.workdir);
-      return true;
-    case "/new":
-      startNewConversation(true);
-      toast("Started new conversation");
-      return true;
-    case "/summarize":
-      await dispatchAgentPrompt("Summarize the key decisions, files changed, and next steps from this conversation into a concise handoff.");
-      return true;
-    case "/plan":
-      state.mode = "plan";
-      updateModeUI();
-      if (arg) await dispatchAgentPrompt(arg);
-      else toast("Switched to plan mode — describe the task to plan");
-      return true;
-    case "/todo":
-      await dispatchAgentPrompt("Scan workspace TODOs and list prioritized action items.");
-      return true;
-    case "/commit":
-      await dispatchAgentPrompt("Inspect git status and git diff, then propose a concise conventional commit message.");
-      return true;
-    case "/revert":
-      await openSecondaryPanel("checkpoints");
-      toast("Checkpoints opened — select a snapshot to revert");
+    case "/mcp":
+      await openSecondaryPanel("mcp");
       return true;
     case "/system":
-      await dispatchAgentPrompt("Describe the active CMDAI CODE agent rules, tools, and modes.");
+      await openSystemPromptModal();
+      return true;
+    case "/custom":
+      await openCustomCommandsModal();
+      return true;
+    case "/plugins":
+      await openPluginsModal();
+      return true;
+    case "/memory":
+      await openMemoryModal();
+      return true;
+    case "/rules":
+    case "/agents":
+      await openRulesModal();
+      return true;
+    case "/changelog":
+      await openReleasesModal();
+      return true;
+    case "/update":
+      await openUpdateModal();
+      return true;
+    case "/cd":
+      if (arg) await switchWorkspacePath(arg);
+      else openNewProjectPane();
+      return true;
+    case "/terminal":
+      await openSecondaryPanel("terminal");
+      return true;
+    case "/sync":
+      await openSecondaryPanel("sync");
       return true;
     case "/exit":
       closeSecondaryPanel();
       closeModelsView();
       closeAllComposerPopovers();
-      toast("Closed panels");
+      closeAllParityModals();
+      toast("Closed panels and modals");
       return true;
     default:
       return false;
@@ -3966,6 +4140,8 @@ function openModelsView(navTab = null) {
   if (navTab) state.modelsNav = navTab;
   if (!state.modalProvider) state.modalProvider = state.activeProvider || getAllProviders()[0]?.id || "openrouter";
   renderModelsView();
+  if (state.modelsNav === "voice") refreshVoiceStatus();
+  else if (state.modelsNav === "hf") runHfSearch();
   mobileUI.syncNav();
 }
 
@@ -4109,9 +4285,13 @@ function renderModelsView() {
   if (state.modelsNav === "engine") {
     const loaderSel = document.getElementById("engine-loader-select");
     const portInp = document.getElementById("engine-port-input");
+    const srvEnabled = document.getElementById("set-server-enabled");
+    const srvHost = document.getElementById("set-server-host");
     const gs = state.bootstrap?.general_settings || {};
     if (loaderSel && gs.active_loader) loaderSel.value = gs.active_loader;
     if (portInp && gs.server_port) portInp.value = String(gs.server_port);
+    if (srvEnabled) srvEnabled.checked = gs.server_enabled !== false;
+    if (srvHost) srvHost.value = gs.server_host || "127.0.0.1";
 
     const engList = document.getElementById("engine-local-models-list");
     if (engList) {
@@ -4138,7 +4318,7 @@ function renderModelsView() {
     return;
   }
 
-  if (state.modelsNav === "add_provider") {
+  if (state.modelsNav === "voice" || state.modelsNav === "hf" || state.modelsNav === "add_provider") {
     return;
   }
 
@@ -4590,12 +4770,19 @@ function applyGeneralSettingsToModal(gs) {
   const setChk = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined) el.checked = Boolean(val); };
 
   setSegValue("set-agent-mode", normalizeMode(gs.mode));
+  setChk("set-agent-enabled", gs.agent_enabled !== false);
+  setVal("set-max-steps", gs.max_steps ?? 25);
   setVal("set-temperature", gs.temperature ?? 0.2);
   setVal("set-top-p", gs.top_p ?? 0.95);
   setVal("set-rep-penalty", gs.repetition_penalty ?? 1.1);
+  setVal("set-max-tokens", gs.max_tokens ?? 0);
+  setVal("set-subagent-provider", gs.subagent_provider ?? "");
   setVal("set-subagent-model", gs.subagent_model ?? "");
   setChk("set-auto-repomap", gs.auto_repo_map !== false);
   setChk("set-browser-enabled", Boolean(gs.browser_enabled));
+  setChk("set-check-start", gs.check_on_start !== false);
+  setChk("set-auto-update", Boolean(gs.auto_update));
+  setVal("set-update-interval", gs.interval_hours ?? 24);
 
   setSegValue("set-perm-read", gs.perm_read || "allow");
   setSegValue("set-perm-write", gs.perm_write || "ask");
@@ -4605,8 +4792,15 @@ function applyGeneralSettingsToModal(gs) {
 
   setChk("set-enable-anim", gs.enable_thinking_animation !== false);
   setChk("set-hide-ctx-type", gs.hide_context_on_type !== false);
+  setChk("set-confirm-exit", Boolean(gs.confirm_exit));
+  setChk("set-auto-copy", gs.auto_copy_selection !== false);
   document.body.classList.toggle("no-anim", gs.enable_thinking_animation === false);
   document.getElementById("composer-dock")?.classList.toggle("no-hide-ctx", gs.hide_context_on_type === false);
+
+  setChk("set-server-enabled", gs.server_enabled !== false);
+  setVal("set-server-host", gs.server_host || "127.0.0.1");
+  setVal("engine-port-input", gs.server_port ?? 8080);
+  if (gs.active_loader) setVal("engine-loader-select", gs.active_loader);
 
   setVal("set-editor-fontsize", gs.font_size ?? 13);
   setVal("set-editor-tabsize", gs.tab_size ?? 4);
@@ -4896,28 +5090,44 @@ function bindEvents() {
     document.getElementById("composer-input")?.focus();
   });
 
-  // Drag & Drop images directly onto chat stage / composer
+  // Prevent browser navigation on file drops anywhere in window, and attach images/workspace files in chat
   const viewChatEl = document.getElementById("view-chat");
   const compShellEl = document.querySelector(".composer-shell-frame");
   let _chatDragDepth = 0;
-  const _hasFilesDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+  const _hasFilesDrag = (e) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    return types.includes("Files") || (e.dataTransfer?.files?.length || 0) > 0;
+  };
   const _setDragHighlight = (on) => {
     viewChatEl?.classList.toggle("drag-over-chat", on);
     compShellEl?.classList.toggle("drag-over", on);
   };
+  window.addEventListener("dragover", (e) => {
+    if (_hasFilesDrag(e)) {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = viewChatEl?.classList.contains("active") ? "copy" : "none";
+    }
+  });
+  window.addEventListener("drop", (e) => {
+    if (_hasFilesDrag(e)) {
+      e.preventDefault();
+    }
+  });
   viewChatEl?.addEventListener("dragenter", (e) => {
-    if (document.body.classList.contains("spectate-readonly") || !_hasFilesDrag(e)) return;
+    if (!_hasFilesDrag(e)) return;
     e.preventDefault();
+    if (document.body.classList.contains("spectate-readonly")) return;
     _chatDragDepth += 1;
     _setDragHighlight(true);
   });
   viewChatEl?.addEventListener("dragover", (e) => {
-    if (document.body.classList.contains("spectate-readonly") || !_hasFilesDrag(e)) return;
+    if (!_hasFilesDrag(e)) return;
     e.preventDefault();
+    if (document.body.classList.contains("spectate-readonly")) return;
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     _setDragHighlight(true);
   });
-  viewChatEl?.addEventListener("dragleave", (e) => {
+  viewChatEl?.addEventListener("dragleave", () => {
     if (document.body.classList.contains("spectate-readonly")) return;
     if (_chatDragDepth > 0) _chatDragDepth -= 1;
     if (_chatDragDepth <= 0) {
@@ -4926,18 +5136,35 @@ function bindEvents() {
     }
   });
   viewChatEl?.addEventListener("drop", async (e) => {
-    if (document.body.classList.contains("spectate-readonly")) return;
-    _chatDragDepth = 0;
-    _setDragHighlight(false);
-    const files = Array.from(e.dataTransfer?.files || []);
-    if (!files.length) return;
-    const imgFiles = files.filter((f) => isImageAttachmentFile(f));
-    if (!imgFiles.length) return;
+    if (!_hasFilesDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
-    for (const f of imgFiles) {
-      await addImageAttachmentFromFile(f);
+    _chatDragDepth = 0;
+    _setDragHighlight(false);
+    if (document.body.classList.contains("spectate-readonly")) return;
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    const pinnedNames = [];
+    const unknownNames = [];
+    for (const f of files) {
+      if (isImageAttachmentFile(f)) {
+        await addImageAttachmentFromFile(f);
+      } else {
+        const fname = String(f.name || "").trim();
+        const lower = fname.toLowerCase();
+        const matched = (state.filePaths || []).find(
+          (p) => p.toLowerCase() === lower || p.toLowerCase().endsWith(`/${lower}`)
+        );
+        if (matched) {
+          togglePinnedFile(matched, true);
+          pinnedNames.push(matched);
+        } else if (fname) {
+          unknownNames.push(fname);
+        }
+      }
     }
+    if (pinnedNames.length) toast(`Pinned file(s): ${pinnedNames.join(", ")}`);
+    if (unknownNames.length) toast(`Not a workspace file or image: ${unknownNames.join(", ")} (use @ to attach files)`);
     document.getElementById("composer-input")?.focus();
   });
 
@@ -5325,16 +5552,18 @@ function bindEvents() {
   document.getElementById("btn-engine-save")?.addEventListener("click", async () => {
     const loader = document.getElementById("engine-loader-select")?.value || "vulkan";
     const port = Number(document.getElementById("engine-port-input")?.value || 8080);
+    const server_enabled = Boolean(document.getElementById("set-server-enabled")?.checked);
+    const server_host = (document.getElementById("set-server-host")?.value || "127.0.0.1").trim() || "127.0.0.1";
     const resp = await fetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ active_loader: loader, server_port: port }),
+      body: JSON.stringify({ active_loader: loader, server_port: port, server_enabled, server_host }),
     });
     if (resp.ok) {
       const data = await resp.json();
       if (state.bootstrap) state.bootstrap.general_settings = data.general_settings;
       applyGeneralSettingsToModal(data.general_settings || {});
-      toast(`Engine saved (${loader.toUpperCase()}, port ${port})`);
+      toast(`Engine saved (${loader.toUpperCase()}, ${server_host}:${port})`);
     }
   });
 
@@ -5353,6 +5582,34 @@ function bindEvents() {
       if (state.bootstrap && data.models_state) state.bootstrap.models_state = data.models_state;
       renderModelsView();
       toast(`Saved credentials for ${state.modalProvider}`);
+    }
+  });
+
+  const submitAddCustomModel = async () => {
+    const inp = document.getElementById("provider-custom-model-input");
+    const modelId = (inp?.value || "").trim();
+    if (!modelId) return toast("Enter a model ID first");
+    const provId = state.modalProvider || state.activeProvider || "openrouter";
+    const resp = await fetch(`/api/providers/${encodeURIComponent(provId)}/models/add`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_id: modelId }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      return toast(err.detail || "Failed to add custom model");
+    }
+    const data = await resp.json();
+    if (state.bootstrap && data.models_state) state.bootstrap.models_state = data.models_state;
+    if (inp) inp.value = "";
+    renderModelsView();
+    toast(`Added ${modelId} to ${provId}`);
+  };
+  document.getElementById("btn-add-custom-model")?.addEventListener("click", submitAddCustomModel);
+  document.getElementById("provider-custom-model-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitAddCustomModel();
     }
   });
 
@@ -5394,15 +5651,31 @@ function bindEvents() {
     });
   });
 
+  document.getElementById("btn-open-releases")?.addEventListener("click", () => {
+    document.getElementById("settings-overlay")?.classList.add("hidden");
+    openReleasesModal();
+  });
+  document.getElementById("btn-open-updater")?.addEventListener("click", () => {
+    document.getElementById("settings-overlay")?.classList.add("hidden");
+    openUpdateModal();
+  });
+
   document.getElementById("btn-settings-save")?.addEventListener("click", async () => {
     const payload = {
       mode: document.getElementById("set-agent-mode")?.value,
+      agent_enabled: Boolean(document.getElementById("set-agent-enabled")?.checked),
+      max_steps: Number(document.getElementById("set-max-steps")?.value || 25),
       temperature: Number(document.getElementById("set-temperature")?.value || 0.2),
       top_p: Number(document.getElementById("set-top-p")?.value || 0.95),
       repetition_penalty: Number(document.getElementById("set-rep-penalty")?.value || 1.1),
+      max_tokens: Number(document.getElementById("set-max-tokens")?.value || 0),
+      subagent_provider: document.getElementById("set-subagent-provider")?.value || "",
       subagent_model: document.getElementById("set-subagent-model")?.value || "",
       auto_repo_map: Boolean(document.getElementById("set-auto-repomap")?.checked),
       browser_enabled: Boolean(document.getElementById("set-browser-enabled")?.checked),
+      check_on_start: Boolean(document.getElementById("set-check-start")?.checked),
+      auto_update: Boolean(document.getElementById("set-auto-update")?.checked),
+      interval_hours: Number(document.getElementById("set-update-interval")?.value || 24),
       perm_read: document.getElementById("set-perm-read")?.value || "allow",
       perm_write: document.getElementById("set-perm-write")?.value || "ask",
       perm_edit: document.getElementById("set-perm-edit")?.value || "ask",
@@ -5410,6 +5683,8 @@ function bindEvents() {
       auto_approve_readonly: Boolean(document.getElementById("set-auto-approve-readonly")?.checked),
       enable_thinking_animation: Boolean(document.getElementById("set-enable-anim")?.checked),
       hide_context_on_type: Boolean(document.getElementById("set-hide-ctx-type")?.checked),
+      confirm_exit: Boolean(document.getElementById("set-confirm-exit")?.checked),
+      auto_copy_selection: Boolean(document.getElementById("set-auto-copy")?.checked),
       theme: state.theme,
       font_size: Number(document.getElementById("set-editor-fontsize")?.value || 13),
       tab_size: Number(document.getElementById("set-editor-tabsize")?.value || 4),
@@ -5457,7 +5732,21 @@ function bindEvents() {
   });
 
   document.getElementById("btn-close-rules")?.addEventListener("click", closeRulesModal);
-  ["settings-overlay", "quick-open-overlay", "rules-overlay"].forEach((id) => {
+  [
+    "settings-overlay",
+    "quick-open-overlay",
+    "rules-overlay",
+    "system-prompt-overlay",
+    "memory-overlay",
+    "context-overlay",
+    "stats-overlay",
+    "plan-overlay",
+    "custom-commands-overlay",
+    "plugins-overlay",
+    "releases-overlay",
+    "update-modal",
+    "share-tunnel-overlay",
+  ].forEach((id) => {
     document.getElementById(id)?.addEventListener("click", (e) => {
       if (e.target.id === id) e.target.classList.add("hidden");
     });
@@ -5474,6 +5763,24 @@ function bindEvents() {
     if (rulesOv && !rulesOv.classList.contains("hidden")) {
       closeRulesModal();
       return;
+    }
+    for (const pid of [
+      "system-prompt-overlay",
+      "memory-overlay",
+      "context-overlay",
+      "stats-overlay",
+      "plan-overlay",
+      "custom-commands-overlay",
+      "plugins-overlay",
+      "releases-overlay",
+      "update-modal",
+      "share-tunnel-overlay",
+    ]) {
+      const pEl = document.getElementById(pid);
+      if (pEl && !pEl.classList.contains("hidden")) {
+        pEl.classList.add("hidden");
+        return;
+      }
     }
     const settingsOv = document.getElementById("settings-overlay");
     if (settingsOv && !settingsOv.classList.contains("hidden")) {
@@ -5816,6 +6123,532 @@ boot();
 // ============================================================================
 // CMDAI CODE CLI PARITY EXTENSIONS (Voice Dictation, HF GGUF Hub, CLI Settings)
 // ============================================================================
+// CMDAI CODE CLI <-> WEB PARITY HELPERS & MODAL CONTROLLERS
+// ============================================================================
+const PARITY_OVERLAY_IDS = [
+  "system-prompt-overlay",
+  "memory-overlay",
+  "context-overlay",
+  "stats-overlay",
+  "plan-overlay",
+  "custom-commands-overlay",
+  "plugins-overlay",
+  "releases-overlay",
+  "update-modal",
+  "share-tunnel-overlay",
+];
+
+function closeAllParityModals() {
+  PARITY_OVERLAY_IDS.forEach((id) => {
+    document.getElementById(id)?.classList.add("hidden");
+  });
+}
+
+async function loadToolsCatalog() {
+  const host = document.getElementById("set-tools-catalog-list");
+  if (!host) return;
+  host.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">Loading registered tools...</span></div>`;
+  try {
+    const r = await fetch("/api/tools/catalog");
+    const d = await r.json();
+    const tools = Array.isArray(d.tools) ? d.tools : [];
+    if (!tools.length) {
+      host.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">No tools registered.</span></div>`;
+      return;
+    }
+    host.innerHTML = tools.map((t) => `
+      <div class="parity-list-row">
+        <div style="min-width:0;">
+          <div class="ag-row-title" style="font-family:var(--font-mono);font-size:12px;">${escapeHtml(t.name)}</div>
+          <div class="ag-row-desc">${escapeHtml(String(t.description || "").slice(0, 140))}</div>
+        </div>
+        <span class="cap-tag">${escapeHtml(String(t.policy || "ask").toUpperCase())}</span>
+      </div>
+    `).join("");
+  } catch (err) {
+    host.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">Failed to load tools: ${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function refreshVoiceStatus() {
+  try {
+    const r = await fetch("/api/voice/status");
+    if (!r.ok) return;
+    const d = await r.json();
+    const tag = document.getElementById("voice-status-tag");
+    const detail = document.getElementById("voice-status-detail");
+    const provSel = document.getElementById("voice-provider-select");
+    const modelSel = document.getElementById("voice-model-select");
+    const langSel = document.getElementById("voice-lang-select");
+    if (tag) tag.textContent = d.ready ? "READY (OFFLINE)" : (d.provider && d.provider !== "local" ? `${String(d.provider).toUpperCase()} API` : "NOT INSTALLED");
+    if (detail) detail.textContent = d.detail || (d.ready ? "Whisper model ready." : "Configure local or API voice dictation.");
+    if (provSel && d.provider) provSel.value = d.provider;
+    if (modelSel && d.model) modelSel.value = d.model;
+    if (langSel && d.language) langSel.value = d.language;
+  } catch (_) {}
+}
+
+let _hfDlPollTimer = null;
+async function pollHfDownloadProgress() {
+  const bar = document.getElementById("hf-download-status-bar");
+  const titleEl = document.getElementById("hf-dl-title");
+  const metaEl = document.getElementById("hf-dl-meta");
+  const fillEl = document.getElementById("hf-progress-fill");
+  try {
+    const r = await fetch("/api/hf/download/status");
+    const d = await r.json();
+    if (!d.running && !d.repo_id) return;
+    bar?.classList.remove("hidden");
+    const pct = Math.max(0, Math.min(100, Number(d.pct || 0)));
+    if (titleEl) titleEl.textContent = `${d.repo_id || ""} · ${d.filename || "model.gguf"}`;
+    if (metaEl) metaEl.textContent = d.error ? `Error: ${d.error}` : (d.status || `${pct.toFixed(1)}%`);
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    if (!d.running) {
+      if (_hfDlPollTimer) { clearInterval(_hfDlPollTimer); _hfDlPollTimer = null; }
+      if (d.status === "completed") {
+        await refreshBootstrap().catch(() => {});
+        toast(`Downloaded GGUF: ${d.filename || ""}`);
+      } else if (d.error) {
+        toast(`Download failed: ${d.error}`);
+      }
+    }
+  } catch (_) {}
+}
+
+async function startHfDownload(repoId, filename) {
+  const bar = document.getElementById("hf-download-status-bar");
+  const titleEl = document.getElementById("hf-dl-title");
+  const metaEl = document.getElementById("hf-dl-meta");
+  const fillEl = document.getElementById("hf-progress-fill");
+  bar?.classList.remove("hidden");
+  if (titleEl) titleEl.textContent = `${repoId} · ${filename}`;
+  if (metaEl) metaEl.textContent = "Starting...";
+  if (fillEl) fillEl.style.width = "0%";
+  const resp = await fetch("/api/hf/download", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repo_id: repoId, filename }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!data.ok && data.error) return toast(data.error);
+  if (_hfDlPollTimer) clearInterval(_hfDlPollTimer);
+  _hfDlPollTimer = setInterval(pollHfDownloadProgress, 900);
+  pollHfDownloadProgress();
+}
+
+async function runHfSearch() {
+  const q = (document.getElementById("hf-search-input")?.value || "qwen coder").trim();
+  const list = document.getElementById("hf-results-list");
+  if (!list) return;
+  list.innerHTML = `<div style="padding:14px;color:var(--text-muted)">Searching Hugging Face for "${escapeHtml(q)}"...</div>`;
+  try {
+    const r = await fetch(`/api/hf/search?q=${encodeURIComponent(q)}`);
+    const d = await r.json();
+    if (d.ok === false && d.error) {
+      list.innerHTML = `<div style="padding:14px;color:var(--accent-red)">Hugging Face error: ${escapeHtml(d.error)}</div>`;
+      return;
+    }
+    const items = d.items || [];
+    if (!items.length) {
+      list.innerHTML = `<div style="padding:14px;color:var(--text-muted)">No GGUF models found.</div>`;
+      return;
+    }
+    list.innerHTML = items.map((it) => {
+      const repo = String(it.repo_id || it.id || it.name || "");
+      const dl = it.downloads ? `${Number(it.downloads).toLocaleString()} downloads` : "";
+      const likes = it.likes ? `★ ${it.likes}` : "";
+      return `<div class="ag-card-row" style="flex-direction:column;align-items:stretch;border:1px solid var(--border-hairline);border-radius:10px;padding:11px 13px;background:var(--bg-card);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>
+            <div class="ag-row-title" style="font-family:var(--font-mono);font-size:12.5px;">${escapeHtml(repo)}</div>
+            <div class="ag-row-desc">${escapeHtml([dl, likes, it.description].filter(Boolean).join(" · ") || "Hugging Face GGUF Repository")}</div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button type="button" class="ed-action-btn small primary btn-hf-files" data-hf-repo="${escapeHtml(repo)}">Files &amp; Download</button>
+            <a class="ed-action-btn small" href="https://huggingface.co/${escapeHtml(repo)}" target="_blank" rel="noopener">Open HF ↗</a>
+          </div>
+        </div>
+        <div class="hf-files-drawer hidden"></div>
+      </div>`;
+    }).join("");
+
+    list.querySelectorAll(".btn-hf-files").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const repoId = btn.dataset.hfRepo || "";
+        const card = btn.closest(".ag-card-row");
+        const drawer = card?.querySelector(".hf-files-drawer");
+        if (!drawer || !repoId) return;
+        if (!drawer.classList.contains("hidden") && drawer.dataset.loaded === "1") {
+          drawer.classList.add("hidden");
+          return;
+        }
+        drawer.classList.remove("hidden");
+        drawer.innerHTML = `<span class="ag-row-desc">Loading GGUF files in ${escapeHtml(repoId)}...</span>`;
+        try {
+          const fr = await fetch(`/api/hf/files?repo_id=${encodeURIComponent(repoId)}`);
+          const fd = await fr.json();
+          const files = (fd.files || []).filter((f) => !f.is_mmproj);
+          drawer.dataset.loaded = "1";
+          if (!files.length) {
+            drawer.innerHTML = `<span class="ag-row-desc">No downloadable GGUF shards found.</span>`;
+            return;
+          }
+          drawer.innerHTML = files.slice(0, 12).map((f) => `
+            <div class="parity-list-row" style="padding:7px 10px;">
+              <div style="min-width:0;">
+                <div class="ag-row-title" style="font-family:var(--font-mono);font-size:11.5px;">${escapeHtml(f.filename)}</div>
+                <div class="ag-row-desc">${escapeHtml(f.quant || "GGUF")} · ${escapeHtml(f.size_str || "")} · RAM: ${escapeHtml(f.ram_fit?.label || "Unknown")}</div>
+              </div>
+              <button type="button" class="ed-action-btn compact primary btn-hf-dl" data-hf-repo="${escapeHtml(repoId)}" data-hf-file="${escapeHtml(f.filename)}">Download</button>
+            </div>
+          `).join("");
+          drawer.querySelectorAll(".btn-hf-dl").forEach((dlBtn) => {
+            dlBtn.addEventListener("click", () => startHfDownload(dlBtn.dataset.hfRepo || "", dlBtn.dataset.hfFile || ""));
+          });
+        } catch (err) {
+          drawer.innerHTML = `<span class="ag-row-desc" style="color:var(--accent-red);">Failed to list files: ${escapeHtml(err.message)}</span>`;
+        }
+      });
+    });
+  } catch (err) {
+    list.innerHTML = `<div style="padding:14px;color:var(--accent-red)">Search error: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function openSystemPromptModal() {
+  document.getElementById("system-prompt-overlay")?.classList.remove("hidden");
+  const listEl = document.getElementById("system-prompts-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">Loading system prompts...</span></div>`;
+  try {
+    const r = await fetch("/api/prompts");
+    const d = await r.json();
+    const prompts = Array.isArray(d.prompts) ? d.prompts : [];
+    const active = String(d.active || "Code Agent (Standard)");
+    listEl.innerHTML = prompts.map((p) => {
+      const isAct = p.name === active;
+      const isStd = p.name === "Code Agent (Standard)";
+      return `<div class="parity-list-row${isAct ? " active" : ""}">
+        <div style="min-width:0;flex:1;">
+          <div class="ag-row-title">${escapeHtml(p.name)} ${isAct ? '<span class="cap-tag">ACTIVE</span>' : ""}</div>
+          <div class="ag-row-desc">${escapeHtml(String(p.text || "").slice(0, 150))}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" class="ed-action-btn compact ${isAct ? "" : "primary"} btn-sp-select" data-sp-name="${escapeHtml(p.name)}">${isAct ? "Active" : "Use"}</button>
+          ${isStd ? "" : `<button type="button" class="ed-action-btn compact danger-soft btn-sp-del" data-sp-del="${escapeHtml(p.name)}">Delete</button>`}
+        </div>
+      </div>`;
+    }).join("");
+    listEl.querySelectorAll(".btn-sp-select").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.spName || "";
+        await fetch("/api/prompts/select", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+        toast(`Active prompt: ${name}`);
+        openSystemPromptModal();
+      });
+    });
+    listEl.querySelectorAll(".btn-sp-del").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = b.dataset.spDel || "";
+        await fetch(`/api/prompts?name=${encodeURIComponent(name)}`, { method: "DELETE" });
+        toast(`Deleted prompt: ${name}`);
+        openSystemPromptModal();
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function openMemoryModal() {
+  document.getElementById("memory-overlay")?.classList.remove("hidden");
+  const pathLbl = document.getElementById("memory-path-label");
+  const listEl = document.getElementById("memory-entries-list");
+  if (!listEl) return;
+  try {
+    const r = await fetch("/api/memory");
+    const d = await r.json();
+    const entries = d.entries || d.project_entries || [];
+    if (pathLbl) pathLbl.textContent = d.path || d.project_path || ".cmdaicode/memory.md";
+    if (!entries.length) {
+      listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">No facts stored in project memory yet.</span></div>`;
+      return;
+    }
+    listEl.innerHTML = entries.map((entry, idx) => `
+      <div class="parity-list-row">
+        <div style="min-width:0;flex:1;font-size:12.5px;color:var(--text-primary);">${escapeHtml(entry)}</div>
+        <button type="button" class="ed-action-btn compact danger-soft btn-mem-rm" data-mem-idx="${idx + 1}">Remove</button>
+      </div>
+    `).join("");
+    listEl.querySelectorAll(".btn-mem-rm").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const index = Number(b.dataset.memIdx || 0);
+        await fetch("/api/memory/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ index }) });
+        openMemoryModal();
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function openContextModal() {
+  document.getElementById("context-overlay")?.classList.remove("hidden");
+  const sub = document.getElementById("ctx-inspector-sub");
+  const fill = document.getElementById("ctx-meter-fill");
+  const listEl = document.getElementById("ctx-breakdown-list");
+  const pinEl = document.getElementById("ctx-pinned-list");
+  try {
+    const sid = encodeURIComponent(state.activeSessionId || "");
+    const r = await fetch(`/api/context/inspect?session_id=${sid}`);
+    const d = await r.json();
+    const pct = Math.max(0, Math.min(100, Number(d.pct || 0)));
+    if (sub) sub.textContent = `${d.provider || ""}/${d.model || ""} · ${Number(d.total_tokens || 0).toLocaleString()} / ${Number(d.limit || 0).toLocaleString()} tokens (${pct}%)`;
+    if (fill) fill.style.width = `${pct}%`;
+    if (listEl) {
+      listEl.innerHTML = (d.breakdown || []).map((row) => `
+        <div class="parity-list-row">
+          <span class="ag-row-title">${escapeHtml(row.label)}</span>
+          <span class="cap-tag">${Number(row.tokens || 0).toLocaleString()} tok</span>
+        </div>
+      `).join("");
+    }
+  } catch (err) {
+    if (sub) sub.textContent = `Context inspection failed: ${err.message}`;
+  }
+  if (pinEl) {
+    if (!state.pinnedFiles.length) {
+      pinEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">No files pinned via @ in composer.</span></div>`;
+    } else {
+      pinEl.innerHTML = state.pinnedFiles.map((f) => `
+        <div class="parity-list-row">
+          <span class="ag-row-title" style="font-family:var(--font-mono);font-size:12px;">${escapeHtml(f)}</span>
+          <button type="button" class="ed-action-btn compact btn-ctx-unpin" data-unpin-path="${escapeHtml(f)}">Unpin</button>
+        </div>
+      `).join("");
+      pinEl.querySelectorAll(".btn-ctx-unpin").forEach((b) => {
+        b.addEventListener("click", () => {
+          togglePinnedFile(b.dataset.unpinPath || "", false);
+          openContextModal();
+        });
+      });
+    }
+  }
+}
+
+async function openStatsModal() {
+  document.getElementById("stats-overlay")?.classList.remove("hidden");
+  const sub = document.getElementById("stats-modal-sub");
+  const grid = document.getElementById("stats-metrics-grid");
+  if (!grid) return;
+  try {
+    const sid = encodeURIComponent(state.activeSessionId || "");
+    const r = await fetch(`/api/stats?session_id=${sid}`);
+    const d = await r.json();
+    if (sub) sub.textContent = `${d.title || "Session"} · ${d.workdir || ""}`;
+    const cards = [
+      ["Model", d.model || state.activeModel || "-"],
+      ["Mode", d.mode || state.mode || "code"],
+      ["User Turns", d.user_turns ?? 0],
+      ["Messages", d.message_count ?? 0],
+      ["Tool Calls", d.tool_calls ?? 0],
+      ["Tokens In", Number(d.tokens_in || 0).toLocaleString()],
+      ["Tokens Out", Number(d.tokens_out || 0).toLocaleString()],
+      ["Total Tokens", Number(d.tokens_total || 0).toLocaleString()],
+    ];
+    grid.innerHTML = cards.map(([lbl, val]) => `
+      <div class="parity-stat-card">
+        <div class="parity-stat-val">${escapeHtml(String(val))}</div>
+        <div class="parity-stat-lbl">${escapeHtml(lbl)}</div>
+      </div>
+    `).join("");
+  } catch (err) {
+    grid.innerHTML = `<div class="parity-stat-card"><span style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function openPlanModal() {
+  document.getElementById("plan-overlay")?.classList.remove("hidden");
+  const listEl = document.getElementById("plan-steps-list");
+  if (!listEl) return;
+  const todos = (Array.isArray(state.todos) && state.todos.length) ? state.todos : (state.bootstrap?.todos || []);
+  if (!todos.length) {
+    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">Plan mode is active. Describe a task in chat to generate step-by-step TODOs before editing files.</span></div>`;
+    return;
+  }
+  listEl.innerHTML = todos.map((t, i) => `
+    <div class="parity-list-row">
+      <div style="min-width:0;flex:1;">
+        <div class="ag-row-title">${i + 1}. ${escapeHtml(t.content || t.title || String(t))}</div>
+      </div>
+      <span class="cap-tag">${escapeHtml(String(t.status || "pending").toUpperCase())}</span>
+    </div>
+  `).join("");
+}
+
+async function openCustomCommandsModal() {
+  document.getElementById("custom-commands-overlay")?.classList.remove("hidden");
+  const cmdsEl = document.getElementById("cc-commands-list");
+  const hooksEl = document.getElementById("cc-hooks-list");
+  try {
+    const r = await fetch("/api/extensions/custom");
+    const d = await r.json();
+    const cmds = d.commands || [];
+    if (cmdsEl) {
+      cmdsEl.innerHTML = cmds.length
+        ? cmds.map((c) => `
+            <div class="parity-list-row">
+              <div style="min-width:0;flex:1;">
+                <div class="ag-row-title" style="font-family:var(--font-mono);">${escapeHtml(c.name)}</div>
+                <div class="ag-row-desc">${escapeHtml(c.description || "")}</div>
+              </div>
+              <button type="button" class="ed-action-btn compact primary btn-cc-run" data-cc-body="${escapeHtml(c.body || "")}">Run</button>
+            </div>
+          `).join("")
+        : `<div class="parity-list-row"><span class="ag-row-desc">No custom commands in .cmdaicode/commands/ yet.</span></div>`;
+      cmdsEl.querySelectorAll(".btn-cc-run").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const promptTxt = b.dataset.ccBody || "";
+          document.getElementById("custom-commands-overlay")?.classList.add("hidden");
+          if (promptTxt) await dispatchAgentPrompt(promptTxt);
+        });
+      });
+    }
+    if (hooksEl) {
+      const hookRows = [];
+      for (const evName of ["PreToolUse", "PostToolUse", "SessionStart", "Stop"]) {
+        const evList = Array.isArray(d.hooks?.[evName]) ? d.hooks[evName] : [];
+        for (const h of evList) {
+          hookRows.push({ event: evName, matcher: h.matcher || "*", command: h.command || "" });
+        }
+      }
+      hooksEl.innerHTML = hookRows.length
+        ? hookRows.map((h) => `
+            <div class="parity-list-row">
+              <span class="cap-tag">${escapeHtml(h.event)}</span>
+              <span class="cap-tag">${escapeHtml(h.matcher || "*")}</span>
+              <span class="ag-row-desc" style="flex:1;font-family:var(--font-mono);">${escapeHtml(h.command || "")}</span>
+            </div>
+          `).join("")
+        : `<div class="parity-list-row"><span class="ag-row-desc">No hooks in .cmdaicode/hooks.json yet.</span></div>`;
+    }
+  } catch (err) {
+    if (cmdsEl) cmdsEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function openPluginsModal() {
+  document.getElementById("plugins-overlay")?.classList.remove("hidden");
+  const listEl = document.getElementById("plugins-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">Discovering plugins...</span></div>`;
+  try {
+    const r = await fetch("/api/plugins");
+    const d = await r.json();
+    const plugins = d.plugins || [];
+    if (!plugins.length) {
+      listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">No plugins found in .cmdaicode/plugins or ~/.cmdaicode/plugins.</span></div>`;
+      return;
+    }
+    listEl.innerHTML = plugins.map((p) => `
+      <div class="parity-list-row">
+        <div style="min-width:0;flex:1;">
+          <div class="ag-row-title">${escapeHtml(p.name)} <span class="cap-tag">${escapeHtml(p.scope || "project")} · v${escapeHtml(p.version || "1.0.0")}</span></div>
+          <div class="ag-row-desc">${escapeHtml(p.description || "")} (${p.commands_count || 0} cmds, ${p.rules_count || 0} rules, ${p.hooks_count || 0} hooks)</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" class="ed-action-btn compact ${p.enabled ? "" : "primary"} btn-plug-tog" data-plug-id="${escapeHtml(p.id)}" data-plug-en="${p.enabled ? "1" : "0"}">${p.enabled ? "Disable" : "Enable"}</button>
+          <button type="button" class="ed-action-btn compact danger-soft btn-plug-del" data-plug-path="${escapeHtml(p.path || "")}">Delete</button>
+        </div>
+      </div>
+    `).join("");
+    listEl.querySelectorAll(".btn-plug-tog").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const id = b.dataset.plugId || "";
+        const enabled = b.dataset.plugEn !== "1";
+        await fetch("/api/plugins/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, enabled }) });
+        openPluginsModal();
+      });
+    });
+    listEl.querySelectorAll(".btn-plug-del").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const path = b.dataset.plugPath || "";
+        await fetch("/api/plugins/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
+        openPluginsModal();
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function openReleasesModal(refresh = false) {
+  document.getElementById("releases-overlay")?.classList.remove("hidden");
+  const badge = document.getElementById("releases-version-badge");
+  const listEl = document.getElementById("releases-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">Loading release notes...</span></div>`;
+  try {
+    const r = await fetch(`/api/releases?refresh=${refresh ? "true" : "false"}`);
+    const d = await r.json();
+    if (badge) badge.textContent = `Installed: ${d.current_version || "v1.0.1"} · Source: ${d.source || "cache"}`;
+    const rels = d.releases || [];
+    listEl.innerHTML = rels.length
+      ? rels.map((rel) => `
+          <div class="parity-list-row" style="flex-direction:column;align-items:stretch;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong>${escapeHtml(rel.name || rel.tag || "Release")}</strong>
+              <span class="cap-tag">${escapeHtml(rel.tag || "")} ${rel.published_at ? `· ${escapeHtml(String(rel.published_at).slice(0, 10))}` : ""}</span>
+            </div>
+            <div class="assistant-md" style="font-size:12.5px;margin-top:6px;">${formatMd(rel.body || "Release notes unavailable offline.")}</div>
+          </div>
+        `).join("")
+      : `<div class="parity-list-row"><span class="ag-row-desc">No release history loaded yet.</span></div>`;
+  } catch (err) {
+    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+function openUpdateModal() {
+  document.getElementById("update-modal")?.classList.remove("hidden");
+}
+
+async function refreshShareTunnelModal() {
+  const listEl = document.getElementById("share-tunnel-status");
+  if (!listEl) return;
+  try {
+    const r = await fetch("/api/share/status");
+    const d = await r.json();
+    const active = d.active || [];
+    const head = `<div class="parity-list-row">
+      <span class="ag-row-desc">cloudflared: <strong>${d.cloudflared_installed ? "Installed" : "Missing"}</strong> · rust web host: <strong>${d.rust_web_ready ? "Ready" : "Missing"}</strong></span>
+      <span class="cap-tag">${active.length} active</span>
+    </div>`;
+    const rows = active.map((a) => `
+      <div class="parity-list-row">
+        <span class="ag-row-title">/${escapeHtml(a.mode || "share")} · ${escapeHtml(a.title || "CMDAI CODE")}</span>
+        ${a.pin ? `<span class="cap-tag">PIN: ${escapeHtml(a.pin)}</span>` : `<span class="cap-tag">RUNNING</span>`}
+      </div>
+    `).join("");
+    listEl.innerHTML = head + rows;
+  } catch (err) {
+    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
+  }
+}
+
+async function openShareTunnelModal(initialMode = null) {
+  document.getElementById("share-tunnel-overlay")?.classList.remove("hidden");
+  await refreshShareTunnelModal();
+  if (initialMode) toast(`Choose Launch /${initialMode} or inspect active tunnels`);
+}
+
+async function stopShareTunnels() {
+  const r = await fetch("/api/share/stop", { method: "POST" });
+  const d = await r.json().catch(() => ({}));
+  await refreshShareTunnelModal();
+  toast(`Stopped ${d.stopped ?? 0} active tunnel/share process(es)`);
+}
+
 (function initCmdaiCliParity() {
   const $ = (id) => document.getElementById(id);
 
@@ -5831,25 +6664,12 @@ boot();
   }
 
   // 2. Models & Engine extra tabs: Voice Dictation & HF GGUF Hub
-  function activateExtraModelsPane(paneId, btnId) {
+  function activateExtraModelsPane(paneId, btnId, navName) {
+    state.modelsNav = navName;
     document.querySelectorAll(".models-tab-pane").forEach((p) => p.classList.remove("active"));
     document.querySelectorAll("#view-models .ag-sb-item").forEach((b) => b.classList.remove("active"));
     $(paneId)?.classList.add("active");
     $(btnId)?.classList.add("active");
-  }
-
-  async function refreshVoiceStatus() {
-    try {
-      const r = await fetch("/api/voice/status");
-      if (!r.ok) return;
-      const d = await r.json();
-      const tag = $("voice-status-tag");
-      const detail = $("voice-status-detail");
-      if (tag) tag.textContent = d.ready ? "READY (OFFLINE)" : "NOT INSTALLED";
-      if (detail) detail.textContent = d.detail || (d.ready ? "Whisper model ready." : "Install via /voicemodel in CLI.");
-      if ($("voice-model-select") && d.model) $("voice-model-select").value = d.model;
-      if ($("voice-lang-select") && d.language) $("voice-lang-select").value = d.language;
-    } catch (_) {}
   }
 
   async function refreshCliSettings() {
@@ -5878,63 +6698,169 @@ boot();
   }
 
   $("btn-mnav-voice")?.addEventListener("click", () => {
-    activateExtraModelsPane("mpane-voice", "btn-mnav-voice");
+    activateExtraModelsPane("mpane-voice", "btn-mnav-voice", "voice");
     refreshVoiceStatus();
   });
 
   $("btn-voice-save")?.addEventListener("click", async () => {
+    const provider = $("voice-provider-select")?.value || "local";
     const model = $("voice-model-select")?.value || "large-v3-turbo";
     const language = $("voice-lang-select")?.value || "auto";
     await fetch("/api/voice/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ voice_model: model, voice_language: language }),
+      body: JSON.stringify({ voice_provider: provider, voice_model: model, voice_language: language }),
     });
     await refreshVoiceStatus();
+    toast(`Voice saved (${provider} / ${model})`);
   });
 
-  async function runHfSearch() {
-    const q = ($("hf-search-input")?.value || "qwen coder").trim();
-    const list = $("hf-results-list");
-    if (!list) return;
-    list.innerHTML = `<div style="padding:14px;color:var(--text-muted)">Searching Hugging Face for "${q}"...</div>`;
-    try {
-      const r = await fetch(`/api/hf/search?q=${encodeURIComponent(q)}`);
-      const d = await r.json();
-      if (d.ok === false && d.error) {
-        list.innerHTML = `<div style="padding:14px;color:var(--accent-red)">Hugging Face error: ${d.error}</div>`;
-        return;
-      }
-      const items = d.items || [];
-      if (!items.length) {
-        list.innerHTML = `<div style="padding:14px;color:var(--text-muted)">No GGUF models found.</div>`;
-        return;
-      }
-      list.innerHTML = items.map((it) => {
-        const repo = it.repo_id || it.id || it.name || "";
-        const dl = it.downloads ? `${Number(it.downloads).toLocaleString()} downloads` : "";
-        const likes = it.likes ? `★ ${it.likes}` : "";
-        return `<div class="ag-card-row" style="border:1px solid var(--border-hairline);border-radius:10px;padding:11px 13px;background:var(--bg-card);">
-          <div>
-            <div class="ag-row-title" style="font-family:var(--font-mono);font-size:12.5px;">${repo}</div>
-            <div class="ag-row-desc">${[dl, likes].filter(Boolean).join(" · ") || "Hugging Face GGUF Repository"}</div>
-          </div>
-          <a class="ed-action-btn small" href="https://huggingface.co/${repo}" target="_blank" rel="noopener">Open HF ↗</a>
-        </div>`;
-      }).join("");
-    } catch (err) {
-      list.innerHTML = `<div style="padding:14px;color:var(--accent-red)">Search error: ${err.message}</div>`;
-    }
-  }
-
   $("btn-mnav-hf")?.addEventListener("click", () => {
-    activateExtraModelsPane("mpane-hf", "btn-mnav-hf");
+    activateExtraModelsPane("mpane-hf", "btn-mnav-hf", "hf");
     runHfSearch();
   });
   $("btn-hf-search")?.addEventListener("click", runHfSearch);
   $("hf-search-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") runHfSearch();
   });
+
+  // Parity Modals & Action Bindings
+  $("btn-close-system-prompt")?.addEventListener("click", () => $("system-prompt-overlay")?.classList.add("hidden"));
+  $("btn-sp-save")?.addEventListener("click", async () => {
+    const name = ($("sp-new-name")?.value || "").trim();
+    const text = ($("sp-new-text")?.value || "").trim();
+    if (!name || !text) return toast("Prompt name and text are required");
+    const r = await fetch("/api/prompts/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, text }) });
+    if (r.ok) {
+      if ($("sp-new-name")) $("sp-new-name").value = "";
+      if ($("sp-new-text")) $("sp-new-text").value = "";
+      toast(`Saved & activated prompt: ${name}`);
+      openSystemPromptModal();
+    }
+  });
+
+  $("btn-close-memory")?.addEventListener("click", () => $("memory-overlay")?.classList.add("hidden"));
+  const submitMemoryAdd = async () => {
+    const inp = $("memory-add-input");
+    const content = (inp?.value || "").trim();
+    if (!content) return toast("Enter a memory note first");
+    await fetch("/api/memory/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content }) });
+    if (inp) inp.value = "";
+    openMemoryModal();
+  };
+  $("btn-memory-add")?.addEventListener("click", submitMemoryAdd);
+  $("memory-add-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter") submitMemoryAdd(); });
+  $("btn-memory-clear")?.addEventListener("click", async () => {
+    await fetch("/api/memory/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+    toast("Cleared project memory");
+    openMemoryModal();
+  });
+
+  $("btn-close-context")?.addEventListener("click", () => $("context-overlay")?.classList.add("hidden"));
+  $("btn-close-stats")?.addEventListener("click", () => $("stats-overlay")?.classList.add("hidden"));
+
+  $("btn-close-plan")?.addEventListener("click", () => $("plan-overlay")?.classList.add("hidden"));
+  const switchPlanExecMode = async (targetMode) => {
+    state.mode = normalizeMode(targetMode);
+    updateModeUI();
+    await fetch("/api/settings/general", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: state.mode }) }).catch(() => {});
+    $("plan-overlay")?.classList.add("hidden");
+    toast(`Switched to ${state.mode} mode`);
+  };
+  $("btn-plan-run-code")?.addEventListener("click", () => switchPlanExecMode("code"));
+  $("btn-plan-run-auto")?.addEventListener("click", () => switchPlanExecMode("auto"));
+
+  $("btn-close-custom-commands")?.addEventListener("click", () => $("custom-commands-overlay")?.classList.add("hidden"));
+  $("btn-cc-save-cmd")?.addEventListener("click", async () => {
+    const name = ($("cc-cmd-name")?.value || "").trim();
+    const content = ($("cc-cmd-body")?.value || "").trim();
+    if (!name || !content) return toast("Command name and template required");
+    await fetch("/api/extensions/custom/command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, content }) });
+    if ($("cc-cmd-name")) $("cc-cmd-name").value = "";
+    if ($("cc-cmd-body")) $("cc-cmd-body").value = "";
+    toast(`Saved custom command /${name.replace(/^\//, "")}`);
+    openCustomCommandsModal();
+  });
+  $("btn-cc-save-hook")?.addEventListener("click", async () => {
+    const event = ($("cc-hook-event")?.value || "PostToolUse").trim();
+    const matcher = ($("cc-hook-matcher")?.value || "write|edit").trim();
+    const command = ($("cc-hook-cmd")?.value || "").trim();
+    if (!command) return toast("Hook shell command required");
+    const r = await fetch("/api/extensions/custom/hook", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ event, matcher, command }) });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      return toast(err.detail || "Failed to add hook");
+    }
+    if ($("cc-hook-cmd")) $("cc-hook-cmd").value = "";
+    toast(`Added ${event} hook`);
+    openCustomCommandsModal();
+  });
+  const installHookPreset = async (preset, label) => {
+    const r = await fetch("/api/extensions/custom/hook", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ preset }) });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      return toast(err.detail || "Failed to apply hook preset");
+    }
+    toast(`Enabled hook preset: ${label}`);
+    openCustomCommandsModal();
+  };
+  $("btn-cc-preset-env")?.addEventListener("click", () => installHookPreset("protect_env", "Protect .env (PreToolUse)"));
+  $("btn-cc-preset-safe")?.addEventListener("click", () => installHookPreset("block_destructive", "Block destructive commands (PreToolUse)"));
+
+  $("btn-close-plugins")?.addEventListener("click", () => $("plugins-overlay")?.classList.add("hidden"));
+  $("btn-plugin-create")?.addEventListener("click", async () => {
+    const name = ($("plugin-new-name")?.value || "").trim();
+    const description = ($("plugin-new-desc")?.value || "").trim();
+    if (!name) return toast("Plugin name required");
+    await fetch("/api/plugins/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, description }) });
+    if ($("plugin-new-name")) $("plugin-new-name").value = "";
+    if ($("plugin-new-desc")) $("plugin-new-desc").value = "";
+    toast(`Created plugin: ${name}`);
+    openPluginsModal();
+  });
+
+  $("btn-close-releases")?.addEventListener("click", () => $("releases-overlay")?.classList.add("hidden"));
+  $("btn-releases-refresh")?.addEventListener("click", () => openReleasesModal(true));
+
+  $("btn-close-update-modal")?.addEventListener("click", () => $("update-modal")?.classList.add("hidden"));
+  $("btn-run-update-now")?.addEventListener("click", async () => {
+    const btn = $("btn-run-update-now");
+    const sum = $("update-summary-text");
+    const stepsEl = $("update-steps-list");
+    if (btn) btn.disabled = true;
+    if (sum) sum.textContent = "Checking & pulling updates from GitHub...";
+    try {
+      const r = await fetch("/api/update/run", { method: "POST" });
+      const d = await r.json();
+      if (sum) sum.textContent = `${d.ok ? "Completed" : "Finished with warnings"}: ${d.version_before || "?"} -> ${d.version_after || "?"}`;
+      if (stepsEl) {
+        const rows = (d.steps || []).map((s) => `
+          <div class="parity-list-row">
+            <span class="ag-row-title">${escapeHtml(s.label || "")}</span>
+            <span class="cap-tag">${escapeHtml(s.status || "")}</span>
+          </div>
+        `).join("");
+        const msgs = (d.messages || []).map((m) => `<div class="parity-list-row"><span class="ag-row-desc">${escapeHtml(m)}</span></div>`).join("");
+        stepsEl.innerHTML = rows + msgs;
+      }
+    } catch (err) {
+      if (sum) sum.textContent = `Update failed: ${err.message}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("btn-close-share-tunnel")?.addEventListener("click", () => $("share-tunnel-overlay")?.classList.add("hidden"));
+  [["btn-launch-tunnel", "tunnel"], ["btn-launch-share", "share"], ["btn-launch-live", "live"]].forEach(([bid, mode]) => {
+    $(bid)?.addEventListener("click", async () => {
+      const r = await fetch("/api/share/launch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, session_id: state.activeSessionId || "" }) });
+      const d = await r.json().catch(() => ({}));
+      if (!d.ok && d.error) toast(d.error);
+      else toast(`Launched /${mode} window${d.pin ? ` (PIN ${d.pin})` : ""}`);
+      refreshShareTunnelModal();
+    });
+  });
+  $("btn-stop-tunnels")?.addEventListener("click", stopShareTunnels);
 
   // Sync Flash Attn / KV Cache / Keyring toggles in both Engine & Settings
   $("engine-flash-attn")?.addEventListener("change", (e) => saveCliPatch({ flash_attn: e.target.checked }));

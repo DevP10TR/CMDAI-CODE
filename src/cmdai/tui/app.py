@@ -11,7 +11,9 @@ from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import Static, TextArea
 
 from ..agent.runner import AgentRunner
@@ -74,6 +76,7 @@ from .widgets import (
     AutoExpandingInput,
     ClickableMessage,
     HintRow,
+    QueueBar,
     ThinkingBlock,
     TodoPreviewBar,
     ToolBlock,
@@ -255,14 +258,28 @@ def _match_agents_to_calls(calls: List[Dict[str, Any]],
 class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
     CSS = SWIFT_CSS
     HINTS_VISIBLE_ROWS: int = 5
+    ENABLE_COMMAND_PALETTE = False
 
-    SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    SURFACE_COLORS = {
+        "pure-black": "#000000",
+        "github-dark": "#0d1117",
+        "midnight": "#070b12",
+        "charcoal": "#111317",
+    }
+    ACCENT_COLORS = {
+        "blue": "#58a6ff",
+        "cyan": "#39c5cf",
+        "emerald": "#3fb950",
+        "violet": "#bc8cff",
+        "amber": "#d29922",
+        "rose": "#f778ba",
+    }
 
-    BINDINGS = [
+    SPINNER_FRAMES = ["⌬", "✻"]
+
+    _FIXED_BINDINGS = [
         Binding("ctrl+c", "handle_interrupt", "Cancel/Interrupt", priority=True),
         Binding("escape", "handle_escape", "Cancel/Abort", priority=True),
-        Binding("shift+tab", "cycle_mode", "Cycle Mode", show=True, priority=True),
-        Binding("backtab", "cycle_mode", "Cycle Mode", show=False, priority=True),
         Binding("pageup", "scroll_chat_up", "Scroll chat up", show=False, priority=True),
         Binding("pagedown", "scroll_chat_down", "Scroll chat down", show=False, priority=True),
         Binding("home", "scroll_chat_top", "Scroll to chat start", show=False, priority=True),
@@ -271,10 +288,23 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         Binding("shift+down", "scroll_chat_line_down", "Scroll line down", show=False, priority=True),
         Binding("ctrl+up", "scroll_chat_line_up", "Scroll line up", show=False, priority=True),
         Binding("ctrl+down", "scroll_chat_line_down", "Scroll line down", show=False, priority=True),
+    ]
+
+    BINDINGS = list(_FIXED_BINDINGS) + [
+        Binding("ctrl+p", "command_palette", "Palette", show=False, priority=True),
+        Binding("shift+tab", "cycle_mode", "Cycle Mode", show=True, priority=True),
+        Binding("backtab", "cycle_mode", "Cycle Mode", show=False, priority=True),
         Binding("ctrl+t", "cycle_thinking", "Thinking", show=True, priority=True),
-        Binding("ctrl+shift+t", "toggle_tools", "Toggle Tools", show=False, priority=True),
+        Binding("alt+up", "edit_queued_prompt", "Edit Queued Prompt", show=False, priority=True),
+        Binding("alt+t", "toggle_tools", "Toggle Tools", show=False, priority=True),
         Binding("ctrl+b", "send_to_background", "Send to Background", show=False, priority=True),
+        Binding("alt+b", "open_background_tasks", "Background Tasks", show=False, priority=True),
         Binding("f2", "toggle_voice_dictation", "Voice Dictation", show=False, priority=True),
+        Binding("f3", "open_sessions", "Sessions", show=False, priority=True),
+        Binding("f4", "open_models", "Models", show=False, priority=True),
+        Binding("ctrl+n", "new_session", "New Session", show=False, priority=True),
+        Binding("f8", "open_usage", "Usage", show=False, priority=True),
+        Binding("f10", "open_settings", "Settings", show=False, priority=True),
     ]
 
     # An agent question blocks the worker thread that asked it, so it needs a
@@ -308,10 +338,12 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             self._active_generation_sessions.discard(curr_sid)
 
 
-    def __init__(self, workdir: str = ".", **kwargs):
+    def __init__(self, workdir: str = ".", resume_session: str = "", **kwargs):
         super().__init__(**kwargs)
         self.settings = get_settings()
         self.workdir = os.path.abspath(workdir)
+        self._startup_resume_session: str = str(resume_session or "").strip()
+        self._queue_send_now_sid: Optional[str] = None
         try:
             os.chdir(self.workdir)
         except Exception:
@@ -367,6 +399,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._pending_approval_evt: Optional[threading.Event] = None
         self._pending_approval_res: Optional[List[str]] = None
         self._pending_approval_details: Optional[Dict[str, Any]] = None
+        self._prompt_queues: Dict[str, List[str]] = {}
         self._meta_spinner_timer = None
 
         self.system_prompt: str = self._build_base_system_prompt()
@@ -474,6 +507,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                 with Vertical(id="input-card"):
                     yield TodoPreviewBar(id="todo-preview-bar")
                     yield ApprovalBar(id="approval-bar")
+                    yield QueueBar(id="queue-bar")
                     yield VerticalScroll(id="cmd-hints")
                     yield AutoExpandingInput(id="prompt-input")
                     with Horizontal(id="input-meta-bar"):
@@ -527,8 +561,13 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             pass
 
         self._refresh_capabilities()
+        self.apply_configured_keybinds()
         self._update_meta_bars()
         self._meta_spinner_timer = self.set_interval(0.08, self._tick_meta_spinner)
+        try:
+            self.screen_change_signal.subscribe(self, lambda _s: self._sync_modal_visibility())
+        except Exception:
+            pass
 
         self.agent_runner = AgentRunner(
             self.agent_ctx,
@@ -556,7 +595,42 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._refresh_hero_version()
         self._refresh_hero_version_live()
         self._refresh_session_tabs()
+        self.apply_appearance_settings()
         self.set_timer(0.8, self._prefetch_models_background)
+        if getattr(self, "_startup_resume_session", ""):
+            self.set_timer(0.15, self._apply_startup_resume)
+
+    def _sync_modal_visibility(self) -> None:
+        try:
+            modals = [s for s in self.screen_stack if isinstance(s, ModalScreen)]
+            for idx, m in enumerate(modals):
+                is_top = idx == len(modals) - 1
+                want_vis = "visible" if is_top else "hidden"
+                if is_top:
+                    if hasattr(m, "_stack_saved_bg"):
+                        m.styles.background = m._stack_saved_bg
+                        delattr(m, "_stack_saved_bg")
+                else:
+                    if not hasattr(m, "_stack_saved_bg"):
+                        m._stack_saved_bg = m.styles.background
+                    m.styles.background = Color(0, 0, 0, 0)
+                for child in m.children:
+                    if str(child.styles.visibility) != want_vis:
+                        child.styles.visibility = want_vis
+        except Exception:
+            pass
+
+    def push_screen(self, screen, callback=None, wait_for_dismiss: bool = False, *, mode: Optional[str] = None):
+        res = super().push_screen(screen, callback=callback, wait_for_dismiss=wait_for_dismiss, mode=mode)
+        self._sync_modal_visibility()
+        self.call_after_refresh(self._sync_modal_visibility)
+        return res
+
+    def pop_screen(self):
+        res = super().pop_screen()
+        self._sync_modal_visibility()
+        self.call_after_refresh(self._sync_modal_visibility)
+        return res
 
 
     def on_unmount(self) -> None:
@@ -609,6 +683,253 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
     @on(ApprovalBar.ActionSelected)
     def on_approval_action_selected(self, msg: ApprovalBar.ActionSelected) -> None:
         super().on_approval_action_selected(msg)
+
+    def _get_prompt_queue(self, session_id: Optional[str] = None) -> List[str]:
+        if not hasattr(self, "_prompt_queues") or not isinstance(self._prompt_queues, dict):
+            self._prompt_queues = {}
+        key = str(session_id or getattr(self, "current_session_id", "") or "__default__")
+        return self._prompt_queues.setdefault(key, [])
+
+    def _refresh_queue_bar(self) -> None:
+        try:
+            bar = self.query_one("#queue-bar", QueueBar)
+            bar.update_queue(self._get_prompt_queue())
+        except Exception:
+            pass
+
+    def _drain_prompt_queue(self, expected_sid: Optional[str] = None) -> None:
+        curr_sid = str(getattr(self, "current_session_id", "") or "")
+        if expected_sid is not None and str(expected_sid) != curr_sid:
+            return
+        if self.is_generating:
+            return
+        if getattr(self, "_post_turn_approval_active", False) or getattr(self, "_pending_approval_evt", None) is not None:
+            return
+        q = self._get_prompt_queue(curr_sid)
+        if not q:
+            self._refresh_queue_bar()
+            return
+        next_prompt = q.pop(0)
+        self._refresh_queue_bar()
+        self._handle_submit(next_prompt, from_hero=False)
+
+    @on(QueueBar.ActionSelected)
+    def on_queue_action_selected(self, msg: QueueBar.ActionSelected) -> None:
+        q = self._get_prompt_queue()
+        if msg.action == "send":
+            if not q:
+                return
+            if self.is_generating:
+                self._queue_send_now_sid = str(self.current_session_id)
+                self.action_handle_interrupt()
+            else:
+                self._drain_prompt_queue()
+        elif msg.action == "remove":
+            if q:
+                q.pop(0)
+            self._refresh_queue_bar()
+        elif msg.action == "edit":
+            self.action_edit_queued_prompt()
+
+    def action_edit_queued_prompt(self) -> None:
+        q = self._get_prompt_queue()
+        if not q:
+            return
+        item = q.pop(0)
+        self._refresh_queue_bar()
+        try:
+            inp = self.query_one("#prompt-input", AutoExpandingInput)
+            inp.text = item
+            inp.focus()
+        except Exception:
+            pass
+
+    def apply_configured_keybinds(self) -> None:
+        """Rebuild active App bindings from _FIXED_BINDINGS + config['keybinds']."""
+        from textual.binding import BindingsMap
+        from ..core.keybinds import KEYBIND_SPEC_MAP, get_effective_keybinds
+
+        bindings = list(self._FIXED_BINDINGS)
+        effective = get_effective_keybinds(self.settings)
+        for kb_id, key_str in effective.items():
+            spec = KEYBIND_SPEC_MAP.get(kb_id)
+            if not spec or not key_str or key_str == "none":
+                continue
+            bindings.append(
+                Binding(
+                    key_str,
+                    spec["action"],
+                    spec["label"],
+                    show=bool(spec.get("show", False)),
+                    priority=True,
+                )
+            )
+            if key_str == "shift+tab":
+                bindings.append(
+                    Binding(
+                        "backtab",
+                        spec["action"],
+                        spec["label"],
+                        show=False,
+                        priority=True,
+                    )
+                )
+        self._bindings = BindingsMap(bindings)
+        try:
+            self.refresh_bindings()
+        except Exception:
+            pass
+
+    def check_action(self, action: str, parameters: Tuple[Any, ...]) -> Optional[bool]:
+        """Let active modals receive configurable keys unobstructed."""
+        try:
+            from ..core.keybinds import KEYBIND_SPECS
+            configurable_actions = {spec["action"] for spec in KEYBIND_SPECS}
+            if action in configurable_actions and isinstance(self.screen, ModalScreen):
+                return False
+        except Exception:
+            pass
+        return True
+
+    def is_keybind_key(self, kb_id: str, key_name: str) -> bool:
+        """Return True if key_name matches the currently configured keybind."""
+        from ..core.keybinds import get_effective_keybinds, normalize_key_name
+
+        norm = normalize_key_name(key_name)
+        bound = get_effective_keybinds(self.settings).get(kb_id, "none")
+        if bound == "none":
+            return False
+        return norm == bound
+
+    def apply_appearance_settings(self) -> None:
+        """Apply live UI appearance preferences from config['ui']."""
+        ui = (self.settings.config.get("ui") or {}) if hasattr(self, "settings") else {}
+        if not isinstance(ui, dict):
+            ui = {}
+
+        surface_key = str(ui.get("surface", "pure-black") or "pure-black").lower()
+        surface_hex = self.SURFACE_COLORS.get(surface_key, "#000000")
+        accent_key = str(ui.get("accent", "blue") or "blue").lower()
+        accent_hex = self.ACCENT_COLORS.get(accent_key, "#58a6ff")
+
+        try:
+            self.screen.styles.background = surface_hex
+        except Exception:
+            pass
+        for wid in ("#hero-view", "#chat-view", "#chat-scroll", "#chat-timeline-rail"):
+            try:
+                self.query_one(wid).styles.background = surface_hex
+            except Exception:
+                pass
+
+        for wid in ("#hero-meta-left", "#input-meta-left"):
+            try:
+                self.query_one(wid).styles.color = accent_hex
+            except Exception:
+                pass
+
+        logo_mode = str(ui.get("hero_logo", "full") or "full").lower()
+        try:
+            hl = self.query_one("#hero-logo", Static)
+            if logo_mode == "hidden":
+                hl.update("")
+                hl.display = False
+            elif logo_mode == "compact":
+                hl.display = True
+                hl.update("[b #ffffff]CMDAI[/] [b #8b949e]CODE[/]")
+            else:
+                hl.display = True
+                hl.update(get_hero_logo())
+        except Exception:
+            pass
+
+        try:
+            self.query_one("#hero-version", Static).display = bool(ui.get("show_hero_version", True))
+        except Exception:
+            pass
+
+        try:
+            self.query_one("#chat-timeline-rail").display = bool(ui.get("timeline_rail", True))
+        except Exception:
+            pass
+
+        try:
+            cs = self.query_one("#chat-scroll", ChatScroll)
+            cs.styles.scrollbar_size_vertical = 1 if bool(ui.get("chat_scrollbar", False)) else 0
+            density = str(ui.get("chat_density", "comfortable") or "comfortable").lower()
+            pad_map = {"compact": (0, 1), "comfortable": (1, 3), "spacious": (2, 5)}
+            cs.styles.padding = pad_map.get(density, (1, 3))
+        except Exception:
+            pass
+
+        tabs_mode = str(ui.get("session_tabs", "auto") or "auto").lower()
+        try:
+            tabs_bar = self.query_one("#session-tabs-bar", SessionTabsBar)
+            if tabs_mode == "off":
+                tabs_bar.add_class("hidden")
+            elif tabs_mode == "always":
+                tabs_bar.remove_class("hidden")
+            elif hasattr(self, "_refresh_session_tabs"):
+                self._refresh_session_tabs()
+        except Exception:
+            pass
+
+    def action_command_palette(self) -> None:
+        self._cmd_help("")
+
+    def action_open_background_tasks(self) -> None:
+        self._cmd_background_tasks("")
+
+    def action_open_models(self) -> None:
+        self._cmd_models("")
+
+    def action_open_sessions(self) -> None:
+        self._cmd_sessions("")
+
+    def action_new_session(self) -> None:
+        self._cmd_new("")
+
+    def action_open_settings(self) -> None:
+        self._cmd_settings("")
+
+    def action_open_usage(self) -> None:
+        self._cmd_usage("")
+
+    def _apply_startup_resume(self) -> None:
+        target = str(getattr(self, "_startup_resume_session", "") or "").strip()
+        if not target:
+            return
+        self._startup_resume_session = ""
+        try:
+            sessions = self.session_manager.list_sessions(current_dir=self.workdir)
+        except Exception:
+            sessions = []
+        if not sessions:
+            self.notify("No saved sessions found to resume in this workspace.", title="Resume", severity="warning", timeout=3.5)
+            return
+        chosen_id = ""
+        if target == "__latest__":
+            chosen_id = str(sessions[0].get("id") or "")
+        else:
+            t_low = target.lower()
+            exact = next((s for s in sessions if str(s.get("id") or "").lower() == t_low), None)
+            if exact:
+                chosen_id = str(exact.get("id") or "")
+            else:
+                pref = next((s for s in sessions if str(s.get("id") or "").lower().startswith(t_low)), None)
+                if pref:
+                    chosen_id = str(pref.get("id") or "")
+                else:
+                    sub = next(
+                        (s for s in sessions if t_low in str(s.get("id") or "").lower() or t_low in str(s.get("title") or "").lower()),
+                        None,
+                    )
+                    if sub:
+                        chosen_id = str(sub.get("id") or "")
+        if not chosen_id:
+            self.notify(f"Session matching '{target}' was not found.", title="Resume", severity="warning", timeout=3.5)
+            return
+        self._on_session_selected(chosen_id)
 
     @on(TimelineRail.TurnSelected)
     def on_timeline_turn_selected(self, msg: TimelineRail.TurnSelected) -> None:
