@@ -60,30 +60,32 @@ class EditInspectModal(ModalScreen[str]):
         height: 1;
         width: 100%;
         margin-top: 1;
-        align-horizontal: right;
         align-vertical: middle;
     }
     #inspect-action-right {
-        width: auto;
+        width: 100%;
         height: 1;
         align-vertical: middle;
     }
     .inspect-btn {
         height: 1;
         min-height: 1;
-        width: auto;
+        width: 1fr;
         min-width: 8;
         border: none !important;
         padding: 0 2;
         text-style: bold;
         margin-right: 1;
     }
-    #inspect-btn-allow { background: #238636; color: #ffffff; }
-    #inspect-btn-allow:hover { background: #2ea043; }
-    #inspect-btn-reject { background: #b62324; color: #ffffff; }
-    #inspect-btn-reject:hover { background: #da3633; }
-    #inspect-btn-diff { background: #21262d; color: #58a6ff; }
-    #inspect-btn-diff:hover { background: #30363d; }
+    #inspect-btn-diff {
+        margin-right: 0;
+    }
+    #inspect-btn-allow { background: #1b3826; color: #7ee787; }
+    #inspect-btn-allow:hover { background: #234730; color: #ffffff; }
+    #inspect-btn-reject { background: #3a1d20; color: #f85149; }
+    #inspect-btn-reject:hover { background: #4d2529; color: #ffffff; }
+    #inspect-btn-diff { background: #1c2430; color: #79c0ff; }
+    #inspect-btn-diff:hover { background: #253449; color: #ffffff; }
     """
 
     def __init__(self, details: Dict[str, Any], workdir: str = ".", **kwargs):

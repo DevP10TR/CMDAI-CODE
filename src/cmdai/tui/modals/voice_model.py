@@ -45,8 +45,6 @@ class VoiceLanguageModal(ModalScreen[Optional[str]]):
                 "[dim]Enter 'auto' or any Whisper ISO code (e.g. pl, en, de, uk, fr, es, it, cs, ja, zh):[/dim]\n"
             )
             yield Input(value=self.current_lang, placeholder="auto", id="voice-lang-input")
-            with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Save[/] enter   [dim]Cancel[/] esc")
 
     def on_mount(self) -> None:
         self.query_one("#voice-lang-input", Input).focus()
@@ -78,6 +76,7 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
         color: #8b949e;
         height: auto;
         margin: 0 0 1 0;
+        display: none;
     }
     """
 
@@ -93,15 +92,11 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
                 yield Static("Voice Model (Speech-to-Text)", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
 
-            yield Static(
-                "[dim]Select an installed model or press Enter on any local model to download it.[/dim]",
-                id="voice-install-status",
-                markup=True,
-            )
+            yield Static("", id="voice-install-status", markup=True)
             yield OptionList(id="modal-list")
 
             with Horizontal(id="modal-footer"):
-                yield Static("enter: Select / Install  ·  ctrl+l: Cycle Lang  ·  ctrl+d: API Key  ·  esc: Close")
+                yield Static("[#8b949e]Ctrl+L[/] [#6e7681]Cycle Lang[/]   [#8b949e]Ctrl+D[/] [#6e7681]API Key[/]")
                 yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
@@ -126,10 +121,9 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
         cur_mod = str(vcfg.get("model", "small") or "small")
         cur_lang = str(vcfg.get("language", "auto") or "auto")
 
-        lang_row = Text()
+        lang_row = Text(no_wrap=True, overflow="ellipsis")
         lang_row.append("  Language: ", style="dim")
         lang_row.append(cur_lang, style="bold #58a6ff")
-        lang_row.append("  (ctrl+l: cycle · enter: type any ISO code)", style="dim")
         ol.add_option(Option(lang_row, id="voice_lang"))
         self._row_entries.append({"kind": "language"})
 
@@ -139,21 +133,22 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
             name = item["name"]
             note = item["note"]
             is_active = (prov == cur_prov and mid == cur_mod)
+            compact_note = note.split("·")[-1].strip() if "·" in note else note
 
-            row = Text()
+            row = Text(no_wrap=True, overflow="ellipsis")
             row.append("* " if is_active else "  ", style="bold #58a6ff" if is_active else "")
-            row.append(name, style="bold white" if is_active else "white")
-            row.append(f"  [{note}]", style="dim")
+            row.append(f"{name:<32}", style="bold white" if is_active else "white")
+            row.append(f"  {compact_note:<14}", style="dim")
 
             if prov == "local":
                 if is_local_whisper_installed(mid):
-                    row.append("  installed", style="#3fb950")
+                    row.append("  ✓", style="#3fb950")
                 else:
-                    row.append("  not installed", style="#d29922")
+                    row.append("  ↓", style="#6e7681")
             else:
                 has_key = bool(self.settings.get_api_key(prov))
                 if has_key:
-                    row.append("  ready", style="#3fb950")
+                    row.append("  ✓", style="#3fb950")
                 else:
                     row.append("  no key", style="#d29922")
 
@@ -216,7 +211,9 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
 
     def _install_and_select_local(self, mid: str) -> None:
         self._installing = True
-        self.query_one("#voice-install-status", Static).update(
+        st = self.query_one("#voice-install-status", Static)
+        st.styles.display = "block"
+        st.update(
             f"[b #58a6ff]Downloading[/] local Whisper [b white]{mid}[/] into models/whisper/..."
         )
 

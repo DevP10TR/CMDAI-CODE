@@ -5,6 +5,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
+from .keybinds import DEFAULT_KEYBINDS
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": "1.0.0",
     "app_name": "CMDAI CODE",
@@ -21,6 +23,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # transcript says why.
     "subagent_provider": "",
     "subagent_model": "",
+    "orchestrator": {
+        "presets": [],
+        "max_handoffs": 4,
+    },
     "generation": {
         "temperature": 0.3,
         "top_p": 0.95,
@@ -53,6 +59,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "*": "ask",
         },
     },
+    "permissions_by_mode": {
+        "auto": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "allow", "edit": "allow"},
+        "plan": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "deny", "edit": "deny"},
+        "code": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "ask", "edit": "ask"},
+    },
     "server": {
         "enabled": True,
         "port": 8080,
@@ -71,7 +82,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "auto_copy_selection": True,
         "enable_thinking_animation": True,
         "use_system_keyring": False,
+        "hide_context_on_type": True,
     },
+    "ui": {
+        "surface": "pure-black",
+        "accent": "blue",
+        "hero_logo": "full",
+        "show_hero_version": True,
+        "session_tabs": "auto",
+        "timeline_rail": True,
+        "chat_scrollbar": False,
+        "chat_density": "comfortable",
+        "show_timestamps": True,
+        "show_token_speed": True,
+        "expand_thinking": False,
+        "scroll_on_send": "jump to latest",
+        "auto_name_sessions": True,
+        "desktop_notifications": True,
+    },
+    "keybinds": dict(DEFAULT_KEYBINDS),
     "api_keys": {},
     "custom_models": {},
     "installed_loaders": ["vulkan", "cpu"],
@@ -111,13 +140,30 @@ class SettingsManager:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                # Deep copy, not dict(): the defaults hold nested blocks
-                # (server, generation, updates), and a shallow copy would hand
-                # every SettingsManager the same dict objects. Saving one
-                # setting would then leak into DEFAULT_CONFIG and into every
-                # other manager built later in the process.
+                # Deep copy + merge nested sections so newly introduced default keys
+                # (e.g. keybinds, updates, settings flags) are preserved when loading
+                # an older config.json.
                 merged = copy.deepcopy(DEFAULT_CONFIG)
-                merged.update(data)
+                if isinstance(data, dict):
+                    nested_sections = (
+                        "settings",
+                        "ui",
+                        "updates",
+                        "voice",
+                        "generation",
+                        "agent",
+                        "browser",
+                        "server",
+                        "permissions",
+                        "permissions_by_mode",
+                        "keybinds",
+                        "orchestrator",
+                    )
+                    for k, v in data.items():
+                        if k in nested_sections and isinstance(v, dict) and isinstance(merged.get(k), dict):
+                            merged[k].update(v)
+                        else:
+                            merged[k] = v
                 return merged
             except Exception:
                 pass
@@ -317,6 +363,110 @@ class SettingsManager:
             self.add_custom_model(provider_id, default_model.strip())
         self.save_config()
         return provider_id
+
+    def get_orchestrator_presets(self) -> List[Dict[str, Any]]:
+        """Return saved Orchestrator (Planner -> Coder) presets, migrating legacy single config if needed."""
+        orch = self.config.setdefault("orchestrator", {})
+        if not isinstance(orch, dict):
+            orch = {}
+            self.config["orchestrator"] = orch
+        presets = orch.get("presets")
+        if not isinstance(presets, list):
+            presets = []
+            orch["presets"] = presets
+        # Auto-migrate legacy single planner/coder fields if presets list is empty
+        if not presets:
+            p_mod = str(orch.get("planner_model") or "").strip()
+            c_mod = str(orch.get("coder_model") or "").strip()
+            if p_mod and c_mod:
+                p_prov = str(orch.get("planner_provider") or "").strip()
+                c_prov = str(orch.get("coder_provider") or "").strip()
+                migrated = {
+                    "id": f"orch_{int(time.time() * 1000)}",
+                    "name": "Orchestrator 1",
+                    "planner_provider": p_prov,
+                    "planner_model": p_mod,
+                    "coder_provider": c_prov,
+                    "coder_model": c_mod,
+                    "max_handoffs": int(orch.get("max_handoffs", 4) or 4),
+                }
+                presets.append(migrated)
+                self.save_config()
+        return [dict(p) for p in presets if isinstance(p, dict)]
+
+    def next_orchestrator_name(self) -> str:
+        """Return the first unused numbered Orchestrator name (e.g. 'Orchestrator 1')."""
+        presets = self.get_orchestrator_presets()
+        used = {str(p.get("name") or "").strip().lower() for p in presets}
+        n = 1
+        while f"orchestrator {n}" in used:
+            n += 1
+        return f"Orchestrator {n}"
+
+    def get_orchestrator_preset(self, preset_id: str) -> Optional[Dict[str, Any]]:
+        """Find an Orchestrator preset by ID (or fallback by exact name)."""
+        pid = str(preset_id or "").strip()
+        if not pid:
+            return None
+        presets = self.get_orchestrator_presets()
+        for p in presets:
+            if str(p.get("id") or "") == pid:
+                return p
+        for p in presets:
+            if str(p.get("name") or "") == pid:
+                return p
+        return None
+
+    def save_orchestrator_preset(self, preset: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert or update an Orchestrator preset and persist config."""
+        orch = self.config.setdefault("orchestrator", {})
+        presets = orch.setdefault("presets", [])
+        if not isinstance(presets, list):
+            presets = []
+            orch["presets"] = presets
+        p_prov = str(preset.get("planner_provider") or "").strip()
+        p_mod = str(preset.get("planner_model") or "").strip()
+        c_prov = str(preset.get("coder_provider") or "").strip()
+        c_mod = str(preset.get("coder_model") or "").strip()
+        name = " ".join(str(preset.get("name") or "").strip().split())
+        pid = str(preset.get("id") or "").strip() or f"orch_{int(time.time() * 1000)}"
+        if not name:
+            used = {str(p.get("name") or "").strip().lower() for p in presets if isinstance(p, dict) and str(p.get("id") or "") != pid}
+            n = 1
+            while f"orchestrator {n}" in used:
+                n += 1
+            name = f"Orchestrator {n}"
+        entry = {
+            "id": pid,
+            "name": name or pid,
+            "planner_provider": p_prov,
+            "planner_model": p_mod,
+            "coder_provider": c_prov,
+            "coder_model": c_mod,
+            "max_handoffs": int(preset.get("max_handoffs", orch.get("max_handoffs", 4)) or 4),
+        }
+        for idx, existing in enumerate(presets):
+            if isinstance(existing, dict) and str(existing.get("id") or "") == pid:
+                presets[idx] = entry
+                break
+        else:
+            presets.append(entry)
+        self.save_config()
+        return entry
+
+    def delete_orchestrator_preset(self, preset_id: str) -> bool:
+        """Delete an Orchestrator preset by ID and persist config."""
+        pid = str(preset_id or "").strip()
+        orch = self.config.get("orchestrator") or {}
+        presets = orch.get("presets") if isinstance(orch, dict) else None
+        if not pid or not isinstance(presets, list):
+            return False
+        before = len(presets)
+        orch["presets"] = [p for p in presets if not (isinstance(p, dict) and str(p.get("id") or "") == pid)]
+        if len(orch["presets"]) != before:
+            self.save_config()
+            return True
+        return False
 
 
 _instance: Optional[SettingsManager] = None

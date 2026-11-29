@@ -125,25 +125,13 @@ class CommandsMixin:
 
         if prompt.startswith("/"):
             self._hide_hints()
-            cmd = prompt.split(maxsplit=1)[0].lower()
-            modal_cmds = (
-                "/models", "/installmodels", "/pull", "/hf", "/voicemodel", "/system", "/sessions", "/stats", "/modelinfo",
-                "/settings", "/new", "/params", "/help", "/loader",
-                "/exit", "/tools", "/status",
-                "/diff", "/commit", "/todo", "/bg",
-                "/ctx", "/add", "/mode", "/thinking",
-                "/cd", "/changelog", "/update", "/updatesettings", "/mcp",
-                "/custom", "/plugins", "/memory", "/rules", "/agents", "/map",
-                "/tunnel", "/tunel", "/share", "/unshare", "/live", "/spectate", "/browser"
-            )
-            if cmd in modal_cmds:
-                pass
-            elif not self.in_chat_mode:
-                self._switch_to_chat()
             if self._dispatch_command(prompt):
                 return
 
         if self.is_generating:
+            self._hide_hints()
+            self._get_prompt_queue().append(prompt)
+            self._refresh_queue_bar()
             return
 
         self._hide_hints()
@@ -210,10 +198,12 @@ class CommandsMixin:
             "/thinking": self._cmd_thinking,
             "/new": self._cmd_new,
             "/branch": self._cmd_branch,
+            "/worktree": self._cmd_worktree,
             "/git": self._cmd_git,
             "/commit": self._cmd_commit,
             "/revert": self._cmd_revert,
             "/diff": self._cmd_diff,
+            "/verify": self._cmd_verify,
             "/editor": self._cmd_editor,
             "/todo": self._cmd_plan,
             "/plan": self._cmd_plan,
@@ -237,13 +227,14 @@ class CommandsMixin:
             "/live": self._cmd_live,
             "/spectate": self._cmd_live,
             "/browser": self._cmd_browser,
-            "/system": self._cmd_system,
             "/params": self._cmd_params,
             "/settings": self._cmd_settings,
             "/summarize": self._cmd_summarize,
             "/ctx": self._cmd_context,
             "/map": self._cmd_map,
             "/stats": self._cmd_stats,
+            "/usage": self._cmd_usage,
+            "/activity": self._cmd_usage,
             "/changelog": self._cmd_releases,
             "/update": self._cmd_update,
             "/updatesettings": self._cmd_update_settings,
@@ -280,9 +271,100 @@ class CommandsMixin:
         from ..modals.memory import MemoryModal
         self.push_screen(MemoryModal(self.workdir))
 
+    def _cmd_verify(self, arg: str = "") -> None:
+        from ..modals.verify import VerifyModal
+        self.push_screen(VerifyModal(self.workdir, initial_command=arg), self._on_verify_modal_closed)
+
+    def _on_verify_modal_closed(self, result: Any) -> None:
+        if not (isinstance(result, dict) and result.get("action") == "fix"):
+            return
+        cmd = str(result.get("command") or "")
+        if cmd == "__syntax_scan__":
+            cmd = "built-in syntax scan"
+        out = str(result.get("output") or "")
+        tail = "\n".join(out.splitlines()[-80:])
+        prompt = (
+            f"The verification command `{cmd}` failed (exit {result.get('returncode', 1)}).\n"
+            f"Fix the root cause in the code, then re-run `{cmd}` to confirm it passes.\n\n"
+            f"Error output (last lines):\n```\n{tail}\n```"
+        )
+        self._handle_submit(prompt, from_hero=(not self.in_chat_mode))
+
     def _cmd_rules(self, arg: str = "") -> None:
         from ..modals.rules import RulesModal
         self.push_screen(RulesModal(self.workdir))
+
+    def _cmd_worktree(self, arg: str = "") -> None:
+        from ...core.worktree import (
+            _common_repo_root,
+            create_worktree,
+            list_worktrees,
+            merge_worktree,
+            remove_worktree,
+        )
+
+        raw = (arg or "").strip()
+        parts = raw.split(maxsplit=1)
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if sub in ("list", "ls", ""):
+            wts = list_worktrees(self.workdir)
+            if not wts:
+                self.notify("No git worktrees found (not a git repo or no worktrees).", title="Worktree", severity="warning", timeout=4.0)
+                return
+            lines = []
+            cur_norm = os.path.abspath(self.workdir)
+            for wt in wts:
+                tag = "[CMDAI] " if wt.get("managed") else ("[MAIN] " if wt.get("is_main") else "")
+                cur = " (active)" if os.path.abspath(wt["path"]) == cur_norm else ""
+                lines.append(f"{tag}{wt['branch']} -> {wt['path']}{cur}")
+            self.notify("\n".join(lines) + "\n\nUsage: /worktree create [name] | merge <name> | remove <name>", title="Git Worktrees", timeout=7.0)
+            return
+
+        if sub in ("create", "new", "add"):
+            res = create_worktree(self.workdir, rest or "session")
+            if not res.get("ok"):
+                self.notify(str(res.get("error") or "Failed to create worktree"), title="Worktree", severity="error", timeout=4.5)
+                return
+            self._cmd_cd(res["path"])
+            self.notify(f"Switched into isolated worktree:\nBranch: {res['branch']}\nPath: {res['path']}", title="Worktree Ready", timeout=5.0)
+            return
+
+        if sub == "merge":
+            if not rest:
+                self.notify("Usage: /worktree merge <name-or-branch>", title="Worktree", severity="warning", timeout=3.5)
+                return
+            repo_root = _common_repo_root(self.workdir)
+            base_dir = str(repo_root) if repo_root else self.workdir
+            if repo_root and os.path.abspath(self.workdir) != str(repo_root):
+                self._cmd_cd(str(repo_root))
+            res = merge_worktree(base_dir, rest)
+            if not res.get("ok"):
+                self.notify(str(res.get("error") or "Merge failed"), title="Worktree Merge Error", severity="error", timeout=6.0)
+                return
+            note = f"Merged {res['merged_branch']} -> {res['into_branch']}"
+            if res.get("cleaned_up"):
+                note += " (worktree removed)"
+            self.notify(note, title="Worktree Merged", timeout=5.0)
+            return
+
+        if sub in ("remove", "rm", "delete"):
+            if not rest:
+                self.notify("Usage: /worktree remove <name-or-branch>", title="Worktree", severity="warning", timeout=3.5)
+                return
+            repo_root = _common_repo_root(self.workdir)
+            base_dir = str(repo_root) if repo_root else self.workdir
+            if repo_root and os.path.abspath(self.workdir) != str(repo_root):
+                self._cmd_cd(str(repo_root))
+            res = remove_worktree(base_dir, rest)
+            if not res.get("ok"):
+                self.notify(str(res.get("error") or "Failed to remove worktree"), title="Worktree", severity="error", timeout=4.5)
+                return
+            self.notify(f"Removed worktree: {res['removed_path']}", title="Worktree Removed", timeout=4.0)
+            return
+
+        self.notify("Usage: /worktree [list | create [name] | merge <name> | remove <name>]", title="Worktree", severity="warning", timeout=4.0)
 
     def _cmd_map(self, arg: str = "") -> None:
         target = os.path.join(self.workdir, arg.strip()) if arg.strip() else self.workdir
@@ -370,13 +452,6 @@ class CommandsMixin:
     def _on_help_command(self, cmd: Optional[str]) -> None:
         if not cmd:
             return
-        modal_cmds = ("/models", "/installmodels", "/pull", "/hf", "/voicemodel", "/system", "/sessions", "/stats", "/modelinfo",
-                      "/new", "/params", "/help", "/loader", "/settings",
-                      "/tools", "/status", "/diff", "/commit",
-                      "/todo", "/bg", "/ctx", "/add", "/mode", "/thinking",
-                      "/changelog", "/update", "/updatesettings", "/mcp", "/custom", "/plugins", "/memory", "/rules", "/agents", "/tunnel", "/tunel", "/share", "/unshare", "/live", "/spectate", "/exit")
-        if not self.in_chat_mode and cmd not in modal_cmds:
-            self._switch_to_chat()
         self._dispatch_command(cmd)
 
 
@@ -493,10 +568,11 @@ class CommandsMixin:
 
 
     def _cmd_sessions(self, arg: str = "") -> None:
-        try:
-            self._save_current_session()
-        except Exception:
-            pass
+        if getattr(self, "messages", None) or getattr(self, "_transcript", None):
+            try:
+                self._save_current_session()
+            except Exception:
+                pass
         self.push_screen(SessionsModal(workdir=self.workdir), self._on_session_selected)
 
     def _cmd_tunnel(self, arg: str = "") -> None:
@@ -843,10 +919,6 @@ class CommandsMixin:
             self.notify("No active share terminals running.", title="Unshare", timeout=2.5)
 
 
-    def _cmd_system(self, arg: str = "") -> None:
-        self.push_screen(SystemPromptModal(), self._on_prompt_selected)
-
-
     def _cmd_params(self, arg: str = "") -> None:
         arg = (arg or "").strip()
         if not arg:
@@ -895,6 +967,29 @@ class CommandsMixin:
             new_loader = str(self.settings.config.get("active_loader", "cpu") or "cpu").strip().lower()
             if new_loader != prev_loader:
                 self._on_loader_selected(new_loader)
+            try:
+                cfg_mode = str(self.settings.config.get("agent", {}).get("mode") or "").strip().lower()
+                if cfg_mode in ("auto", "plan", "code") and cfg_mode != getattr(self, "agent_mode", ""):
+                    self.agent_mode = cfg_mode
+                    if getattr(self, "agent_ctx", None) is not None:
+                        self.agent_ctx.mode = cfg_mode
+            except Exception:
+                pass
+            if hasattr(self, "apply_configured_keybinds"):
+                try:
+                    self.apply_configured_keybinds()
+                except Exception:
+                    pass
+            if hasattr(self, "apply_appearance_settings"):
+                try:
+                    self.apply_appearance_settings()
+                except Exception:
+                    pass
+            if hasattr(self, "_update_meta_bars"):
+                try:
+                    self._update_meta_bars()
+                except Exception:
+                    pass
 
         self.push_screen(SettingsModal(), _on_settings_closed)
 
@@ -912,7 +1007,60 @@ class CommandsMixin:
 
 
     def _cmd_stats(self, arg: str = "") -> None:
-        self.push_screen(StatsModal(self.stats), lambda _: None)
+        payload = dict(getattr(self, "stats", None) or {})
+        mod_id = str(getattr(self, "current_model_id", "") or "")
+        prov_id = str(getattr(self, "current_provider", "") or "")
+        msgs = list(getattr(self, "messages", None) or [])
+        eff_mod, eff_prov = mod_id, prov_id
+        if prov_id == "orchestrator":
+            preset = self.settings.get_orchestrator_preset(mod_id)
+            if preset:
+                p_name = str(preset.get("name") or "Orchestrator")
+                disp_name = p_name if p_name.lower().startswith("orchestrator") else f"Orchestrator · {p_name}"
+            else:
+                disp_name = "Orchestrator"
+            if preset:
+                eff_mod = str(preset.get("planner_model") or mod_id)
+                eff_prov = str(preset.get("planner_provider") or prov_id)
+        else:
+            disp_name = clean_model_name(mod_id) if mod_id else "—"
+        try:
+            max_ctx = get_dynamic_context_limit(eff_mod, eff_prov)
+        except Exception:
+            max_ctx = 8192
+        try:
+            ctx_tok = estimate_token_count(msgs)
+        except Exception:
+            ctx_tok = 0
+        payload.update({
+            "model_id": mod_id,
+            "model_name": disp_name,
+            "max_context": max_ctx,
+            "context_tokens": ctx_tok,
+            "message_count": len(msgs),
+        })
+        self.push_screen(StatsModal(payload), lambda _: None)
+
+
+    def _cmd_usage(self, arg: str = "") -> None:
+        from ..modals.usage import UsageModal
+        raw = str(arg or "").strip().lower()
+        init_tab = "details" if any(k in raw for k in ("detail", "model")) else "overview"
+        init_year = None
+        for tok in raw.split():
+            if tok.isdigit() and len(tok) == 4:
+                init_year = int(tok)
+                break
+        sess_mgr = getattr(self, "session_manager", None)
+        sess_dir = getattr(sess_mgr, "repo_sessions_dir", "") or ""
+        self.push_screen(
+            UsageModal(
+                sessions_dir=sess_dir,
+                settings=self.settings,
+                initial_tab=init_tab,
+                initial_year=init_year,
+            )
+        )
 
 
     def _cmd_update_settings(self, arg: str = "") -> None:
@@ -1170,20 +1318,30 @@ class CommandsMixin:
     def _build_base_system_prompt(self, vision: Optional[bool] = None) -> str:
         if vision is None:
             vision = self._model_supports_vision()
-        tools_list = [
-            "- <tool:ls path=\".\" /> : List files in directory",
-            "- <tool:read path=\"file.py\" lines=\"1-50\" /> : Read file contents",
-            "- <tool:glob pattern=\"*.py\" dir=\".\" /> : Find files matching glob",
-            "- <tool:search query=\"text\" path=\".\" /> : Search text across files",
-            "- <tool:write path=\"file.py\">content</tool:write> : Create or overwrite file",
-            "- <tool:edit path=\"file.py\"><old>exact_code</old><new>replacement_code</new></tool:edit> : Edit code",
-            "- <tool:command>shell_command</tool:command> : Run terminal command. To run in background: <tool:command background=\"true\">cmd</tool:command>",
-            "- <tool:web query=\"...\" /> or <tool:web url=\"...\" /> : Web search or page fetch",
-            "- <tool:scratch action=\"add|done|clear\">step note</tool:scratch> : Update TODO queue",
-            "- <tool:ask question=\"Question to user\" options=\"Option 1|Option 2|Option 3\" /> : Prompt user for choice/confirmation",
-            "- <tool:subagent name=\"Code Reviewer\" system=\"Inspect project files...\">task</tool:subagent> : Spawn subagent. To run in background: <tool:subagent background=\"true\" name=\"...\">task</tool:subagent>",
-            "- <tool:mcp /> : List MCP servers. Then <tool:mcp open server=\"NAME\" /> reveals that server's tools; call them as <tool:mcp__NAME__TOOL>{\"arg\":\"v\"}</tool:mcp__NAME__TOOL>",
+        try:
+            disabled = {
+                str(t).strip().lower()
+                for t in (self.settings.config.get("disabled_tools") or [])
+                if str(t).strip()
+            }
+        except Exception:
+            disabled = set()
+
+        tool_defs = [
+            ("ls", "- <tool:ls path=\".\" /> : List files in directory"),
+            ("read", "- <tool:read path=\"file.py\" lines=\"1-50\" /> : Read file contents"),
+            ("glob", "- <tool:glob pattern=\"*.py\" dir=\".\" /> : Find files matching glob"),
+            ("search", "- <tool:search query=\"text\" path=\".\" /> : Search text across files"),
+            ("write", "- <tool:write path=\"file.py\">content</tool:write> : Create or overwrite file"),
+            ("edit", "- <tool:edit path=\"file.py\"><old>exact_code</old><new>replacement_code</new></tool:edit> : Edit code"),
+            ("command", "- <tool:command>shell_command</tool:command> : Run terminal command. To run in background: <tool:command background=\"true\">cmd</tool:command>"),
+            ("fetch", "- <tool:web query=\"...\" /> or <tool:web url=\"...\" /> : Web search or page fetch"),
+            ("todo", "- <tool:scratch action=\"add|done|clear\">step note</tool:scratch> : Update TODO queue"),
+            ("ask", "- <tool:ask question=\"Question to user\" options=\"Option 1|Option 2|Option 3\" /> : Prompt user for choice/confirmation"),
+            ("subagent", "- <tool:subagent name=\"Code Reviewer\" system=\"Inspect project files...\">task</tool:subagent> : Spawn subagent. To run in background: <tool:subagent background=\"true\" name=\"...\">task</tool:subagent>"),
+            ("mcp", "- <tool:mcp /> : List MCP servers. Then <tool:mcp open server=\"NAME\" /> reveals that server's tools; call them as <tool:mcp__NAME__TOOL>{\"arg\":\"v\"}</tool:mcp__NAME__TOOL>"),
         ]
+        tools_list = [desc for tname, desc in tool_defs if tname not in disabled]
         if vision:
             tools_list.append("- <tool:screenshot target=\"active_window\" /> : Capture screen or active window to PNG")
             tools_list.append("- <tool:vision image_path=\"file.png\" question=\"what to inspect\" /> : Inspect and analyze an image using vision")
@@ -1192,15 +1350,8 @@ class CommandsMixin:
 
         workdir_val = getattr(self, "workdir", ".")
         return (
-            "You are CMDAI CODE, an autonomous terminal AI programming agent running on Windows.\n"
+            "You are CMDAI CODE, an AI coding assistant running on Windows.\n"
             f"Current working directory: {workdir_val}\n\n"
-            "CRITICAL INSTRUCTIONS FOR CODE AGENT BEHAVIOR:\n"
-            "1. You are an AUTONOMOUS CODE AGENT. NEVER tell the user to inspect files, run commands, or check directory structure themselves. YOU MUST DO IT YOURSELF using the XML tools immediately.\n"
-            "2. When the user asks you to check, build, edit, or debug a project, DO NOT ask permission or tell the user to prepare the project — immediately run <tool:ls path=\".\" /> or <tool:read path=\"file\" /> to inspect it.\n"
-            "3. Answer in the same language as the user.\n"
-            "4. When you emit a tool call, the system will execute it and return the result inside <tool_response name=\"...\">...</tool_response>. You will then see the output and continue working until the task is complete.\n"
-            "5. If a tool call fails (e.g. <tool:edit> fails with \"don't match\"), DO NOT GIVE UP or stop! You MUST immediately inspect the file using <tool:read>, locate the exact content, and retry <tool:edit> or use <tool:write>. The turn is only complete when all changes are properly applied.\n"
-            "6. STRICT TOOL WHITELIST: You may ONLY use the tools listed below. NEVER invent or hallucinate non-existent tools (e.g. <tool:Experimental_image_generate>, <tool:download>, <tool:fetch>). To generate graphics, write SVG files directly with <tool:write>. To download images/files, execute curl or PowerShell via <tool:command>.\n\n"
             "AVAILABLE XML TOOLS:\n"
             f"{tools_str}\n"
         )
@@ -1482,10 +1633,15 @@ class CommandsMixin:
         import subprocess
         clean_args = [os.path.normpath(str(a)).rstrip("\\") for a in args if str(a).strip()]
         flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
+        src_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir
         subprocess.Popen(
             [sys.executable, script_path, *clean_args],
             creationflags=flags,
             cwd=self.workdir,
+            env=env,
         )
 
 

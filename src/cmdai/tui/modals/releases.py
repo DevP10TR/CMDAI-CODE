@@ -101,9 +101,6 @@ class ReleasesModal(ModalScreen[None]):
                 yield Static("Changelog", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield OptionList(id="modal-list")
-            with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Open[/] enter / click   [dim]opens a window with the full changelog[/dim]", id="modal-footer-left")
-                yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
         rels, source = get_releases(refresh=True)

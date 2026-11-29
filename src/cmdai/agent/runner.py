@@ -134,6 +134,17 @@ def _strip_xml_tool_calls_clean(text: str) -> str:
     clean = re.sub(r'<(?:tool:\w+|tool_call|function_call)[\s\S]*?(?:/>|</(?:tool:)?\w+>|</tool_call>|</function_call>)', '', text, flags=re.IGNORECASE)
     clean = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean, flags=re.IGNORECASE)
     clean = re.sub(r'<(?:tool:\w+|tool_call|function_call)[^>]*$', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'<\|tool_call>[\s\S]*?(?:<tool_call\|>|$)', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'<\|?tool_response>[\s\S]*?(?:<tool_response\|>|$)', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'</?\|?(?:tool_call|tool_response)\|?>', '', clean, flags=re.IGNORECASE)
+    if "<channel|>" in clean:
+        after_ch = clean.rsplit("<channel|>", 1)[-1]
+        if after_ch.strip():
+            clean = after_ch
+        else:
+            clean = clean.replace("<channel|>", "")
+    clean = re.sub(r'<\|?channel\|?>(?:thought\b)?', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'</?(?:think|thought)>', '', clean, flags=re.IGNORECASE)
     return clean
 
 
@@ -806,6 +817,12 @@ class AgentRunner:
             elif t_name == "subagent":
                 if not a_dict.get("goal") and not a_dict.get("task") and b_text:
                     a_dict["goal"] = b_text
+            elif t_name == "exit_plan_mode":
+                if b_text and not a_dict.get("plan") and not a_dict.get("content") and not a_dict.get("text"):
+                    a_dict["plan"] = b_text
+            elif t_name == "enter_plan_mode":
+                if b_text and not a_dict.get("summary") and not a_dict.get("content") and not a_dict.get("text"):
+                    a_dict["summary"] = b_text
 
         _NORM_NAMES = {
             "create_file": "write", "write_file": "write", "write_to_file": "write", "save_file": "write",
@@ -1133,6 +1150,25 @@ class AgentRunner:
                 agent's chat as extra markers next to the subagent marker.
         """
         name = tool_name.lower().strip()
+        try:
+            from ..core.settings import get_settings
+            _dis = {str(t).strip().lower() for t in (get_settings().config.get("disabled_tools") or []) if str(t).strip()}
+        except Exception:
+            _dis = set()
+        _alias_to_doc = {
+            "shell": "command", "bash": "command", "terminal": "command", "sh": "command", "cmd": "command", "run_command": "command",
+            "web": "fetch", "web_fetch": "fetch", "web_search": "fetch",
+            "scratch": "todo",
+            "multi_edit": "edit",
+            "code_search": "search",
+        }
+        canonical_tool = _alias_to_doc.get(name, name)
+        if name in _dis or canonical_tool in _dis:
+            return {
+                "success": False,
+                "error": f"Tool '{canonical_tool}' is disabled by user in /tools.",
+            }
+
         # Without this every tool that takes a context (ls, read, write, glob,
         # search...) got None and died on "NoneType has no attribute
         # resolve_path". The subagent window showed it twice in a row.
@@ -1178,6 +1214,41 @@ class AgentRunner:
                 "success": False,
                 "error": f"Permission denied: execution of tool '{name}' is forbidden by permissions configuration.",
             }
+
+        # Normalize tool family for lifecycle hooks (`PreToolUse` / `PostToolUse`)
+        if name in ("multi_edit", "multiedit"):
+            _hook_tool = "multi_edit"
+        elif name in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command"):
+            _hook_tool = "command"
+        else:
+            _hook_tool = name
+
+        _hook_args = dict(args or {})
+        if _hook_tool in ("write", "edit", "multi_edit") and not _hook_args.get("path"):
+            _hook_args["path"] = (
+                args.get("file") or args.get("targetfile") or args.get("target_file")
+                or args.get("filepath") or args.get("file_path") or args.get("filename")
+                or args.get("file_name") or args.get("dest") or args.get("target") or ""
+            )
+        elif _hook_tool == "command" and not _hook_args.get("cmd"):
+            _hook_args["cmd"] = args.get("command") or args.get("command_line") or ""
+
+        if _hook_tool in ("write", "edit", "multi_edit", "command"):
+            try:
+                from ..core.custom_extensions import run_pre_tool_hooks
+                pre_res = run_pre_tool_hooks(getattr(ctx, "workdir", self.workdir), _hook_tool, _hook_args)
+                if pre_res.get("blocked"):
+                    reason = str(pre_res.get("reason") or f"Blocked by PreToolUse hook on '{_hook_tool}'.")
+                    tgt_lbl = str(_hook_args.get("cmd") or _hook_args.get("path") or _hook_tool)
+                    err_res = {"success": False, "error": f"Blocked by PreToolUse hook: {reason}", "blocked_by_hook": True}
+                    if notify and self.on_tool_start:
+                        self.on_tool_start(_hook_tool, tgt_lbl)
+                    if notify and self.on_tool_finish:
+                        self.on_tool_finish(_hook_tool, tgt_lbl, err_res)
+                    return err_res
+            except Exception:
+                pass
+
         should_ask = (perm_decision == "ask")
         if should_ask and self.ask_handler and ask:
             target = args.get("path") or args.get("cmd") or name
@@ -1345,6 +1416,14 @@ class AgentRunner:
                 if notify and self.on_tool_start:
                     self.on_tool_start("multi_edit", path)
                 res = tool_multi_edit(ctx, path, raw_edits if isinstance(raw_edits, list) else [])
+                if isinstance(res, dict) and res.get("success", True):
+                    try:
+                        from ..core.custom_extensions import run_post_tool_hooks
+                        hook_res = run_post_tool_hooks(getattr(ctx, "workdir", self.workdir), "multi_edit", _hook_args)
+                        if hook_res:
+                            res["hook_results"] = hook_res
+                    except Exception:
+                        pass
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("multi_edit", path, res)
                 return res
@@ -1491,6 +1570,14 @@ class AgentRunner:
                     background=is_bg,
                     detach_check=lambda: self.detach_requested,
                 )
+                if isinstance(res, dict) and res.get("success", True):
+                    try:
+                        from ..core.custom_extensions import run_post_tool_hooks
+                        hook_res = run_post_tool_hooks(getattr(ctx, "workdir", self.workdir), "command", _hook_args)
+                        if hook_res:
+                            res["hook_results"] = hook_res
+                    except Exception:
+                        pass
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("command", cmd, res)
                 return res
@@ -1880,6 +1967,24 @@ class AgentRunner:
             goal = raw["goal"]
             system = raw["system"]
             call_workdir = (raw.get("workdir") or self.workdir)
+            wt_path = ""
+            wt_branch = ""
+            wt_flag = raw.get("worktree")
+            use_wt = wt_flag is True or str(wt_flag or "").strip().lower() in ("true", "1", "yes")
+            if use_wt:
+                try:
+                    from ..core.worktree import create_worktree
+                    wt_res = create_worktree(self.workdir, role or "subagent")
+                    if wt_res.get("ok") and wt_res.get("path"):
+                        call_workdir = str(wt_res["path"])
+                        wt_path = call_workdir
+                        wt_branch = str(wt_res.get("branch") or "")
+                except Exception:
+                    pass
+            task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", "")}
+            if wt_path:
+                task_ctx["worktree_path"] = wt_path
+                task_ctx["worktree_branch"] = wt_branch
             task = SubagentTask(
                 role=role,
                 goal=goal,
@@ -1888,7 +1993,7 @@ class AgentRunner:
                 # defaults to a 4-item read-only list, and run_subagent only
                 # falls back to SUBAGENT_AVAILABLE_TOOLS when tools is empty.
                 tools=list(SUBAGENT_AVAILABLE_TOOLS),
-                context={"workdir": call_workdir, "subagent_id": raw.get("_sid", "")},
+                context=task_ctx,
             )
             tasks.append(task)
 
@@ -1991,7 +2096,7 @@ class AgentRunner:
                            + str(r.summary or "").strip())
             else:
                 summary = r.summary
-            agents.append({
+            agent_entry: Dict[str, Any] = {
                 "role": r.role,
                 "goal": getattr(task, "goal", "") if task else "",
                 "status": status,
@@ -2006,11 +2111,20 @@ class AgentRunner:
                 "tools_all_failed": all_failed,
                 "system_prompt": r.system_prompt,
                 "tokens": int(r.tokens_in or 0) + int(r.tokens_out or 0),
-            })
+            }
+            t_ctx = getattr(task, "context", None) if task else None
+            if isinstance(t_ctx, dict) and t_ctx.get("worktree_path"):
+                agent_entry["worktree_path"] = str(t_ctx["worktree_path"])
+                agent_entry["worktree_branch"] = str(t_ctx.get("worktree_branch") or "")
+            agents.append(agent_entry)
 
         total_tools = sum(a["tool_count"] for a in agents)
         total_notes = sum(len(a["notes"]) for a in agents)
         failed_n = sum(1 for a in agents if a["status"] == "failed")
+        wt_entries = [
+            {"role": a["role"], "path": a["worktree_path"], "branch": a.get("worktree_branch", "")}
+            for a in agents if a.get("worktree_path")
+        ]
         out: Dict[str, Any] = {
             "success": failed_n < len(agents),
             "subagents": agents,
@@ -2019,6 +2133,10 @@ class AgentRunner:
             "notes": [f"{a['role']}: {n}" for a in agents for n in a["notes"]],
             "is_local": bool(is_local),
         }
+        if wt_entries:
+            out["worktrees"] = wt_entries
+            out["worktree_path"] = wt_entries[0]["path"]
+            out["worktree_branch"] = wt_entries[0]["branch"]
         if failed_n:
             # Only set the key when it carries a message. format_tool_result_for_llm
             # treats the mere presence of "error" as a tool failure.
@@ -2488,7 +2606,7 @@ def _estimate_rule_tokens(text: str) -> int:
     return max(1, len(cleaned) // 4)
 
 
-def load_project_instructions(workdir: str = ".") -> str:
+def load_project_instructions(workdir: str = ".", active_paths: Optional[List[str]] = None) -> str:
     """Read project rules (AGENTS.md/CLAUDE.md), cross-session memory, and enabled plugin rules."""
     import os
     sections: List[str] = []
@@ -2522,6 +2640,14 @@ def load_project_instructions(workdir: str = ".") -> str:
             sections.append(f"\n\n### ENABLED PLUGIN RULES:\n{plug_block}\n")
     except Exception:
         pass
+    try:
+        from ..core.rules import format_conditional_rules_prompt
+
+        cond_block = format_conditional_rules_prompt(workdir or ".", active_paths=active_paths)
+        if cond_block:
+            sections.append(cond_block)
+    except Exception:
+        pass
     return "".join(sections)
 
 
@@ -2547,7 +2673,12 @@ def inspect_project_rules(workdir: str = ".") -> Dict[str, Any]:
     }
 
 
-def get_agent_system_prompt(workdir: str = ".", mode: str = "auto", vision: bool = False) -> str:
+def get_agent_system_prompt(
+    workdir: str = ".",
+    mode: str = "auto",
+    vision: bool = False,
+    active_paths: Optional[List[str]] = None,
+) -> str:
     import os
     abs_work = os.path.abspath(workdir)
     mode_clean = (mode or "auto").strip().lower()
@@ -2595,7 +2726,7 @@ def get_agent_system_prompt(workdir: str = ".", mode: str = "auto", vision: bool
         tools_block = _full_tools_block(vision)
         directives_block = _FULL_DIRECTIVES_BLOCK
 
-    project_rules = load_project_instructions(workdir)
+    project_rules = load_project_instructions(workdir, active_paths=active_paths)
     repo_map_section = ""
     try:
         from ..indexer.repo_map import build_repo_map

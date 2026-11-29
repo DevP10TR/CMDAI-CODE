@@ -16,8 +16,13 @@ from .test_runner import run_project_tests
 
 class AgentContext:
     def __init__(self, workdir: str = "."):
-        self._workdir = os.path.abspath(workdir)
+        self._workdir = os.path.abspath(workdir or ".")
         self.current_cwd = self._workdir
+        self.session_id: str = ""
+        self.todo_list: List[str] = []
+        self.mode: str = "auto"
+        self.pending_images: List[Dict[str, str]] = []
+        self.on_before_file_modify: Optional[Callable[[str], None]] = None
 
     @property
     def workdir(self) -> str:
@@ -28,20 +33,29 @@ class AgentContext:
         new_w = os.path.abspath(value or ".")
         self._workdir = new_w
         self.current_cwd = new_w
-        self.session_id: str = ""
-        self.todo_list: List[str] = []
-        self.mode: str = "auto"
-        self.pending_images: List[Dict[str, str]] = []
-        self.on_before_file_modify: Optional[Callable[[str], None]] = None
 
-    def resolve_path(self, path: str) -> str:
-        if os.path.isabs(path):
-            return path
-        base = getattr(self, "current_cwd", None) or self.workdir
-        cand = os.path.normpath(os.path.join(base, path))
-        if os.path.exists(cand):
-            return cand
-        return os.path.normpath(os.path.join(self.workdir, path))
+    def resolve_path(self, path: str, *, allow_outside: bool = False) -> str:
+        raw = str(path or "").strip()
+        root_real = os.path.realpath(self.workdir)
+        if not raw or raw == ".":
+            return os.path.normpath(self.workdir)
+
+        if os.path.isabs(raw):
+            cand = os.path.normpath(raw)
+        else:
+            base = getattr(self, "current_cwd", None) or self.workdir
+            cand_cwd = os.path.normpath(os.path.join(base, raw))
+            cand = cand_cwd if os.path.exists(cand_cwd) else os.path.normpath(os.path.join(self.workdir, raw))
+
+        if not allow_outside:
+            cand_real = os.path.realpath(cand)
+            try:
+                common = os.path.commonpath([root_real, cand_real])
+            except ValueError:
+                common = ""
+            if os.path.normcase(common) != os.path.normcase(root_real):
+                raise ValueError(f"Access denied: path '{path}' escapes workspace root '{self.workdir}'")
+        return cand
 
     def rel_path(self, path: str) -> str:
         try:
@@ -273,19 +287,8 @@ def _finalize_file_edit(
             "verification_error": verify_err,
         }
 
-    test_res = run_project_tests(ctx.workdir, target_file=full_path)
+    test_res: Dict[str, Any] = {"has_tests": False, "passed": True, "skipped": True}
     test_status = ""
-    if test_res.get("has_tests"):
-        if test_res["passed"]:
-            test_status = f"[AUTO-TEST: PASSED] {test_res.get('summary', '')}"
-        else:
-            test_status = (
-                f"⚠️ [AUTO-TEST: FAILURE DETECTED]\n"
-                f"Runner: {test_res.get('runner', 'tests')}\n"
-                f"{test_res.get('output', '')}\n\n"
-                "CRITICAL AUTONOMOUS REPAIR DIRECTIVE: The code edit caused test failures above. "
-                "Analyze the error output, locate the bug, and immediately use <tool:edit> or <tool:write> to repair the code until tests pass!"
-            )
 
     res_dict: Dict[str, Any] = {
         "success": True,
@@ -394,19 +397,8 @@ def tool_write(ctx: AgentContext, path: str, content: str) -> Dict[str, Any]:
                 "verification_error": verify_err,
             }
 
-        test_res = run_project_tests(ctx.workdir, target_file=full_path)
+        test_res = {"has_tests": False, "passed": True, "skipped": True}
         test_status = ""
-        if test_res.get("has_tests"):
-            if test_res["passed"]:
-                test_status = f"[AUTO-TEST: PASSED] {test_res.get('summary', '')}"
-            else:
-                test_status = (
-                    f"⚠️ [AUTO-TEST: FAILURE DETECTED]\n"
-                    f"Runner: {test_res.get('runner', 'tests')}\n"
-                    f"{test_res.get('output', '')}\n\n"
-                    "CRITICAL AUTONOMOUS REPAIR DIRECTIVE: The written file caused test failures above. "
-                    "Analyze the error output, locate the bug, and immediately use <tool:edit> or <tool:write> to repair the code until tests pass!"
-                )
 
         res_dict = {
             "success": True,
@@ -438,7 +430,7 @@ def tool_ls(ctx: AgentContext, path: str = ".") -> Dict[str, Any]:
     if not os.path.exists(full_path):
         return {"success": False, "error": f"Path not found: {path}"}
 
-    IGNORED_SUBDIRS = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".gemini"}
+    IGNORED_SUBDIRS = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".cmdaicode", ".cmdai", ".gemini"}
 
     try:
         raw_items = []
@@ -494,7 +486,7 @@ def tool_glob(ctx: AgentContext, pattern: str = "*", dir: str = ".") -> Dict[str
     if not os.path.isdir(full_dir):
         return {"success": False, "error": f"Not a directory: {dir}", "matches": [], "count": 0}
     search_pattern = os.path.join(full_dir, pattern)
-    ignored = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".gemini"}
+    ignored = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".cmdaicode", ".cmdai", ".gemini"}
     try:
         matches = py_glob.glob(search_pattern, recursive=True)
         rel_matches = []
@@ -563,7 +555,7 @@ def tool_search(
         if os.path.isfile(full_path):
             _scan_file(full_path, results)
         else:
-            ignored = {".git", "node_modules", ".venv", "__pycache__", ".cmdai_code_project"}
+            ignored = {".git", "node_modules", ".venv", "__pycache__", ".cmdai_code_project", ".cmdaicode", ".cmdai"}
             for root, dirs, files in os.walk(full_path):
                 dirs[:] = [d for d in dirs if d not in ignored]
                 for f in files:
@@ -2238,7 +2230,7 @@ def tool_memory(
     index: int = 0,
     query: str = "",
 ) -> Dict[str, Any]:
-    """Read or update cross-session persistent memory (.cmdai/memory.md / ~/.cmdai/memory.md)."""
+    """Read or update cross-session persistent project memory (.cmdaicode/memory.md)."""
     from ..core.memory import (
         add_memory_entry,
         clear_memory,

@@ -72,9 +72,41 @@ def is_api_error_message(text: str) -> bool:
 
 
 def copy_text_to_clipboard(text: str) -> bool:
-    """Copies text to clipboard safely using pyperclip or Windows clip.exe."""
+    """Copies text to clipboard safely using Win32 API (fast), pyperclip, or clip.exe."""
     if not text:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            k32.GlobalAlloc.restype = wintypes.HGLOBAL
+            k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            k32.GlobalLock.restype = wintypes.LPVOID
+            k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+            data = text.encode("utf-16-le") + b"\x00\x00"
+            if u32.OpenClipboard(None):
+                try:
+                    u32.EmptyClipboard()
+                    h_mem = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                    if h_mem:
+                        ptr = k32.GlobalLock(h_mem)
+                        if ptr:
+                            ctypes.memmove(ptr, data, len(data))
+                            k32.GlobalUnlock(h_mem)
+                            u32.SetClipboardData(CF_UNICODETEXT, h_mem)
+                            return True
+                finally:
+                    u32.CloseClipboard()
+        except Exception:
+            pass
     try:
         import pyperclip
         pyperclip.copy(text)
@@ -134,6 +166,8 @@ INTERNAL_NUDGE_PREFIXES = (
     "Narzędzia zostały już wykonane",
     "W trybie PLAN musisz",
     "PLAN MODE ACTIVE:",
+    "<plan>",
+    "[PLAN REVIEW DUE",
 )
 
 

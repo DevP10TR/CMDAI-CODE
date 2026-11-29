@@ -54,11 +54,6 @@ class FilePickerModal(ModalScreen[Optional[str]]):
             yield Input(placeholder="Search files (e.g. app.py, models/)...", id="file-search-input")
             yield OptionList(id="file-picker-list")
 
-            with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Select[/] enter   [dim]↑/↓: navigate[/]", id="modal-footer-left")
-                cnt = len(self.filtered_files)
-                yield Static(f"[dim]{cnt} file{'s' if cnt != 1 else ''}[/]", id="modal-footer-right")
-
     def on_mount(self) -> None:
         self._refresh_list()
         self.query_one("#file-search-input", Input).focus()

@@ -99,7 +99,7 @@ class LoadingBlock(Vertical):
     }
     """
 
-    SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    SPINNERS = ["⌬", "✻"]
 
     def __init__(self, message: str = "Loading model…", **kwargs):
         super().__init__(classes="loading-block", **kwargs)
@@ -404,7 +404,7 @@ class AssistantTurnCard(Vertical):
     """Unified assistant turn card containing model header, loading block, thinking block,
     tool blocks, markdown response, and completion footer (Swift style)."""
 
-    SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    SPINNERS = ["⌬", "✻"]
     DOT_SPINNERS = ["●", "●", "○", "○"]
 
     DEFAULT_CSS = """
@@ -2012,6 +2012,81 @@ class ToolBlock(Vertical):
                 return
             elapsed = time.time() - self.start_time
             tl = (self.tool_name or "").lower()
+            if getattr(self, "is_backgrounded", False) and (self.subagent_role or tl in ("subagent", "task")):
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    mgr = BackgroundTaskManager.get_instance()
+                    sid = str(getattr(self, "subagent_id", "") or getattr(self, "bg_task_id", "") or "").strip()
+                    sub_info = mgr.get_subagent(sid) if sid else None
+                    if sub_info is not None:
+                        st = str(sub_info.get("status", "running") or "running").lower()
+                        if st == "running":
+                            ct = str(sub_info.get("current_tool") or "").strip()
+                            ctgt = str(sub_info.get("tool_target") or "").strip()
+                            if ct:
+                                self.subagent_live_tool = f"{ct} {ctgt}".strip()
+                        else:
+                            self.is_backgrounded = False
+                            self.finish_subagent({
+                                "role": self.subagent_role or "Subagent",
+                                "goal": self.subagent_goal,
+                                "system_prompt": self.subagent_system,
+                                "subagent_id": sid,
+                                "status": st,
+                                "summary": str(sub_info.get("result") or ""),
+                                "elapsed": float(sub_info.get("elapsed") or elapsed or 0.0),
+                            })
+                            return
+                except Exception:
+                    pass
+            if getattr(self, "is_backgrounded", False) and not self.subagent_role and tl in (
+                "command", "terminal", "shell", "bash", "cmd", "run_command", "sh", "exec"
+            ):
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    mgr = BackgroundTaskManager.get_instance()
+                    tasks = mgr.list_tasks()
+                    tid = str(getattr(self, "bg_task_id", "") or "").strip()
+                    matched = None
+                    if tid:
+                        for t in tasks:
+                            if str(t.get("task_id", "")).strip() == tid:
+                                matched = t
+                                break
+                    if matched is None:
+                        tgt_cmd = str(getattr(self, "target", "") or "").strip()
+                        for t in reversed(tasks):
+                            if str(t.get("cmd", "")).strip() == tgt_cmd:
+                                matched = t
+                                tid = str(t.get("task_id", "") or "").strip()
+                                if tid:
+                                    self.bg_task_id = tid
+                                break
+                    if matched is not None and not matched.get("running", False):
+                        self.is_backgrounded = False
+                        final_el = float(matched.get("elapsed") or elapsed or 0.0)
+                        if final_el > 0:
+                            self.start_time = time.time() - final_el
+                        rc = matched.get("returncode")
+                        ok = (rc == 0 or rc is None)
+                        t_obj = mgr.get_task(tid) if tid else None
+                        logs = ""
+                        if t_obj is not None:
+                            try:
+                                logs = t_obj.read_logs(max_lines=100)
+                            except Exception:
+                                logs = ""
+                        res_payload: Dict[str, Any] = {
+                            "success": ok,
+                            "output": logs or (f"Completed in {final_el:.1f}s" if ok else f"Exited with code {rc}"),
+                            "exit_code": 0 if ok else rc,
+                        }
+                        if not ok:
+                            res_payload["error"] = f"Command exited with code {rc}"
+                        self.finish(res_payload)
+                        return
+                except Exception:
+                    pass
             if tl in ("read", "file_read", "ls", "grep", "search", "glob") and elapsed > 20.0:
                 self.finish({"result": f"(Completed in {elapsed:.1f}s)"})
                 return
@@ -2078,10 +2153,15 @@ class ToolBlock(Vertical):
     def mark_backgrounded(self, task_id: str = "") -> None:
         """Mark this tool/subagent block as running in background."""
         self.is_backgrounded = True
+        self.tool_running = True
         if task_id:
             self.bg_task_id = str(task_id)
+            if self.subagent_role and not getattr(self, "subagent_id", ""):
+                self.subagent_id = str(task_id)
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
+        if self._spinner_timer is None:
+            self._start_spinner()
         self.update_header()
 
     def update_header(self) -> None:
@@ -2227,9 +2307,11 @@ class ToolBlock(Vertical):
             if hasattr(self, "bg_hint_widget"):
                 self.bg_hint_widget.styles.display = "none"
             self.result_data = agent
-            if agent.get("is_backgrounded") or agent.get("background"):
-                self.is_backgrounded = True
             st = str(agent.get("status", "completed")).lower()
+            if st != "running":
+                self.is_backgrounded = False
+            elif agent.get("is_backgrounded") or agent.get("background"):
+                self.is_backgrounded = True
             self.subagent_status = st
             self.subagent_goal = str(agent.get("goal", "") or self.subagent_goal)
             self.subagent_system = str(agent.get("system_prompt", "") or self.subagent_system)

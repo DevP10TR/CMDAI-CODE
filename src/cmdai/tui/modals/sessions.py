@@ -7,7 +7,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from ...core.capabilities import clean_model_name
@@ -31,8 +31,92 @@ def format_day_header(dt_str: str) -> str:
         return dt_str[:10] if dt_str else "Saved Sessions"
 
 
+class RenameSessionModal(ModalScreen[Optional[str]]):
+    """Compact stacked modal to rename a saved session."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", priority=True),
+        Binding("enter", "save", "Save", priority=True),
+    ]
+
+    DEFAULT_CSS = """
+    RenameSessionModal #modal-dialog {
+        width: 64;
+        max-width: 90%;
+        height: auto;
+    }
+    RenameSessionModal #rename-input,
+    RenameSessionModal #rename-input:focus,
+    RenameSessionModal #rename-input.-focus {
+        width: 100%;
+        height: 1;
+        min-height: 1;
+        background: #0d1117;
+        background-tint: transparent;
+        color: #e6edf3;
+        border: none !important;
+        padding: 0;
+        margin: 0 0 1 0;
+    }
+    RenameSessionModal #rename-input .input--cursor {
+        background: #ffffff;
+        color: #0d1117;
+    }
+    RenameSessionModal #rename-save-btn {
+        width: 100%;
+        height: 1;
+        min-height: 1;
+        background: #1b3826;
+        color: #7ee787;
+        border: none !important;
+        text-style: bold;
+    }
+    RenameSessionModal #rename-save-btn:hover,
+    RenameSessionModal #rename-save-btn:focus {
+        background: #234730;
+        color: #ffffff;
+        border: none !important;
+    }
+    """
+
+    def __init__(self, current_title: str = "", **kwargs):
+        super().__init__(**kwargs)
+        self.current_title = current_title
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog"):
+            with Horizontal(id="modal-header"):
+                yield Static("Rename Conversation", id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            yield Input(value=self.current_title, placeholder="Conversation title...", id="rename-input")
+            yield Button("Save", id="rename-save-btn")
+
+    def on_mount(self) -> None:
+        inp = self.query_one("#rename-input", Input)
+        inp.focus()
+        try:
+            inp.cursor_position = len(inp.value)
+        except Exception:
+            pass
+
+    @on(Input.Submitted, "#rename-input")
+    def on_submitted(self) -> None:
+        self.action_save()
+
+    @on(Button.Pressed, "#rename-save-btn")
+    def on_save_pressed(self) -> None:
+        self.action_save()
+
+    def action_save(self) -> None:
+        val = self.query_one("#rename-input", Input).value.strip()
+        self.dismiss(val or None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class SessionSearchInput(Input):
-    """Search input that forwards down arrow and enter to SessionsModal."""
+    """Search input that passes navigation and rename shortcuts to SessionsModal."""
 
     def on_key(self, event: events.Key) -> None:
         modal = self.screen
@@ -42,20 +126,29 @@ class SessionSearchInput(Input):
             event.prevent_default()
             event.stop()
             modal.action_focus_list()
+        elif event.key == "up":
+            event.prevent_default()
+            event.stop()
+            modal.action_cursor_up()
         elif event.key == "enter":
             event.prevent_default()
             event.stop()
             modal.action_load_session()
+        elif event.key == "ctrl+r":
+            event.prevent_default()
+            event.stop()
+            modal.action_rename_session()
 
 
 class SessionsModal(ModalScreen[str]):
-    """Modal for browsing, reopening, and deleting saved sessions with live search."""
+    """Modal for browsing, reopening, renaming, and deleting saved sessions with live search."""
 
     SPINNER_FRAMES = ["⌬", "✻"]
     
     BINDINGS = [
         Binding("escape", "cancel", "Close"),
         Binding("enter", "load_session", "Open"),
+        Binding("ctrl+r", "rename_session", "Rename", priority=True),
         Binding("delete", "delete_session", "Delete"),
         Binding("ctrl+delete", "clear_all", "Clear all"),
         Binding("up", "cursor_up", "Up", show=False),
@@ -81,7 +174,7 @@ class SessionsModal(ModalScreen[str]):
             yield OptionList(id="modal-list")
 
             with Horizontal(id="modal-footer"):
-                yield Static("enter: Open  ·  delete: Delete  ·  ctrl+del: Clear all  ·  esc: Close")
+                yield Static("[#8b949e]Ctrl+R[/] [#6e7681]Rename[/]   [#8b949e]Del[/] [#6e7681]Delete[/]   [#8b949e]Ctrl+Del[/] [#6e7681]Clear all[/]")
 
     def on_mount(self) -> None:
         self.all_sessions = self.session_manager.list_sessions(current_dir=self.workdir)
@@ -177,62 +270,49 @@ class SessionsModal(ModalScreen[str]):
                 day_key = disp_date[:10] if len(disp_date) >= 10 else ""
                 time_str = disp_date[11:16] if len(disp_date) >= 16 else (disp_date[-5:] if len(disp_date) >= 5 else "")
 
-                # Insert day header separator when day changes
+                # Insert subtle day header separator when day changes
                 if day_key and day_key != last_day_key:
                     if last_day_key is not None:
-                        # Extra empty line between day groups as requested
                         ol.add_option(Option(Text(""), disabled=True))
                     header_title = format_day_header(day_key)
-                    # Dashes only on the left side
-                    sep_markup = f"[bold #58a6ff]  ── {header_title}[/]"
-                    t_sep = Text.from_markup(sep_markup)
+                    t_sep = Text.from_markup(f"[bold #58a6ff]  {header_title}[/]")
                     t_sep.no_wrap = True
                     t_sep.overflow = "ellipsis"
                     ol.add_option(Option(t_sep, disabled=True))
                     last_day_key = day_key
                 elif not day_key and last_day_key is not None and last_day_key != "other":
                     ol.add_option(Option(Text(""), disabled=True))
-                    t_sep = Text.from_markup("[bold #8b949e]  ── Other[/]")
+                    t_sep = Text.from_markup("[bold #8b949e]  Other[/]")
                     t_sep.no_wrap = True
                     t_sep.overflow = "ellipsis"
                     ol.add_option(Option(t_sep, disabled=True))
                     last_day_key = "other"
 
                 tok_str = str(s.get("tokens_str") or "").strip()
-                dir_name = str(s.get("dir_name") or "").strip()
 
-                # Right metadata
-                parts_plain = []
-                parts_markup = []
-                if time_str:
-                    parts_plain.append(time_str)
-                    parts_markup.append(f"[dim]{time_str}[/]")
-                if tok_str:
-                    parts_plain.append(tok_str)
-                    parts_markup.append(f"[#7ee787]{tok_str}[/]")
-                if dir_name:
-                    if len(dir_name) > 18:
-                        d_disp = dir_name[:16] + ".."
-                    else:
-                        d_disp = dir_name
-                    parts_plain.append(f"({d_disp})")
-                    parts_markup.append(f"[dim]({escape(d_disp)})[/]")
+                # Fixed-width aligned right columns so times line up vertically
+                time_col = f"{time_str:>5}" if time_str else "     "
+                tok_col = f"{tok_str:>10}" if tok_str else " " * 10
+                right_plain = f"{time_col}  {tok_col}"
+                right_markup = (
+                    (f"[#6e7681]{time_col}[/]" if time_str else time_col)
+                    + "  "
+                    + (f"[#7ee787]{tok_col}[/]" if tok_str else tok_col)
+                )
 
-                right_plain = "  ".join(parts_plain)
-                right_markup = "  ".join(parts_markup)
-
-                # Total target width is 90 so rows reach the right edge of modal
+                target_w = 88
                 badge_plain_len = 3
-                max_title_len = max(20, 90 - badge_plain_len - len(right_plain) - 2)
+                max_title_len = max(24, target_w - badge_plain_len - len(right_plain) - 2)
                 raw_title = str(s.get("title") or "Untitled").strip().replace("\n", " ")
                 if len(raw_title) > max_title_len:
-                    title_str = raw_title[:max_title_len - 2] + ".."
+                    title_str = raw_title[:max_title_len - 1] + "…"
                 else:
                     title_str = raw_title
 
-                pad_len = max(2, 90 - badge_plain_len - len(title_str) - len(right_plain))
+                pad_len = max(2, target_w - badge_plain_len - len(title_str) - len(right_plain))
                 spaces = " " * pad_len
-                row = f"{badge}[bold white]{escape(title_str)}[/]{spaces}{right_markup}"
+                title_style = "bold #e6edf3" if is_active else "#c9d1d9"
+                row = f"{badge}[{title_style}]{escape(title_str)}[/]{spaces}{right_markup}"
                 t_row = Text.from_markup(row)
                 t_row.no_wrap = True
                 t_row.overflow = "ellipsis"
@@ -286,6 +366,54 @@ class SessionsModal(ModalScreen[str]):
         # Fallback to first non-disabled session
         if self.filtered_sessions:
             self.dismiss(str(self.filtered_sessions[0]["id"]))
+
+    def action_cursor_up(self) -> None:
+        self.query_one("#modal-list", OptionList).action_cursor_up()
+
+    def action_cursor_down(self) -> None:
+        self.query_one("#modal-list", OptionList).action_cursor_down()
+
+    def action_rename_session(self) -> None:
+        ol = self.query_one("#modal-list", OptionList)
+        idx = ol.highlighted
+        if idx is None or not (0 <= idx < ol.option_count):
+            return
+        try:
+            opt = ol.get_option_at_index(idx)
+            if not opt or not opt.id or getattr(opt, "disabled", False):
+                return
+            sid = str(opt.id)
+        except Exception:
+            return
+        current_item = next((s for s in self.all_sessions if str(s.get("id") or "") == sid), None)
+        current_title = str(current_item.get("title") or "") if current_item else ""
+
+        def _on_renamed(new_title: Optional[str]) -> None:
+            if not new_title or new_title == current_title:
+                return
+            if self.session_manager.rename_session(sid, new_title):
+                app = getattr(self, "app", None)
+                if app is not None:
+                    if str(getattr(app, "current_session_id", "") or "") == sid:
+                        app.session_title = new_title
+                        try:
+                            app._update_terminal_title()
+                        except Exception:
+                            pass
+                    try:
+                        app._refresh_session_tabs()
+                    except Exception:
+                        pass
+                self.all_sessions = self.session_manager.list_sessions(current_dir=self.workdir)
+                inp = self.query_one("#modal-search", SessionSearchInput)
+                self.on_search_changed(Input.Changed(inp, inp.value))
+                try:
+                    ol2 = self.query_one("#modal-list", OptionList)
+                    ol2.highlighted = ol2.get_option_index(sid)
+                except Exception:
+                    pass
+
+        self.app.push_screen(RenameSessionModal(current_title=current_title), _on_renamed)
 
     def action_delete_session(self) -> None:
         ol = self.query_one("#modal-list", OptionList)

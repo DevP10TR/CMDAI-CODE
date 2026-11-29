@@ -15,7 +15,7 @@ VOICE_MODEL_CATALOG: List[Dict[str, str]] = [
     {"provider": "local", "id": "small", "name": "Whisper Small (Local)", "note": "offline · ~500 MB · fast"},
     {"provider": "local", "id": "base", "name": "Whisper Base (Local)", "note": "offline · ~150 MB · lightest"},
     {"provider": "local", "id": "medium", "name": "Whisper Medium (Local)", "note": "offline · ~1.5 GB · accurate"},
-    {"provider": "local", "id": "large-v3-turbo", "name": "Whisper Large v3 Turbo (Local)", "note": "offline · ~1.6 GB · best PL"},
+    {"provider": "local", "id": "large-v3-turbo", "name": "Whisper Large v3 Turbo (Local)", "note": "offline · ~1.6 GB · best quality"},
     {"provider": "groq", "id": "whisper-large-v3-turbo", "name": "Whisper Large v3 Turbo (Groq)", "note": "free tier API"},
     {"provider": "groq", "id": "whisper-large-v3", "name": "Whisper Large v3 (Groq)", "note": "free tier API"},
     {"provider": "openai", "id": "whisper-1", "name": "Whisper-1 (OpenAI)", "note": "paid API"},

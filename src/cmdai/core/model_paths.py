@@ -114,7 +114,10 @@ def list_gguf_files(explicit: str = "") -> List[str]:
         return []
     out: List[str] = []
     for name in sorted(os.listdir(path)):
-        if not name.lower().endswith(".gguf"):
+        low = name.lower()
+        if not low.endswith(".gguf"):
+            continue
+        if low.startswith(("mmproj", "dspark-", "dspark_")) or "-mmproj" in low or "_mmproj" in low or "-dspark-drafter" in low:
             continue
         full = os.path.join(path, name)
         if os.path.isfile(full):

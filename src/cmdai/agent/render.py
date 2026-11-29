@@ -78,6 +78,9 @@ def render_tool_header(
     elif tl in ("agent_note", "note"):
         t_name = "Agent note"
         summary = target_summary
+    elif tl == "orchestrator":
+        t_name = "Orchestrator"
+        summary = target_summary
     elif tl == "ask":
         t_name = "Ask"
         if target_summary and "question" in target_summary.lower():

@@ -2,6 +2,8 @@ import ast
 import json
 import os
 import re
+import subprocess
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -56,23 +58,46 @@ def verify_code_syntax(filepath: str, content: str) -> Tuple[bool, str]:
         except Exception as e:
             return False, f"TOML syntax error in {filepath}: {str(e)}"
 
-    elif ext in (".js", ".ts", ".jsx", ".tsx", ".css", ".html"):
-        cleaned = re.sub(r'(["\'])(?:(?=(\\?))\2.)*?\1', '', content)
-        cleaned = re.sub(r'//.*', '', cleaned)
-        cleaned = re.sub(r'/\*.*?\*/', '', cleaned, flags=re.DOTALL)
-        
-        stack = []
-        pairs = {')': '(', ']': '[', '}': '{'}
-        for i, char in enumerate(cleaned):
-            if char in "([{":
-                stack.append((char, i))
-            elif char in ")]}":
-                if not stack or stack[-1][0] != pairs[char]:
-                    return False, f"Bracket mismatch in {filepath}: unexpected '{char}'"
-                stack.pop()
-        if stack:
-            unmatched = stack[-1][0]
-            return False, f"Bracket mismatch in {filepath}: unclosed '{unmatched}'"
+    elif ext in (".js", ".mjs", ".cjs"):
+        # Fast real syntax check via `node --check` when available; never use naive regex bracket counting.
+        import shutil
+        import tempfile
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return True, ""
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=ext, encoding="utf-8", delete=False) as tf:
+                tf.write(content)
+                tmp_path = tf.name
+            proc = subprocess.run(
+                [node_bin, "--check", tmp_path],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            )
+            if proc.returncode != 0:
+                err_out = (proc.stderr or proc.stdout or "").strip()
+                if "Cannot use import statement outside a module" in err_out or "Unexpected token 'export'" in err_out:
+                    return True, ""
+                short_err = "\n".join(err_out.splitlines()[:4])
+                return False, f"JavaScript syntax error in {filepath}: {short_err}"
+        except Exception:
+            return True, ""
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+        return True, ""
+
+    elif ext in (".ts", ".jsx", ".tsx", ".css", ".html"):
+        # Do not run naive regex bracket counting on TS/JSX/HTML/CSS (causes false positives on
+        # template literals, regex literals, JSX attributes, and prose parentheses in HTML).
         return True, ""
 
     return True, ""
@@ -85,7 +110,7 @@ def scan_project_bugs(workdir: str = ".") -> Dict[str, Any]:
 
     ignored_dirs = {
         ".git", ".svn", "node_modules", "venv", ".venv", "env",
-        "__pycache__", ".pytest_cache", ".cmdai_code_project",
+        "__pycache__", ".pytest_cache", ".cmdai_code_project", ".cmdaicode", ".cmdai",
         "dist", "build", "target", ".idea", ".vscode"
     }
 
@@ -116,3 +141,114 @@ def scan_project_bugs(workdir: str = ".") -> Dict[str, Any]:
         "error_files": len(errors_by_file),
         "errors": errors_by_file,
     }
+
+
+def detect_verify_commands(workdir: str = ".") -> List[Dict[str, str]]:
+    """Detect available verification commands for Python, Rust, Node, and built-in syntax scan."""
+    wd = os.path.abspath(workdir or ".")
+    checks: List[Dict[str, str]] = []
+    seen_cmds: set[str] = set()
+
+    def _add(label: str, cmd: str) -> None:
+        if cmd not in seen_cmds:
+            seen_cmds.add(cmd)
+            checks.append({"label": label, "command": cmd})
+
+    # Python (pytest / unittest)
+    has_pytest_cfg = any(
+        os.path.isfile(os.path.join(wd, fn))
+        for fn in ("pytest.ini", "pyproject.toml", "setup.cfg", "conftest.py")
+    )
+    has_tests_dir = os.path.isdir(os.path.join(wd, "tests")) or os.path.isdir(os.path.join(wd, "test"))
+    if has_pytest_cfg or has_tests_dir:
+        _add("Python tests (pytest -q)", "pytest -q")
+
+    # Rust (Cargo.toml in root or web/)
+    if os.path.isfile(os.path.join(wd, "Cargo.toml")):
+        _add("Rust tests (cargo test)", "cargo test")
+        _add("Rust compile check (cargo check)", "cargo check")
+    elif os.path.isfile(os.path.join(wd, "web", "Cargo.toml")):
+        _add("Rust compile check (cargo check --manifest-path web/Cargo.toml)", "cargo check --manifest-path web/Cargo.toml")
+
+    # Node / JS (vitest / npm test)
+    pkg_path = os.path.join(wd, "package.json")
+    if os.path.isfile(pkg_path):
+        try:
+            with open(pkg_path, "r", encoding="utf-8", errors="replace") as f:
+                pkg = json.load(f)
+            scripts = pkg.get("scripts") if isinstance(pkg, dict) else {}
+            deps = {}
+            if isinstance(pkg, dict):
+                deps.update(pkg.get("dependencies") or {})
+                deps.update(pkg.get("devDependencies") or {})
+            if "vitest" in deps or any("vitest" in str(v) for v in (scripts or {}).values()):
+                _add("Vitest suite (npx vitest run)", "npx vitest run")
+            if isinstance(scripts, dict) and scripts.get("test") and "no test specified" not in str(scripts.get("test")):
+                _add("Node test script (npm test)", "npm test")
+        except Exception:
+            pass
+
+    _add("Syntax scan (Python / JSON / TOML)", "__syntax_scan__")
+    return checks
+
+
+def run_verify_command(workdir: str, command: str, timeout: int = 120) -> Dict[str, Any]:
+    """Run a verification command (or built-in syntax scan) and return exit code, duration, and output."""
+    wd = os.path.abspath(workdir or ".")
+    cmd = (command or "").strip() or "syntax-scan"
+    t0 = time.perf_counter()
+
+    if cmd.lower() in ("__syntax_scan__", "syntax-scan"):
+        scan = scan_project_bugs(wd)
+        elapsed = round(time.perf_counter() - t0, 2)
+        scanned = scan["scanned_files"]
+        err_cnt = scan["error_files"]
+        if err_cnt == 0:
+            out = f"Syntax scan clean: checked {scanned} Python/JSON/TOML files, 0 errors."
+            return {"ok": True, "returncode": 0, "elapsed": elapsed, "command": cmd, "output": out}
+        lines = [f"Syntax scan found errors in {err_cnt} of {scanned} files:"]
+        for rel_p, errs in list(scan["errors"].items())[:20]:
+            lines.append(f"- {rel_p}: {' | '.join(errs)}")
+        return {"ok": False, "returncode": 1, "elapsed": elapsed, "command": cmd, "output": "\n".join(lines)}
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=wd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        elapsed = round(time.perf_counter() - t0, 2)
+        combined = "\n".join(part for part in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if part).strip()
+        if not combined:
+            combined = f"(command exited with code {proc.returncode})"
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "elapsed": elapsed,
+            "command": cmd,
+            "output": combined[-8000:],
+        }
+    except subprocess.TimeoutExpired as exc:
+        elapsed = round(time.perf_counter() - t0, 2)
+        partial = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        return {
+            "ok": False,
+            "returncode": -1,
+            "elapsed": elapsed,
+            "command": cmd,
+            "output": f"Verification timed out after {timeout}s.\n{partial[-2000:]}".strip(),
+        }
+    except Exception as exc:
+        elapsed = round(time.perf_counter() - t0, 2)
+        return {
+            "ok": False,
+            "returncode": -1,
+            "elapsed": elapsed,
+            "command": cmd,
+            "output": f"Failed to run verification command: {exc}",
+        }

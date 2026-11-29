@@ -490,6 +490,20 @@
                       </div>
                       <div class="ag-card-row">
                         <div>
+                          <div class="ag-row-title">Enable Background Bridge Server</div>
+                          <div class="ag-row-desc">Allow background HTTP server bindings (server.enabled in config.json).</div>
+                        </div>
+                        <input id="set-server-enabled" type="checkbox" class="toggle-check" checked />
+                      </div>
+                      <div class="ag-card-row">
+                        <div>
+                          <div class="ag-row-title">Local Bridge Bind Host</div>
+                          <div class="ag-row-desc">Bind address for the background HTTP bridge (default: 127.0.0.1).</div>
+                        </div>
+                        <input id="set-server-host" type="text" class="glass-input" style="width:160px;" value="127.0.0.1" />
+                      </div>
+                      <div class="ag-card-row">
+                        <div>
                           <div class="ag-row-title">Local Bridge API Port</div>
                           <div class="ag-row-desc">Background port stored in config.json.</div>
                         </div>
@@ -514,6 +528,17 @@
                       <span id="voice-status-tag" class="cap-tag">CHECKING...</span>
                     </div>
                     <div class="ag-card-group">
+                      <div class="ag-card-row">
+                        <div>
+                          <div class="ag-row-title">Voice Provider</div>
+                          <div class="ag-row-desc">Use offline local Whisper or cloud speech-to-text API (voice.provider).</div>
+                        </div>
+                        <select id="voice-provider-select" class="glass-select">
+                          <option value="local">Local Whisper (Offline)</option>
+                          <option value="openai">OpenAI Whisper API</option>
+                          <option value="groq">Groq Whisper API</option>
+                        </select>
+                      </div>
                       <div class="ag-card-row">
                         <div>
                           <div class="ag-row-title">Whisper Model</div>
@@ -555,12 +580,19 @@
                     <div class="models-pane-head">
                       <div>
                         <h2 class="ag-pane-title">Hugging Face GGUF Hub</h2>
-                        <p class="ag-pane-sub">Search local .gguf repositories from Hugging Face (/hf CLI parity).</p>
+                        <p class="ag-pane-sub">Search &amp; download .gguf models from Hugging Face into models/ (/hf CLI parity).</p>
                       </div>
                       <div style="display:flex;gap:8px;align-items:center;">
                         <input id="hf-search-input" type="text" class="glass-input" style="width:220px;" placeholder="e.g. qwen coder, gemma 4..." value="qwen2.5 coder" />
                         <button id="btn-hf-search" class="ed-action-btn primary small" type="button">Search</button>
                       </div>
+                    </div>
+                    <div id="hf-download-status-bar" class="hf-download-status-bar hidden">
+                      <div class="hf-dl-top">
+                        <span id="hf-dl-title">Downloading GGUF...</span>
+                        <span id="hf-dl-meta" class="cap-tag">0%</span>
+                      </div>
+                      <div class="hf-progress-track"><div id="hf-progress-fill" class="hf-progress-fill" style="width:0%;"></div></div>
                     </div>
                     <div id="hf-results-list" class="ag-models-grid"></div>
                   </div>
@@ -592,6 +624,16 @@
                         <div style="display:flex;gap:8px;align-items:center;flex:1;justify-content:flex-end;min-width:220px;">
                           <input id="models-base-url-input" type="text" class="glass-input" style="flex:1;min-width:130px;max-width:250px;" placeholder="https://..." />
                           <button id="btn-models-save-provider" class="ed-action-btn primary small">Save</button>
+                        </div>
+                      </div>
+                      <div class="ag-card-row">
+                        <div>
+                          <div class="ag-row-title">Add Custom Model ID</div>
+                          <div class="ag-row-desc">Register an unlisted model ID under this provider (/addmodel parity).</div>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;flex:1;justify-content:flex-end;min-width:220px;">
+                          <input id="provider-custom-model-input" type="text" class="glass-input" style="flex:1;min-width:130px;max-width:250px;" placeholder="e.g. qwen/qwen3-coder:free" />
+                          <button id="btn-add-custom-model" type="button" class="ed-action-btn small">+ Add Model</button>
                         </div>
                       </div>
                     </div>
@@ -1098,6 +1140,27 @@
             <div class="ag-card-group">
               <div class="ag-card-row">
                 <div>
+                  <div class="ag-row-title">Enable Autonomous Agent Loop</div>
+                  <div class="ag-row-desc">Allow multi-step autonomous tool execution (agent.enabled).</div>
+                </div>
+                <input id="set-agent-enabled" type="checkbox" class="toggle-check" checked />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Max Agent Steps</div>
+                  <div class="ag-row-desc">Maximum tool iterations per user turn (agent.max_iterations).</div>
+                </div>
+                <input id="set-max-steps" type="number" min="1" max="100" step="1" class="glass-input compact" value="25" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Subagent Provider Override</div>
+                  <div class="ag-row-desc">Optional provider ID for subagents (leave blank to inherit active provider).</div>
+                </div>
+                <input id="set-subagent-provider" type="text" class="glass-input" style="width:220px;" placeholder="Inherit active provider" />
+              </div>
+              <div class="ag-card-row">
+                <div>
                   <div class="ag-row-title">Subagent Model Override</div>
                   <div class="ag-row-desc">Optional model ID for spawned subagents (leave blank to inherit active model).</div>
                 </div>
@@ -1141,6 +1204,48 @@
                   <div class="ag-row-desc">Discourages repeating tokens in local GGUF / llama.cpp generations.</div>
                 </div>
                 <input id="set-rep-penalty" type="number" min="1" max="2" step="0.05" class="glass-input compact" value="1.1" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Max Output Tokens</div>
+                  <div class="ag-row-desc">Response token cap per model step (0 = provider automatic default).</div>
+                </div>
+                <input id="set-max-tokens" type="number" min="0" max="200000" step="256" class="glass-input compact" value="0" />
+              </div>
+            </div>
+
+            <div class="ag-section-label" id="settings-updates-section">Updates &amp; Releases</div>
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Check Updates on Startup</div>
+                  <div class="ag-row-desc">Notify when a newer release tag is available (updates.check_on_start).</div>
+                </div>
+                <input id="set-check-start" type="checkbox" class="toggle-check" checked />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Automatic Background Updates</div>
+                  <div class="ag-row-desc">Automatically pull repository updates in background (updates.auto_update).</div>
+                </div>
+                <input id="set-auto-update" type="checkbox" class="toggle-check" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Update Check Interval (hours)</div>
+                  <div class="ag-row-desc">Minimum hours between release checks (updates.interval_hours).</div>
+                </div>
+                <input id="set-update-interval" type="number" min="1" max="720" step="1" class="glass-input compact" value="24" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Release Notes &amp; In-App Updater</div>
+                  <div class="ag-row-desc">Inspect changelog or pull the latest CMDAI CODE commits directly.</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <button id="btn-open-releases" type="button" class="ed-action-btn compact">Changelog</button>
+                  <button id="btn-open-updater" type="button" class="ed-action-btn compact primary">Update Now</button>
+                </div>
               </div>
             </div>
 
@@ -1253,6 +1358,9 @@
                 <input id="set-auto-approve-readonly" type="checkbox" class="toggle-check" checked />
               </div>
             </div>
+
+            <div class="ag-section-label">Registered Agent Tools (/tools)</div>
+            <div id="set-tools-catalog-list" class="parity-tools-list"></div>
           </div>
 
           <!-- Tab 3: Appearance & UI -->
@@ -1287,6 +1395,20 @@
                   <div class="ag-row-desc">Collapse the project/branch header strip when typing a prompt to maximize focus.</div>
                 </div>
                 <input id="set-hide-ctx-type" type="checkbox" class="toggle-check" checked />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Confirm Before Exiting</div>
+                  <div class="ag-row-desc">Ask confirmation before closing an active session (settings.confirm_exit).</div>
+                </div>
+                <input id="set-confirm-exit" type="checkbox" class="toggle-check" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Auto-Copy Selected Text</div>
+                  <div class="ag-row-desc">Automatically copy selected chat text in CLI/Desktop mode (settings.auto_copy_selection).</div>
+                </div>
+                <input id="set-auto-copy" type="checkbox" class="toggle-check" checked />
               </div>
             </div>
           </div>
@@ -1500,7 +1622,7 @@
       <div class="reader-head">
         <div>
           <div id="reader-title" class="reader-title">memory.md</div>
-          <div id="reader-path" class="reader-path">.cmdai/memory.md</div>
+          <div id="reader-path" class="reader-path">.cmdaicode/memory.md</div>
         </div>
         <button id="btn-close-reader" class="sb-icon-tiny" title="Close Reader">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
@@ -1551,6 +1673,254 @@
     </div>
   </div>
 
+  <!-- SYSTEM PROMPT MANAGER MODAL (/system) -->
+  <div id="system-prompt-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">System Prompts (/system)</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Select active persona or create custom system instructions stored in config.json.</p>
+        </div>
+        <button id="btn-close-system-prompt" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div id="system-prompts-list" class="parity-list-stack"></div>
+        <div class="ag-section-label">Create or Update Custom Prompt</div>
+        <div class="parity-form-stack">
+          <input id="sp-new-name" type="text" class="glass-input" placeholder="Prompt name (e.g. Rust Systems Engineer)" />
+          <textarea id="sp-new-text" class="rules-editor-textarea" style="min-height:110px;" placeholder="Enter custom system prompt instructions..."></textarea>
+          <div style="display:flex;justify-content:flex-end;">
+            <button id="btn-sp-save" type="button" class="ed-action-btn primary small">Save &amp; Activate</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PERSISTENT MEMORY MODAL (/memory) -->
+  <div id="memory-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Persistent Project Memory (/memory)</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Project facts stored in <code>.cmdaicode/memory.md</code>.</p>
+        </div>
+        <button id="btn-close-memory" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div id="memory-path-label" class="rules-path-label" style="margin:0;"></div>
+          <button id="btn-memory-clear" type="button" class="ed-action-btn compact danger-soft">Clear All</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input id="memory-add-input" type="text" class="glass-input" style="flex:1;" placeholder="Add a persistent project fact or preference..." />
+          <button id="btn-memory-add" type="button" class="ed-action-btn primary small">+ Remember</button>
+        </div>
+        <div id="memory-entries-list" class="parity-list-stack"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CONTEXT INSPECTOR MODAL (/ctx) -->
+  <div id="context-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Context &amp; Token Inspector (/ctx)</h2>
+          <p id="ctx-inspector-sub" class="ag-pane-sub" style="margin:4px 0 0;">Active context window breakdown.</p>
+        </div>
+        <button id="btn-close-context" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div class="ctx-meter-track"><div id="ctx-meter-fill" class="ctx-meter-fill" style="width:0%;"></div></div>
+        <div id="ctx-breakdown-list" class="parity-list-stack"></div>
+        <div class="ag-section-label">Pinned Files (@)</div>
+        <div id="ctx-pinned-list" class="parity-list-stack"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SESSION STATS MODAL (/stats) -->
+  <div id="stats-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Session Statistics (/stats)</h2>
+          <p id="stats-modal-sub" class="ag-pane-sub" style="margin:4px 0 0;">Tokens, turns, tool invocations, and active runtime info.</p>
+        </div>
+        <button id="btn-close-stats" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div id="stats-metrics-grid" class="parity-stat-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PLAN REVIEW MODAL (/plan) -->
+  <div id="plan-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Plan Mode &amp; Checklist (/plan)</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Read-only planning mode active. Inspect plan steps or switch to execution mode.</p>
+        </div>
+        <button id="btn-close-plan" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div id="plan-steps-list" class="parity-list-stack"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+          <button id="btn-plan-run-code" type="button" class="ed-action-btn small">Execute in Code Mode</button>
+          <button id="btn-plan-run-auto" type="button" class="ed-action-btn primary small">Execute in Auto Mode</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CUSTOM COMMANDS & HOOKS MODAL (/custom) -->
+  <div id="custom-commands-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Custom Commands &amp; Hooks (/custom)</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Manage project commands (<code>.cmdaicode/commands/*.md</code>) and lifecycle hooks (<code>.cmdaicode/hooks.json</code>).</p>
+        </div>
+        <button id="btn-close-custom-commands" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div class="ag-section-label">Slash Commands</div>
+        <div id="cc-commands-list" class="parity-list-stack"></div>
+        <div class="parity-form-stack">
+          <input id="cc-cmd-name" type="text" class="glass-input" placeholder="Command name (e.g. review-pr)" />
+          <textarea id="cc-cmd-body" class="rules-editor-textarea" style="min-height:85px;" placeholder="Markdown prompt template (use $ARGUMENTS for passed args)..."></textarea>
+          <div style="display:flex;justify-content:flex-end;">
+            <button id="btn-cc-save-cmd" type="button" class="ed-action-btn primary small">+ Save Command</button>
+          </div>
+        </div>
+        <div class="ag-section-label">Lifecycle Hooks (PreToolUse / PostToolUse / SessionStart / Stop)</div>
+        <div id="cc-hooks-list" class="parity-list-stack"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <select id="cc-hook-event" class="glass-select" style="width:140px;">
+            <option value="PreToolUse">PreToolUse</option>
+            <option value="PostToolUse" selected>PostToolUse</option>
+            <option value="SessionStart">SessionStart</option>
+            <option value="Stop">Stop</option>
+          </select>
+          <input id="cc-hook-matcher" type="text" class="glass-input" style="width:130px;" placeholder="Matcher (e.g. write|edit)" />
+          <input id="cc-hook-cmd" type="text" class="glass-input" style="flex:1;min-width:150px;" placeholder="Shell command to run (exit 2 blocks PreToolUse)..." />
+          <button id="btn-cc-save-hook" type="button" class="ed-action-btn small">+ Add Hook</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <span class="ag-row-desc">1-click presets:</span>
+          <button id="btn-cc-preset-env" type="button" class="ed-action-btn compact">Protect .env (PreToolUse)</button>
+          <button id="btn-cc-preset-safe" type="button" class="ed-action-btn compact">Block destructive git/rm (PreToolUse)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PLUGINS MANAGER MODAL (/plugins) -->
+  <div id="plugins-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Plugins Manager (/plugins)</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Enable, disable, create, or delete CMDAI CODE plugins in <code>.cmdaicode/plugins</code>.</p>
+        </div>
+        <button id="btn-close-plugins" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div id="plugins-list" class="parity-list-stack"></div>
+        <div class="ag-section-label">Create Sample Plugin</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input id="plugin-new-name" type="text" class="glass-input" style="width:180px;" placeholder="Plugin name" />
+          <input id="plugin-new-desc" type="text" class="glass-input" style="flex:1;min-width:160px;" placeholder="Short description..." />
+          <button id="btn-plugin-create" type="button" class="ed-action-btn primary small">+ Create</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CHANGELOG / RELEASES MODAL (/changelog) -->
+  <div id="releases-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Releases &amp; Changelog (/changelog)</h2>
+          <p id="releases-version-badge" class="ag-pane-sub" style="margin:4px 0 0;">CMDAI CODE Releases</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button id="btn-releases-refresh" type="button" class="ed-action-btn compact">Refresh</button>
+          <button id="btn-close-releases" type="button" class="sb-icon-tiny" title="Close">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="parity-modal-body">
+        <div id="releases-list" class="parity-list-stack"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- IN-APP UPDATER MODAL (/update) -->
+  <div id="update-modal" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Update CMDAI CODE (/update)</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Pull latest commits from GitHub and sync dependencies safely without overwriting config.json.</p>
+        </div>
+        <button id="btn-close-update-modal" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span id="update-summary-text" class="rules-path-label">Ready to check &amp; update</span>
+          <button id="btn-run-update-now" type="button" class="ed-action-btn primary small">Run Update</button>
+        </div>
+        <div id="update-steps-list" class="parity-list-stack"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SHARE & TUNNEL MODAL (/tunnel, /share, /live) -->
+  <div id="share-tunnel-overlay" class="modal-overlay hidden">
+    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
+      <div class="rules-modal-head">
+        <div>
+          <h2 class="ag-pane-title" style="margin:0;">Share, Live Spectate &amp; Remote Tunnel</h2>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">Launch Cloudflare Quick Tunnel windows with QR code for <code>/tunnel</code>, <code>/share</code>, or <code>/live</code>.</p>
+        </div>
+        <button id="btn-close-share-tunnel" type="button" class="sb-icon-tiny" title="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="parity-modal-body">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn-launch-tunnel" type="button" class="ed-action-btn small">Open /tunnel (Remote Control)</button>
+          <button id="btn-launch-share" type="button" class="ed-action-btn small primary">Open /share (Read-Only Session)</button>
+          <button id="btn-launch-live" type="button" class="ed-action-btn small">Open /live (Live Spectate)</button>
+          <button id="btn-stop-tunnels" type="button" class="ed-action-btn small danger-soft">Stop Tunnels (/unshare)</button>
+        </div>
+        <div id="share-tunnel-status" class="parity-list-stack"></div>
+      </div>
+    </div>
+  </div>
+
   <div id="img-lightbox-overlay" class="img-lightbox-overlay hidden" role="dialog" aria-modal="true">
     <button id="btn-close-lightbox" class="img-lightbox-close" type="button" title="Close (Esc)">&times;</button>
     <div class="img-lightbox-content">
@@ -1563,6 +1933,6 @@
 
   <script type="module" src="/editor.js?v=20261122x"></script>
   <script type="module" src="/map.js?v=20261122x"></script>
-  <script type="module" src="/app.js?v=20261123g"></script>
+  <script type="module" src="/app.js?v=20261124a"></script>
 </body>
 </html>

@@ -428,7 +428,7 @@ def format_diagnostics_summary(diagnostics: List[Dict[str, Any]]) -> str:
 
 _IGNORED_DIRS = {
     ".git", ".svn", "node_modules", "venv", ".venv", "env",
-    "__pycache__", ".pytest_cache", ".cmdai_code_project",
+    "__pycache__", ".pytest_cache", ".cmdai_code_project", ".cmdaicode", ".cmdai",
     "dist", "build", "target", ".idea", ".vscode",
 }
 

@@ -1,8 +1,7 @@
-"""Cross-session persistent memory (.cmdai/memory.md & ~/.cmdai/memory.md)."""
+"""Cross-session persistent project memory (.cmdaicode/memory.md)."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -15,16 +14,9 @@ def get_memory_file_path(
     scope: str = "project",
     global_path: Optional[str] = None,
 ) -> Path:
-    """Return the path to the project or global memory markdown file."""
-    sc = (scope or "project").strip().lower()
-    if sc == "global":
-        if global_path:
-            return Path(global_path)
-        env_override = os.environ.get("CMDAI_GLOBAL_MEMORY_PATH", "").strip()
-        if env_override:
-            return Path(env_override)
-        return Path.home() / ".cmdai" / "memory.md"
-    return Path(workdir or ".") / ".cmdai" / "memory.md"
+    """Return the path to the project memory markdown file (`.cmdaicode/memory.md`)."""
+    _ = (scope, global_path)
+    return Path(workdir or ".") / ".cmdaicode" / "memory.md"
 
 
 def _read_entries(path: Path) -> List[str]:
@@ -48,7 +40,7 @@ def _read_entries(path: Path) -> List[str]:
     return out
 
 
-def _write_entries(path: Path, entries: List[str], header: str) -> None:
+def _write_entries(path: Path, entries: List[str], header: str = "Project Memory") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not entries:
         path.write_text(f"# {header}\n", encoding="utf-8")
@@ -59,17 +51,16 @@ def _write_entries(path: Path, entries: List[str], header: str) -> None:
 
 def list_memory_entries(
     workdir: str = ".",
-    scope: str = "all",
+    scope: str = "project",
     global_path: Optional[str] = None,
 ) -> Dict[str, List[str]]:
-    """Return memory entries for `project`, `global`, or `all`."""
-    sc = (scope or "all").strip().lower()
-    result: Dict[str, List[str]] = {}
-    if sc in ("all", "global"):
-        result["global"] = _read_entries(get_memory_file_path(workdir, "global", global_path))
-    if sc in ("all", "project"):
-        result["project"] = _read_entries(get_memory_file_path(workdir, "project", global_path))
-    return result
+    """Return project memory entries (with read-only fallback to legacy `.cmdai/memory.md`)."""
+    _ = (scope, global_path)
+    primary = get_memory_file_path(workdir)
+    if primary.is_file():
+        return {"project": _read_entries(primary)}
+    legacy = Path(workdir or ".") / ".cmdai" / "memory.md"
+    return {"project": _read_entries(legacy)}
 
 
 def add_memory_entry(
@@ -78,18 +69,17 @@ def add_memory_entry(
     scope: str = "project",
     global_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Append a concise, deduplicated memory entry to project or global memory."""
-    sc = (scope or "project").strip().lower()
-    if sc not in ("project", "global"):
-        sc = "project"
+    """Append a concise, deduplicated memory entry to `.cmdaicode/memory.md`."""
+    _ = (scope, global_path)
+    sc = "project"
     cleaned = " ".join(str(content or "").strip().split())
     if not cleaned:
         return {"success": False, "error": "Memory content cannot be empty."}
     if len(cleaned) > _MAX_ENTRY_CHARS:
         cleaned = cleaned[: _MAX_ENTRY_CHARS - 3].rstrip() + "..."
 
-    path = get_memory_file_path(workdir, sc, global_path)
-    entries = _read_entries(path)
+    path = get_memory_file_path(workdir)
+    entries = _read_entries(path) if path.is_file() else list_memory_entries(workdir).get("project", []) if path.is_file() else list_memory_entries(workdir).get("project", [])
     low = cleaned.lower()
     if any(e.lower() == low for e in entries):
         return {
@@ -101,8 +91,7 @@ def add_memory_entry(
             "count": len(entries),
         }
     entries.append(cleaned)
-    header = "Global User Memory" if sc == "global" else "Project Memory"
-    _write_entries(path, entries, header)
+    _write_entries(path, entries, "Project Memory")
     return {
         "success": True,
         "scope": sc,
@@ -120,12 +109,11 @@ def remove_memory_entry(
     scope: str = "project",
     global_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Remove a memory entry by 1-based `index` or substring `query`."""
-    sc = (scope or "project").strip().lower()
-    if sc not in ("project", "global"):
-        sc = "project"
-    path = get_memory_file_path(workdir, sc, global_path)
-    entries = _read_entries(path)
+    """Remove a project memory entry by 1-based `index` or substring `query`."""
+    _ = (scope, global_path)
+    sc = "project"
+    path = get_memory_file_path(workdir)
+    entries = _read_entries(path) if path.is_file() else list_memory_entries(workdir).get("project", [])
     if not entries:
         return {"success": False, "scope": sc, "error": "No memory entries found."}
 
@@ -149,8 +137,7 @@ def remove_memory_entry(
     else:
         return {"success": False, "scope": sc, "error": "Provide either 1-based index or query."}
 
-    header = "Global User Memory" if sc == "global" else "Project Memory"
-    _write_entries(path, entries, header)
+    _write_entries(path, entries, "Project Memory")
     return {"success": True, "scope": sc, "path": str(path), "removed": removed, "count": len(entries)}
 
 
@@ -159,32 +146,27 @@ def clear_memory(
     scope: str = "project",
     global_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Clear all entries from `project`, `global`, or `all` memory."""
-    sc = (scope or "project").strip().lower()
-    cleared: List[str] = []
-    targets = ["global", "project"] if sc == "all" else [sc if sc in ("global", "project") else "project"]
-    for t in targets:
-        path = get_memory_file_path(workdir, t, global_path)
-        header = "Global User Memory" if t == "global" else "Project Memory"
-        if path.is_file():
-            _write_entries(path, [], header)
-        cleared.append(t)
-    return {"success": True, "cleared": cleared}
+    """Clear all entries from project memory."""
+    _ = (scope, global_path)
+    path = get_memory_file_path(workdir)
+    if path.is_file():
+        _write_entries(path, [], "Project Memory")
+    return {"success": True, "cleared": ["project"]}
 
 
 def format_memory_hint(
     workdir: str = ".",
     global_path: Optional[str] = None,
 ) -> str:
-    """Return a lightweight hint when persistent memory exists, without dumping entries."""
-    data = list_memory_entries(workdir, scope="all", global_path=global_path)
-    g_cnt = len(data.get("global", []))
+    """Return a lightweight hint when persistent project memory exists, without dumping entries."""
+    _ = global_path
+    data = list_memory_entries(workdir)
     p_cnt = len(data.get("project", []))
-    if g_cnt == 0 and p_cnt == 0:
+    if p_cnt == 0:
         return ""
     return (
-        f"Persistent memory is available ({p_cnt} project, {g_cnt} global). "
-        'Call <tool:memory action="list" scope="all" /> only when prior project facts or user preferences are needed.'
+        f"Persistent project memory is available ({p_cnt} entries). "
+        'Call <tool:memory action="list" /> only when prior project facts or preferences are needed.'
     )
 
 
@@ -193,22 +175,15 @@ def format_memory_for_prompt(
     max_chars: int = 4000,
     global_path: Optional[str] = None,
 ) -> str:
-    """Format global and project memory entries for inclusion in the system prompt."""
-    data = list_memory_entries(workdir, scope="all", global_path=global_path)
-    g_entries = data.get("global", [])
+    """Format project memory entries for inclusion in the system prompt."""
+    _ = global_path
+    data = list_memory_entries(workdir)
     p_entries = data.get("project", [])
-    if not g_entries and not p_entries:
+    if not p_entries:
         return ""
 
-    parts: List[str] = []
-    if g_entries:
-        parts.append("[GLOBAL USER MEMORY (~/.cmdai/memory.md)]")
-        parts.extend(f"- {e}" for e in g_entries)
-    if p_entries:
-        if parts:
-            parts.append("")
-        parts.append("[PROJECT MEMORY (.cmdai/memory.md)]")
-        parts.extend(f"- {e}" for e in p_entries)
+    parts: List[str] = ["[PROJECT MEMORY (.cmdaicode/memory.md)]"]
+    parts.extend(f"- {e}" for e in p_entries)
 
     text = "\n".join(parts)
     if len(text) > max_chars:

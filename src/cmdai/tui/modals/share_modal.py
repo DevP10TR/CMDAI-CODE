@@ -65,12 +65,6 @@ class CloudflaredInstallModal(ModalScreen[bool]):
             )
             yield Static("[dim]Ready to install.[/dim]", id="cf-status")
             yield OptionList(id="modal-list")
-            with Horizontal(id="modal-footer"):
-                yield Static(
-                    "[b #58a6ff]Confirm[/] enter / click   [dim]esc cancel[/dim]",
-                    id="modal-footer-left",
-                )
-                yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
         ol = self.query_one("#modal-list", OptionList)
@@ -160,12 +154,6 @@ class ShareSessionModal(ModalScreen[Optional[Dict[str, Any]]]):
         )
 
     def compose(self) -> ComposeResult:
-        cf_ready = bool(find_cloudflared())
-        footer_note = (
-            "opens Share terminal with QR code · close window to stop"
-            if cf_ready
-            else "will prompt to install cloudflared.exe first"
-        )
         with Vertical(id="modal-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static("Share Session", id="modal-title")
@@ -175,12 +163,6 @@ class ShareSessionModal(ModalScreen[Optional[Dict[str, Any]]]):
                 id="share-sub",
             )
             yield OptionList(id="modal-list")
-            with Horizontal(id="modal-footer"):
-                yield Static(
-                    f"[b #58a6ff]Share[/] enter / click   [dim]{footer_note}[/dim]",
-                    id="modal-footer-left",
-                )
-                yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
         ol = self.query_one("#modal-list", OptionList)

@@ -45,9 +45,6 @@ class AddModelModal(ModalScreen[Optional[str]]):
                 id="model-name-input",
             )
 
-            with Horizontal(id="modal-footer"):
-                yield Static("[enter: Add & Select Model]")
-
     def on_mount(self) -> None:
         self.query_one("#model-name-input", Input).focus()
 

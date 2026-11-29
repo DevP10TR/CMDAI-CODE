@@ -33,3 +33,5 @@ editor/icons/font/*.ttf
 editor/icons/font/glyph_map.json
 web/target/
 bin/cloudflared*
+bin/llama-vulkan/
+app/usage_stats.json

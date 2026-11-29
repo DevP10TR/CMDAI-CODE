@@ -28,8 +28,9 @@ cmdai_dir = os.path.dirname(editor_dir)
 src_dir = os.path.dirname(cmdai_dir)
 repo_root = os.path.dirname(src_dir)
 
-if src_dir not in sys.path:
-    sys.path.insert(0, src_dir)
+# Always place `src` at sys.path[0] so root launcher `cmdai.py` never shadows package `cmdai`.
+_norm_src = os.path.normcase(os.path.abspath(src_dir))
+sys.path = [src_dir] + [p for p in sys.path if os.path.normcase(os.path.abspath(p or ".")) != _norm_src]
 if repo_root not in sys.path:
     sys.path.append(repo_root)
 
@@ -59,7 +60,7 @@ def main():
     if pozycyjne:
         target = pozycyjne[0]
     elif os.path.basename(os.path.abspath(".")).lower() == "editor":
-        target = project_root
+        target = projects_root()
     else:
         target = None
 
