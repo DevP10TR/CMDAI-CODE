@@ -109,6 +109,11 @@ SubagentChatModal {
     margin: 0;
 }
 
+/* The "more below" row replaces the existing gap instead of adding one. */
+#subagent-task-dock.jump-visible {
+    margin-top: -1;
+}
+
 /* Task card: looks like #input-card, expanding naturally with task height. */
 #subagent-task-card {
     height: auto;
@@ -1799,6 +1804,8 @@ class SubagentChatModal(ModalScreen[None]):
             self.query_one("#subagent-jump-to-new", Static).update(
                 "[b #58a6ff]more below[/] [b #58a6ff]↓[/]" if visible else ""
             )
+            # Keep the hint inside the single gap above the task dock.
+            self.query_one("#subagent-task-dock").set_class(visible, "jump-visible")
         except Exception:
             pass
 

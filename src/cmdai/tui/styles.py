@@ -349,11 +349,10 @@ Tooltip.-timeline-tooltip {
 .assistant-card {
     background: transparent;
     border: none;
-    /* The first block needs one line above it; every following gap comes from
-       the block above it. Keeping a bottom margin here as well doubled the
-       gap at the end of the turn. */
+    /* Test: no outer vertical margin. The first block's own spacing decides
+       the top gap; this shows whether the card was adding a second line. */
     padding: 0 3;
-    margin: 1 0 0 0;
+    margin: 0;
     width: 100%;
     color: #e6edf3;
     min-height: 0;
@@ -475,6 +474,13 @@ Tooltip.-timeline-tooltip {
        card. Measured at 100 columns: input L=2 R=0, user card L=2 R=0. */
     padding: 0 0 0 2;
     margin: 0;
+}
+
+/* The "more below" row must not add a line of its own: it sits inside the one
+   blank line the transcript already leaves above the input. Pulling the dock
+   up by one row makes the hint replace that gap instead of stacking on it. */
+#bottom-dock.jump-visible {
+    margin-top: -1;
 }
 
 
