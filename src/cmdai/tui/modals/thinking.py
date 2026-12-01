@@ -98,10 +98,9 @@ class ThinkingModal(ModalScreen[Optional[str]]):
                     id="provider-search",
                 )
                 yield OptionList(id="modal-list")
-
-            with Horizontal(id="modal-footer"):
-                yield Static(self._wire_note())
-                yield Static("enter: Select  ·  Ctrl+T: next level", id="modal-footer-right")
+                with Horizontal(id="modal-footer"):
+                    yield Static(self._wire_note())
+                    yield Static("[#8b949e]Ctrl+T[/] [#6e7681]Next level[/]", id="modal-footer-right")
 
     def _budget_for(self, level: str) -> int:
         """The number that will actually be sent for this level.

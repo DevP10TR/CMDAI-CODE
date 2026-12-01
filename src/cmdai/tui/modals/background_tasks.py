@@ -57,8 +57,6 @@ class TaskLogsModal(ModalScreen[None]):
                 t = Text()
                 t.append(self.logs, style="#c9d1d9")
                 yield Static(t, id="releases-body")
-            with Horizontal(id="modal-footer"):
-                yield Static("esc: Close", id="modal-footer-left")
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -75,8 +73,7 @@ class BackgroundTasksModal(ModalScreen[None]):
         Binding("enter", "view_logs", "Open"),
         Binding("space", "view_logs", "Open", show=False),
         Binding("l", "view_logs", "Open", show=False),
-        Binding("k", "kill_selected", "Kill"),
-        Binding("x", "kill_selected", "Kill", show=False),
+        Binding("ctrl+k", "kill_selected", "Kill", priority=True),
         Binding("delete", "kill_selected", "Kill", show=False),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
@@ -98,7 +95,7 @@ class BackgroundTasksModal(ModalScreen[None]):
             yield TasksSearchInput(placeholder="Type to filter tasks & subagents...", id="modal-search")
             yield OptionList(id="modal-list")
             with Horizontal(id="modal-footer"):
-                yield Static("enter: View / Chat  ·  k: Kill  ·  esc: Close")
+                yield Static("[#8b949e]Ctrl+K[/] [#6e7681]Kill[/]")
 
     def on_mount(self) -> None:
         self.refresh_list()
@@ -120,12 +117,13 @@ class BackgroundTasksModal(ModalScreen[None]):
         prev_idx = ol.highlighted if preserve_highlight else 0
         saved_scroll_y = getattr(ol, "scroll_y", 0) if preserve_highlight else 0
 
-        # Collect active or background items
+        # Collect only currently running background processes and subagents
         self._all_items = []
         for t in self.mgr.list_tasks():
-            self._all_items.append({"type": "process", "data": t})
+            if t.get("running"):
+                self._all_items.append({"type": "process", "data": t})
         for s in self.mgr.list_subagents():
-            if s.get("status") == "running" or s.get("background"):
+            if str(s.get("status", "")).lower() == "running":
                 self._all_items.append({"type": "subagent", "data": s})
 
         # Apply search filter

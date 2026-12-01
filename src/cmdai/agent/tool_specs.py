@@ -172,13 +172,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "system": {"type": "string", "description": "System instructions for the subagent"},
                 "task": {"type": "string", "description": "Task description to execute"},
                 "background": {"type": "boolean", "description": "Optional: set true to run the subagent in the background"},
+                "worktree": {"type": "boolean", "description": "Optional: run this subagent in an isolated git worktree branch under .cmdaicode/worktrees/"},
             },
             "required": ["name", "task"],
         },
     },
     {
         "name": "memory",
-        "description": "Save, list, remove, or clear persistent cross-session memory entries (project or global).",
+        "description": "Save, list, remove, or clear persistent cross-session project memory entries (.cmdaicode/memory.md).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -190,8 +191,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "content": {"type": "string", "description": "Fact or preference to remember (for 'add')."},
                 "scope": {
                     "type": "string",
-                    "enum": ["project", "global", "all"],
-                    "description": "Memory scope: 'project' (.cmdai/memory.md) or 'global' (~/.cmdai/memory.md).",
+                    "enum": ["project"],
+                    "description": "Memory scope: 'project' (.cmdaicode/memory.md).",
                 },
                 "index": {"type": "integer", "description": "1-based entry index to remove."},
                 "query": {"type": "string", "description": "Substring match to remove."},
@@ -201,12 +202,63 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "screenshot",
-        "description": "Capture a screenshot of the active window or screen for visual inspection.",
+        "description": (
+            "Quick 1-image screenshot (opens in Web Screenshot Viewer). Loads ANY external https:// URL, local HTML file ('index.html', 'src/index.html'), specific UI section ('selector'), or Windows OS window ('VS Code', 'list_windows', 'screen') directly—never needs 'browser'."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Capture target, e.g. 'active_window' or 'screen'"},
+                "target": {
+                    "type": "string",
+                    "description": "What to capture: URL ('https://...'), local HTML file ('index.html', 'src/index.html'), 'auto', 'browser', OS window title ('VS Code', 'Chrome', 'Antigravity'), 'list_windows', or 'screen'.",
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector ('#pomodoro-card', 'form') OR section/feature name ('Transactions') to crop to that container.",
+                },
+                "click": {
+                    "type": "string",
+                    "description": "Optional CSS selector or button/tab label to click before capturing (e.g. '#tab-settings' or 'Settings').",
+                },
+                "device": {
+                    "type": "string",
+                    "enum": ["desktop", "mobile", "tablet"],
+                    "description": "Optional web viewport ('mobile'=390x844, 'tablet'=768x1024, 'desktop'=1280x800).",
+                },
+                "full_page": {
+                    "type": "boolean",
+                    "description": "Optional: capture the entire scrollable height of the page (default false).",
+                },
             },
+        },
+    },
+    {
+        "name": "shots",
+        "description": (
+            "Launch the isolated autonomous Shots Subagent (works like 'browser' in a separate context, but specialized in capturing and saving crisp 2x PNG screenshots). Opens any https:// URL OR local HTML file (e.g. 'src/index.html', auto-served on a random free local port), navigates/clicks/switches viewports to fulfill the task, and saves every requested screenshot into ONE grouped 'Shots' card."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Target URL (e.g. https://spbb.pl, http://127.0.0.1:1010) OR local file path inside workspace (e.g. src/index.html, index.html)",
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Complete instructions for the Shots Subagent (which pages, tabs, modals, sections, or mobile/desktop views to visit and capture)",
+                },
+                "device": {
+                    "type": "string",
+                    "enum": ["mobile", "tablet"],
+                    "description": "Optional starting viewport ('mobile'=390x844, 'tablet'=768x1024); omit for desktop.",
+                },
+                "max_captures": {
+                    "type": "integer",
+                    "description": "Optional maximum number of screenshots to save (default 8, max 12).",
+                },
+            },
+            "required": ["url", "task"],
         },
     },
     {
@@ -240,23 +292,90 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "browser",
+        "description": "Launch the isolated autonomous Browser Subagent (separate context, unlimited steps until browser_stop) to open a URL OR a local static HTML file path (e.g. 'src/index.html' — auto-served on a random free local port, no backend needed!), click through every requested section, check JS console errors, visually inspect screenshots, and return ONE complete report.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Target URL (e.g. http://127.0.0.1:1010) OR local file path inside workspace (e.g. src/index.html, index.html)"},
+                "task": {"type": "string", "description": "Complete instructions for the Browser Subagent (everything to click, test, and evaluate)"},
+                "port": {"type": "integer", "description": "Optional preferred local port when serving a static HTML file (omit to automatically pick a random unused local port)"},
+                "device": {"type": "string", "enum": ["mobile", "tablet"], "description": "ONLY set this when testing a mobile/tablet view ('mobile' = 390x844 smartphone with touch, 'tablet' = 768x1024). Omit completely for normal PC/desktop view."},
+            },
+            "required": ["url", "task"],
+        },
+    },
+    {
+        "name": "exit_plan_mode",
+        "description": "Hand off the completed implementation plan from Planner to the Coder model for execution.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "plan": {"type": "string", "description": "Concrete step-by-step plan including files, changes, verification, and re-plan triggers."},
+            },
+            "required": ["plan"],
+        },
+    },
+    {
+        "name": "enter_plan_mode",
+        "description": "Hand control back from Coder to the Planner model when blocked, a verification failed twice, or a design decision is needed.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "What needs Planner review or re-planning."},
+                "summary": {"type": "string", "description": "Optional status summary of what was completed and what failed."},
+            },
+            "required": ["reason"],
+        },
+    },
 ]
 
 
 _PLAN_DISABLED_TOOLS = frozenset({"write", "edit", "multi_edit", "command"})
+_ORCHESTRATOR_ONLY_TOOLS = frozenset({"exit_plan_mode", "enter_plan_mode"})
+_TINY_CORE_TOOLS = frozenset({
+    "read",
+    "write",
+    "edit",
+    "multi_edit",
+    "ls",
+    "glob",
+    "search",
+    "command",
+    "git_status",
+    "git_diff",
+})
 
 
-def get_native_tool_schemas(mode: str = "auto") -> List[Dict[str, Any]]:
+def get_native_tool_schemas(mode: str = "auto", profile: str = "full") -> List[Dict[str, Any]]:
     """Return list of standard JSON Schema tool objects formatted for OpenAI/OpenRouter/Anthropic API calls."""
-    is_plan = str(mode or "auto").strip().lower() == "plan"
+    mode_l = str(mode or "auto").strip().lower()
+    prof_l = str(profile or "full").strip().lower()
+    is_plan = mode_l in ("plan", "orchestrator_plan")
+    browser_on = False
+    try:
+        from ..core.settings import get_settings
+        browser_on = bool((get_settings().config.get("browser") or {}).get("enabled", False))
+    except Exception:
+        pass
     schemas = []
     for tool in TOOL_DEFINITIONS:
-        if is_plan and tool.get("name") in _PLAN_DISABLED_TOOLS:
+        tname = str(tool.get("name") or "")
+        if prof_l == "tiny" and tname not in _TINY_CORE_TOOLS:
+            continue
+        if tname == "exit_plan_mode" and mode_l != "orchestrator_plan":
+            continue
+        if tname == "enter_plan_mode" and mode_l != "orchestrator_exec":
+            continue
+        if is_plan and tname in _PLAN_DISABLED_TOOLS:
+            continue
+        if tname == "browser" and not browser_on:
             continue
         schemas.append({
             "type": "function",
             "function": {
-                "name": tool["name"],
+                "name": tname,
                 "description": tool["description"],
                 "parameters": tool["parameters"],
             },
@@ -315,6 +434,13 @@ def format_tool_call_as_xml(tool_name: str, args: Dict[str, Any]) -> str:
         if system:
             return f'<tool:subagent name="{s_name}" system="{system}"{bg_attr}>{task}</tool:subagent>'
         return f'<tool:subagent name="{s_name}"{bg_attr}>{task}</tool:subagent>'
+    elif name == "exit_plan_mode":
+        plan_body = str(args.get("plan") or args.get("content") or args.get("text") or "")
+        return f'<tool:exit_plan_mode>{plan_body}</tool:exit_plan_mode>'
+    elif name == "enter_plan_mode":
+        reason_attr = _esc_attr(args.get("reason", ""))
+        summary_body = str(args.get("summary") or args.get("content") or args.get("text") or "")
+        return f'<tool:enter_plan_mode reason="{reason_attr}">{summary_body}</tool:enter_plan_mode>'
     else:
         # Generic attribute formatting
         attr_strs = [f'{k}="{_esc_attr(v)}"' for k, v in args.items() if isinstance(v, (str, int, float, bool))]

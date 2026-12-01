@@ -1,36 +1,35 @@
 import os
 import subprocess
 from typing import List, Dict, Tuple, Optional
+from rich.markup import escape
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, Input, OptionList, Static
+from textual.widgets.option_list import Option
 
 GIT_MODAL_CSS = """
 GitBranchesModal {
     align: center middle;
-    background: rgba(9, 13, 19, 0.85);
+    background: rgba(0, 0, 0, 0.72);
 }
 
-/* Centered dialog overlay - shared by the TUI and the editor. */
 #git-dialog {
-    width: 90%;
-    height: 78%;
-    max-width: 110;
-    max-height: 36;
+    width: 78;
+    max-width: 92%;
+    height: auto;
+    max-height: 82%;
     background: #0d1117;
-    border: solid #30363d;
+    border: none;
     padding: 1 2;
 }
 
 #git-header {
-    height: 3;
-    dock: top;
-    border-bottom: solid #21262d;
-    padding-bottom: 1;
+    height: 1;
+    margin: 0 0 1 0;
 }
 
 #git-title {
@@ -43,119 +42,75 @@ GitBranchesModal {
 
 #git-esc-hint {
     width: auto;
-    color: #8b949e;
+    color: #6e7681;
 }
 
 #git-input-row {
-    height: 3;
-    margin: 1 0;
+    height: 1;
+    margin: 0 0 1 0;
     align: left middle;
 }
 
 #git-branch-input {
     width: 1fr;
-    height: 3;
-    min-height: 3;
-    max-height: 3;
-    background: #161b22;
+    height: 1;
+    min-height: 1;
+    max-height: 1;
+    background: #0d1117;
+    background-tint: transparent;
     color: #e6edf3;
-    /* !important - app-level `Input { border: none !important; max-height: 1 }`
-       in styles.py would otherwise strip the frame and hide the text. */
-    border: round #30363d !important;
-    padding: 0 1;
-    margin-right: 1;
+    border: none !important;
+    outline: none !important;
+    padding: 0;
+    margin: 0 1 0 0;
 }
 
-/* Pole nie zmienia koloru na bialy po fokusie - dostaje tylko tlo. */
 #git-branch-input:focus {
-    background: #21262d;
-    border: round #30363d !important;
+    background: #0d1117;
+    background-tint: transparent;
+    border: none !important;
+    outline: none !important;
+}
+
+#git-branch-input .input--cursor {
+    background: #ffffff;
+    color: #0d1117;
 }
 
 #git-create-btn {
     width: auto;
-    height: 3;
-    background: #238636;
-    color: #ffffff;
-    border: none;
-}
-
-#git-create-btn:hover {
-    background: #2ea043;
-}
-
-#git-scroll {
-    width: 100%;
-    height: 1fr;
-    padding: 1 0;
-    scrollbar-size-vertical: 1;
-    scrollbar-color: #30363d;
-}
-
-/* Aktywna galeaz. Wczesniej `border: round #58a6ff` robil z niej
-   jaskrawoniebieska ramke - user prosil, zeby pozycje z ramka nie byly
-   podswietlone. Teraz ramka jest jak u innych pozycji (szara), a
-   aktywnosc niesie wypelnienie + pogrubiona nazwa + lewy pasek.
-   Wcześniej było też `background: #238636` + `border: none`, czyli
-   pelny zielony pas z bialym tekstem - wygladalo jak zaznaczenie. */
-.git-branch-active {
-    width: 100%;
-    height: 3;
-    margin: 0 0 1 0;
-    padding: 0 1;
-    background: #21262d;
-    color: #e6edf3;
-    border: round #30363d;
-    content-align: left middle;
-    text-style: bold;
-    text-align: left;
-}
-
-/* Wyglad jak karty checkpointow: ramka zamiast wypelnionego tla.
-   Wczesniej `border: none` + pelne tlo robilo z tego jeden pas
-   koloru, a najechanie dawalo jasne tlo - teraz jest tylko obwodka.
-   Zaznaczenie fokusem NIE daje bialego tla - tylko niebieska ramka. */
-.git-branch-item {
-    width: 100%;
-    height: 3;
-    margin: 0 0 1 0;
-    padding: 0 1;
-    background: #161b22;
-    color: #8b949e;
-    border: round #30363d;
-    content-align: left middle;
-}
-
-.git-branch-item:hover,
-.git-branch-item:focus {
-    background: #161b22;
-    color: #e6edf3;
-    /* Niebieska ramka na hoverze tez zniknela - zostaje wypelnienie
-       i pogrubienie, dzieki czemu kursor nie wyglada jak zaznaczenie. */
-    border: round #30363d;
-    text-style: bold;
-}
-
-#git-log-pane {
-    dock: bottom;
-    height: auto;
-    max-height: 40%;
-    min-height: 4;
-    border-top: solid #21262d;
-    padding: 1 0;
-    background: #090d13;
-}
-
-#git-log-header {
     height: 1;
-    color: #8b949e;
-    text-style: none;
-    margin-bottom: 1;
+    min-height: 1;
+    background: #1b3826;
+    color: #7ee787;
+    border: none !important;
+    padding: 0 2;
+    text-style: bold;
 }
 
-#git-log-body {
+#git-create-btn:hover,
+#git-create-btn:focus {
+    background: #234730;
+    color: #ffffff;
+    border: none !important;
+}
+
+#git-branches-list {
     width: 100%;
-    color: #8b949e;
+    height: auto;
+    max-height: 18;
+    background: #0d1117;
+    border: none;
+    padding: 0;
+    margin: 0;
+    scrollbar-size-vertical: 0;
+    scrollbar-size-horizontal: 0;
+}
+
+#git-branches-list > .option-list--option-highlighted,
+#git-branches-list:focus > .option-list--option-highlighted {
+    background: #253449;
+    color: #ffffff;
 }
 """
 
@@ -235,36 +190,64 @@ class GitBranchesModal(ModalScreen[None]):
         return "(No commits recorded yet in repository)"
 
     def compose(self) -> ComposeResult:
-        is_repo = self._is_git_repo()
-        curr, other_branches = self._get_branches()
-        self._branch_id_map.clear()
-
         with Vertical(id="git-dialog"):
             with Horizontal(id="git-header"):
-                yield Static("GIT BRANCHES & FORKS (REAL REPO · BRANCH / CHECKOUT / FORK)", id="git-title")
+                yield Static("Git Branches", id="git-title")
                 yield Static("[dim]esc[/dim]", id="git-esc-hint")
 
             with Horizontal(id="git-input-row"):
                 yield Input(placeholder="Create & switch to new branch name... (Enter to fork)", id="git-branch-input")
                 yield Button("Fork / Branch", id="git-create-btn")
 
-            with VerticalScroll(id="git-scroll"):
-                if not is_repo:
-                    yield Button("⚠ Directory is not a git repository · Click to run [git init]", classes="git-branch-item", id="btn_git_init")
-                else:
-                    active_label = curr if curr else "(uncommitted HEAD)"
-                    yield Button(f"● ACTIVE BRANCH · {active_label} · (HEAD -> {active_label})", classes="git-branch-active", id="branch_active")
+            yield OptionList(id="git-branches-list")
 
-                    if not other_branches:
-                        yield Static("[dim]  (No other branches exist in this repository. Type a name above to create one)[/dim]", id="git-empty-hint")
-                    else:
-                        for idx, b in enumerate(other_branches):
-                            safe_id = f"branch_{idx}"
-                            self._branch_id_map[safe_id] = b
-                            yield Button(f"○ BRANCH · {b} · click to checkout", classes="git-branch-item", id=safe_id)
+    def on_mount(self) -> None:
+        self._populate_branches()
+        try:
+            self.query_one("#git-branches-list", OptionList).focus()
+        except Exception:
+            pass
 
-            # Panel "RECENT COMMITS" usuniety na zadanie - modal jest
-            # teraz lista galez, bez dolnego paska logu.
+    def _populate_branches(self) -> None:
+        is_repo = self._is_git_repo()
+        curr, other_branches = self._get_branches()
+        self._branch_id_map.clear()
+        ol = self.query_one("#git-branches-list", OptionList)
+        ol.clear_options()
+
+        if not is_repo:
+            ol.add_option(
+                Option(
+                    Text.from_markup("  [#d29922]⚠[/] Not a git repository  [dim]Enter to run git init[/]"),
+                    id="btn_git_init",
+                )
+            )
+            ol.highlighted = 0
+            return
+
+        active_label = curr if curr else "(uncommitted HEAD)"
+        ol.add_option(
+            Option(
+                Text.from_markup(f"  [#3fb950]●[/] [bold #7ee787]{escape(active_label)}[/]  [dim]HEAD[/]"),
+                id="branch_active",
+            )
+        )
+        if not other_branches:
+            ol.add_option(
+                Option(
+                    Text.from_markup("  [dim]No other branches — type a name above to create one[/]"),
+                    disabled=True,
+                )
+            )
+        else:
+            for idx, b in enumerate(other_branches):
+                safe_id = f"branch_{idx}"
+                self._branch_id_map[safe_id] = b
+                row = Text.from_markup(f"  [#6e7681]○[/] [#c9d1d9]{escape(b)}[/]  [dim]checkout[/]")
+                row.no_wrap = True
+                row.overflow = "ellipsis"
+                ol.add_option(Option(row, id=safe_id))
+        ol.highlighted = 0
 
     @on(Input.Submitted, "#git-branch-input")
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -275,8 +258,7 @@ class GitBranchesModal(ModalScreen[None]):
         inp = self.query_one("#git-branch-input", Input)
         self._create_and_checkout(inp.value)
 
-    @on(Button.Pressed, "#btn_git_init")
-    def on_git_init_pressed(self) -> None:
+    def _run_git_init(self) -> None:
         try:
             res = subprocess.run(["git", "init"], cwd=self.workdir, capture_output=True, text=True, timeout=5)
             if res.returncode == 0:
@@ -313,10 +295,13 @@ class GitBranchesModal(ModalScreen[None]):
         except Exception as e:
             self.notify(f"Failed to create branch: {e}", severity="error")
 
-    @on(Button.Pressed)
-    def on_branch_pressed(self, event: Button.Pressed) -> None:
-        bid = event.button.id or ""
-        if bid in ("git-create-btn", "branch_active", "btn_git_init"):
+    @on(OptionList.OptionSelected, "#git-branches-list")
+    def on_branch_selected(self, event: OptionList.OptionSelected) -> None:
+        bid = str(event.option.id or "")
+        if bid == "btn_git_init":
+            self._run_git_init()
+            return
+        if bid == "branch_active" or not bid:
             return
         if bid in self._branch_id_map:
             target_branch = self._branch_id_map[bid]

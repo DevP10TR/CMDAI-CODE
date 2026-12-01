@@ -1,4 +1,5 @@
 import os
+from itertools import count
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Callable, Optional
 from .models import SubagentTask, SubagentProgress, SubagentResult
@@ -110,7 +111,7 @@ class SubagentOrchestrator:
         task: SubagentTask,
         model_call: Optional[Callable[[List[Dict[str, Any]], SubagentTask], str]] = None,
         tool_executor: Optional[Callable[[str, Dict[str, str]], Dict[str, Any]]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
         on_progress: Optional[Callable[[SubagentProgress], None]] = None
     ) -> SubagentResult:
         allowed = set(t.lower() for t in (task.tools or SUBAGENT_AVAILABLE_TOOLS))
@@ -163,9 +164,34 @@ class SubagentOrchestrator:
         # the same ToolBlock widgets the lead agent's chat uses.
         events: List[Dict[str, Any]] = []
 
+        import time as _time
+        _t0 = _time.monotonic()
+
         def _emit(status: str, tool: str = "", arg: str = "", thought: str = "", note: str = "") -> None:
+            sid = str((getattr(task, "context", {}) or {}).get("subagent_id") or "")
+            try:
+                from .stream import stream_from_task
+                stream = stream_from_task(task, task.role)
+                if stream is not None:
+                    stream.append(
+                        "status",
+                        status=status,
+                        tool=tool,
+                        arg=arg,
+                        thought=thought,
+                        note=note,
+                    )
+                    try:
+                        from ..tasks import BackgroundTaskManager
+                        if sid:
+                            BackgroundTaskManager.get_instance().update_subagent_stream(sid, stream)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             if on_progress:
                 try:
+                    elapsed_now = max(0.0, _time.monotonic() - _t0)
                     on_progress(SubagentProgress(
                         role=task.role,
                         status=status,
@@ -178,13 +204,17 @@ class SubagentOrchestrator:
                         findings=list(findings),
                         note=note,
                         events=list(events) + list(getattr(task, "events", []) or []),
+                        elapsed=elapsed_now,
+                        # thinking_elapsed is a reasoning-phase duration, not
+                        # the subagent's runtime. This event carries no phase
+                        # timing (the TUI measures it from the stream), so it
+                        # must stay unset instead of copying elapsed_now.
+                        subagent_id=sid,
                     ))
                 except Exception:
                     pass
 
         _emit("running", "loading model", "…", f"Subagent {task.role} started.")
-        import time as _time
-        _t0 = _time.monotonic()
         if model_call is None:
             _emit("failed", thought="No model backend wired.")
             return SubagentResult(role=task.role, summary=f"{task.role}: no model backend available.", findings=[], history=history, system_prompt=task.system_prompt, notes=list(task.notes), success=False, status="failed")
@@ -204,8 +234,11 @@ class SubagentOrchestrator:
 
         was_aborted = False
         failed_tool_counts = {}
+        consecutive_tool_failures = 0
 
-        for _turn_idx in range(max(1, max_turns)):
+        for _turn_idx in count():
+            if max_turns is not None and _turn_idx >= max_turns:
+                break
             if getattr(task, "abort_requested", False):
                 was_aborted = True
                 last_text = "Subagent was cancelled."
@@ -235,16 +268,56 @@ class SubagentOrchestrator:
                 last_text = "Subagent was cancelled."
                 break
 
-            if not text.strip() or any(text.startswith(p) for p in ("⚠", "Connection error:", "API key required")):
-                last_text = f"Subagent {task.role} model error: {text or 'empty response'}"
+            if not text.strip():
+                has_prior_work = bool(events) or bool(
+                    str(getattr(task, "thinking", "") or "").strip()
+                )
+                if has_prior_work:
+                    history.append({
+                        "role": "user",
+                        "content": (
+                            "You produced only reasoning. Now perform the next "
+                            "concrete step: emit a tool call (e.g. "
+                            "<tool:ls path=\".\" />) or, if the task is complete, "
+                            "write the final report."
+                        ),
+                    })
+                    continue
+                last_text = f"Subagent {task.role} model error: empty response"
+                break
+            if any(text.startswith(p) for p in ("⚠", "Connection error:", "API key required")):
+                last_text = f"Subagent {task.role} model error: {text}"
                 break
             last_text = text
             calls = self._extract_calls(text)
             history.append({"role": "assistant", "content": last_text})
             if not calls:
+                # The lead agent treats "Let me start by..." as an announcement,
+                # not an answer, and nudges the model to act.  Do the same here
+                # instead of ending the subagent on its first intent-only turn.
+                premature = False
+                try:
+                    from ...core.agent_loop import is_premature_intent_stop
+                    premature = bool(is_premature_intent_stop(
+                        last_text,
+                        task.goal,
+                        turn=_turn_idx + 1,
+                        tools_ran_this_turn=len(events),
+                    ))
+                except Exception:
+                    premature = False
+                if premature:
+                    history.append({
+                        "role": "user",
+                        "content": (
+                            "Continue with the actual tool call; do not stop at "
+                            "announcing intent. Emit the next real <tool:...> call now."
+                        ),
+                    })
+                    continue
                 if (
                     _turn_idx == 0
-                    and max_turns > 1
+                    and (max_turns is None or max_turns > 1)
                     and not events
                     and not any(
                         isinstance(ev, dict)
@@ -302,6 +375,15 @@ class SubagentOrchestrator:
                 )[:80]
                 _emit("running", cname, arg_summary)
                 try:
+                    from .stream import stream_from_task
+                    _stream = stream_from_task(task, task.role)
+                    _tid = f"tool_{_turn_idx}_{len(events)}"
+                    if _stream is not None:
+                        _stream.append("tool_start", tool_call_id=_tid, tool=cname, target=arg_summary)
+                except Exception:
+                    _stream = None
+                    _tid = ""
+                try:
                     res = tool_executor(cname, cargs) if tool_executor else {"success": False, "error": "no executor"}
                 except Exception as e:
                     res = {"success": False, "error": str(e)}
@@ -313,6 +395,18 @@ class SubagentOrchestrator:
                     "result": dict(res) if isinstance(res, dict) else {"content": str(res)},
                     "ok": ok,
                 })
+                try:
+                    if _stream is not None:
+                        _stream.append(
+                            "tool_result",
+                            tool_call_id=_tid,
+                            tool=cname,
+                            target=arg_summary,
+                            result=dict(res) if isinstance(res, dict) else {"content": str(res)},
+                            ok=ok,
+                        )
+                except Exception:
+                    pass
                 if cname == "agent_note" and ok:
                     # The executor appended the text to task.notes; surface it in
                     # the progress stream so the TUI marker and the modal can show
@@ -323,13 +417,27 @@ class SubagentOrchestrator:
                 if not ok:
                     call_sig = f"{cname}:{arg_summary}"
                     failed_tool_counts[call_sig] = failed_tool_counts.get(call_sig, 0) + 1
-                    if failed_tool_counts[call_sig] >= 2:
-                        history.append({"role": "user", "content": f"[tool:{cname} repeated error: '{arg_summary}' failed repeatedly. Do not retry this command. Provide your evaluation based on the available files.]"})
-                        done = True
-                        break
-                    if cname in ("write", "edit"):
-                        done = True
-                        break
+                    consecutive_tool_failures += 1
+                    if consecutive_tool_failures >= 3:
+                        history.append({
+                            "role": "user",
+                            "content": (
+                                f"[tool:{cname} failed {consecutive_tool_failures} times in a row. "
+                                "Stop retrying the same call. Use a different tool or arguments, "
+                                "or write your final report with what you have.]"
+                            ),
+                        })
+                    elif failed_tool_counts[call_sig] >= 2:
+                        history.append({
+                            "role": "user",
+                            "content": (
+                                f"[tool:{cname} repeated error: '{arg_summary}' failed repeatedly. "
+                                "Do not retry this exact call; change the arguments or use "
+                                "another tool, then continue.]"
+                            ),
+                        })
+                else:
+                    consecutive_tool_failures = 0
             _emit("running", "thinking", "processing…")
             if done:
                 break
@@ -342,9 +450,11 @@ class SubagentOrchestrator:
         tokens_in = sum(max(1, len(str(m.get("content", "")).split()) * 4 // 3) for m in history if m.get("role") != "assistant")
         tokens_out = sum(max(1, len(str(m.get("content", "")).split()) * 4 // 3) for m in history if m.get("role") == "assistant")
         is_model_err = bool(
-            not last_text.strip()
-            or any(last_text.startswith(p) for p in (f"Subagent {task.role} model error:", "Failed:", "Error:", "⚠", "Connection error:"))
+            any(last_text.startswith(p) for p in (f"Subagent {task.role} model error:", "Failed:", "Error:", "⚠", "Connection error:"))
         )
+        has_work = bool(events) or bool(str(getattr(task, "thinking", "") or "").strip())
+        if not last_text.strip() and not has_work:
+            is_model_err = True
 
         if was_aborted or getattr(task, "abort_requested", False):
             _emit("cancelled", thought="Subagent was cancelled by user.")
@@ -359,9 +469,15 @@ class SubagentOrchestrator:
             res_status = "completed"
             is_success = True
 
+        if last_text.strip():
+            final_summary = last_text[:8000]
+        elif has_work:
+            final_summary = f"{task.role} finished without a final text response; tool activity was recorded."
+        else:
+            final_summary = f"{task.role} produced no output."
         return SubagentResult(
             role=task.role,
-            summary=last_text[:8000] if last_text else f"{task.role} produced no output.",
+            summary=final_summary,
             findings=findings,
             history=history,
             system_prompt=task.system_prompt,
@@ -374,6 +490,7 @@ class SubagentOrchestrator:
             # on the task trail behind, and render as their own blocks.
             events=list(events) + list(task.events),
             elapsed=max(0.0, _time.monotonic() - _t0),
+            thinking=str(getattr(task, "thinking", "") or ""),
             success=is_success,
             status=res_status,
         )
@@ -403,7 +520,7 @@ class SubagentOrchestrator:
         is_local: Optional[bool] = None,
         model_call: Optional[Callable[[List[Dict[str, Any]], SubagentTask], str]] = None,
         tool_executor: Optional[Callable[[str, Dict[str, str]], Dict[str, Any]]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
         tool_executor_factory: Optional[Callable[[str], Callable[[str, Dict[str, str]], Dict[str, Any]]]] = None,
     ) -> List[SubagentResult]:
         if is_local is None:
@@ -420,7 +537,7 @@ class SubagentOrchestrator:
         on_progress: Optional[Callable[[SubagentProgress], None]] = None,
         model_call: Optional[Callable[[List[Dict[str, Any]], SubagentTask], str]] = None,
         tool_executor: Optional[Callable[[str, Dict[str, str]], Dict[str, Any]]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
         tool_executor_factory: Optional[Callable[[str], Callable[[str, Dict[str, str]], Dict[str, Any]]]] = None,
     ) -> List[SubagentResult]:
         if on_progress:
@@ -433,6 +550,7 @@ class SubagentOrchestrator:
                     thought="Waiting for local execution slot...",
                     goal=t.goal,
                     system_prompt=t.system_prompt,
+                    subagent_id=str((getattr(t, "context", {}) or {}).get("subagent_id") or ""),
                 ))
 
         results: List[SubagentResult] = []
@@ -448,7 +566,7 @@ class SubagentOrchestrator:
         on_progress: Optional[Callable[[SubagentProgress], None]] = None,
         model_call: Optional[Callable[[List[Dict[str, Any]], SubagentTask], str]] = None,
         tool_executor: Optional[Callable[[str, Dict[str, str]], Dict[str, Any]]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
         tool_executor_factory: Optional[Callable[[str], Callable[[str, Dict[str, str]], Dict[str, Any]]]] = None,
     ) -> List[SubagentResult]:
         results: List[SubagentResult] = []
@@ -483,7 +601,7 @@ class SubagentOrchestrator:
         tool_executor_for_workdir: Callable[[str, str], Callable[[str, Dict[str, str]], Dict[str, Any]]],
         on_progress: Optional[Callable[[SubagentProgress], None]] = None,
         model_call: Optional[Callable[[List[Dict[str, Any]], SubagentTask], str]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
         cleanup_clean: bool = True,
     ) -> List[SubagentResult]:
         """Run concurrent subagents, each isolated in its own git worktree."""

@@ -112,18 +112,12 @@ class DiffModal(ModalScreen[None]):
                     yield Static("", id="diff-content-body")
 
             with Horizontal(id="modal-footer"):
-                if self.is_single_edit:
-                    yield Static("[b #3fb950]Allow[/] y/Enter   [b #f85149]Reject[/] n/Esc   [b #58a6ff]Select file[/] ↑/↓", id="modal-footer-left")
-                else:
-                    yield Static("[b #3fb950]Commit[/] c / click button   [b #58a6ff]Select file[/] ↑/↓   [dim]opens the commit window[/dim]", id="modal-footer-left")
                 with Horizontal(id="diff-footer-actions"):
                     if self.is_single_edit:
                         yield Button("Allow", id="diff-commit-btn", variant="success")
                         yield Button("Reject", id="diff-reject-btn", variant="error")
                     else:
                         yield Button("Commit Changes", id="diff-commit-btn", variant="success")
-                cnt = len(self.file_list)
-                yield Static(f"[dim]{cnt} changed file{'s' if cnt != 1 else ''}[/]", id="modal-footer-right")
 
     def on_mount(self) -> None:
         ol = self.query_one("#diff-file-list", OptionList)
@@ -131,6 +125,7 @@ class DiffModal(ModalScreen[None]):
             ol.highlighted = 0
             self._display_file_diff(self.file_list[0])
         else:
+            self.query_one("#diff-preview-header", Static).styles.display = "none"
             body = self.query_one("#diff-content-body", Static)
             body.update("[dim]Workspace is clean. No uncommitted modifications found.[/dim]")
         ol.focus()

@@ -107,8 +107,12 @@ class SessionsMixin:
             prompt = ""
             for m in reversed(self.messages):
                 if m.get("role") == "user":
-                    prompt = str(m.get("content", ""))
+                    raw_c = str(m.get("content", "")).strip()
+                    if raw_c.startswith("<tool_response"):
+                        continue
+                    prompt = raw_c
                     break
+            prompt = re.sub(r"<[^>]+>", "", prompt)
             prompt = " ".join(prompt.split())[:80] or "Turn complete"
             mgr = CheckpointManager(self.workdir)
             cp = mgr.create_checkpoint(prompt)
@@ -364,6 +368,11 @@ class SessionsMixin:
                                 "tool_count": int(getattr(fc, "subagent_tool_count", 0) or len(getattr(fc, "subagent_events", None) or [])),
                                 "elapsed": float(getattr(fc, "subagent_elapsed", 0.0) or res_d.get("elapsed") or 0.0),
                                 "tokens": int(getattr(fc, "subagent_tokens", 0) or res_d.get("tokens") or 0),
+                                "stream": (
+                                    getattr(fc, "subagent_stream", None).to_list()
+                                    if getattr(getattr(fc, "subagent_stream", None), "to_list", None)
+                                    else []
+                                ),
                                 "is_backgrounded": bool(getattr(fc, "is_backgrounded", False)),
                                 "elapsed_text": str(getattr(fc, "elapsed_text", "") or ""),
                             }
@@ -521,6 +530,8 @@ class SessionsMixin:
 
     def _maybe_auto_name_session(self) -> None:
         try:
+            if not bool((self.settings.config.get("ui") or {}).get("auto_name_sessions", True)):
+                return
             if getattr(self, "_session_named_by_model", False):
                 if self.session_title.strip():
                     try:
@@ -562,24 +573,33 @@ class SessionsMixin:
                 }
             ]
             think = ""
-            if self.current_provider == "local_gguf":
+            naming_prov = self.current_provider
+            naming_mod = self.current_model_id
+            if naming_prov == "orchestrator":
+                preset = self.settings.get_orchestrator_preset(naming_mod)
+                if preset:
+                    naming_prov = str(preset.get("coder_provider") or preset.get("planner_provider") or naming_prov)
+                    naming_mod = str(preset.get("coder_model") or preset.get("planner_model") or naming_mod)
+                else:
+                    return
+            if naming_prov == "local_gguf":
                 if self.is_generating:
                     return
                 local_naming = [
                     {
                         "role": "system",
                         "content": (
-                            "Jesteś generatorem krótkich tytułów sesji czatu (2 do 4 słów). "
-                            "NIGDY nie odpowiadaj użytkownikowi, nie witaj się i nie prowadź rozmowy. "
-                            "Zwróć wyłącznie krótki tytuł określający temat wiadomości w tym samym języku co wiadomość użytkownika "
-                            "(np. dla 'hej' zwróć 'Powitanie i rozmowa', dla 'napisz kalkulator' zwróć 'Kalkulator w Pythonie')."
+                            "You are a concise chat session title generator (2 to 4 words). "
+                            "NEVER reply to the user, greet, or converse. "
+                            "Return ONLY a short topic title in the exact same language as the user's message "
+                            "(e.g. for 'hej' return 'Powitanie i rozmowa', for 'write a calculator' return 'Python Calculator')."
                         ),
                     },
                     {
                         "role": "user",
                         "content": (
-                            f'Wygeneruj krótki tytuł sesji (2-4 słowa) dla wiadomości: "{clean_u}".\n'
-                            "Zwróć TYLKO sam tytuł bez cudzysłowów, bez kropek i bez odpowiadania na wiadomość."
+                            f'Generate a short session title (2-4 words) for the message: "{clean_u}".\n'
+                            "Return ONLY the title text without quotes, periods, or answering the message."
                         ),
                     },
                 ]
@@ -587,18 +607,18 @@ class SessionsMixin:
                     messages=local_naming,
                     temperature=0.1,
                     max_tokens=20,
-                    model_filename=self.current_model_id,
+                    model_filename=naming_mod,
                     is_aborted=lambda: self.is_generating or self.abort_requested,
                 )
             else:
-                if self.current_provider == "localllmapi" and self.is_generating:
+                if naming_prov == "localllmapi" and self.is_generating:
                     return
                 from ...core.providers import stream_chat_completion
                 title, think = stream_chat_completion(
-                    provider_id=self.current_provider,
-                    model_id=self.current_model_id,
+                    provider_id=naming_prov,
+                    model_id=naming_mod,
                     messages=naming,
-                    api_key=self.settings.get_api_key(self.current_provider),
+                    api_key=self.settings.get_api_key(naming_prov),
                     generation_params={"temperature": 0.1, "max_tokens": 20, "reasoning_level": "off", "is_naming": True},
                     tools=[],
                 )
@@ -706,6 +726,19 @@ class SessionsMixin:
                 snap[full_p] = None
 
 
+    def _safe_relpath(self, path: str) -> Optional[str]:
+        """relpath that never raises on Windows across drives.
+
+        `_last_modified_files` can contain an absolute path outside the
+        workspace (a temp file, another drive).  os.path.relpath raises
+        ValueError there; a revert must skip that file, not crash the app.
+        """
+        try:
+            return os.path.relpath(path, self.workdir)
+        except (TypeError, ValueError, OSError):
+            return None
+
+
     def _revert_files(self, file_list: Optional[List[str]] = None, from_turn: int = -1) -> List[str]:
         import subprocess
         reverted: List[str] = []
@@ -732,7 +765,9 @@ class SessionsMixin:
 
             # 1. Restore files that existed in baseline before `from_turn`
             for full_p, orig_bytes in baseline.items():
-                rel = os.path.relpath(full_p, self.workdir)
+                rel = self._safe_relpath(full_p)
+                if rel is None:
+                    continue
                 try:
                     if orig_bytes is None:
                         if os.path.exists(full_p):
@@ -754,7 +789,9 @@ class SessionsMixin:
             # 2. Remove files created during or after `from_turn` (not in baseline)
             for full_p in current_files:
                 if full_p not in baseline and os.path.isfile(full_p):
-                    rel = os.path.relpath(full_p, self.workdir)
+                    rel = self._safe_relpath(full_p)
+                    if rel is None:
+                        continue
                     try:
                         os.remove(full_p)
                         if rel not in reverted:
@@ -785,7 +822,9 @@ class SessionsMixin:
 
         for f in targets:
             full_p = os.path.join(self.workdir, f) if not os.path.isabs(f) else f
-            rel = os.path.relpath(full_p, self.workdir)
+            rel = self._safe_relpath(full_p)
+            if rel is None:
+                continue
             try:
                 check_tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rel], cwd=self.workdir, capture_output=True)
                 if check_tracked.returncode == 0:
@@ -815,62 +854,106 @@ class SessionsMixin:
     def _delete_turn(self, turn_id: int, keep_user: bool = True, notify: bool = True) -> None:
         try:
             # 1. Truncate self.messages from this turn onwards (keep user prompt if keep_user=True)
-            idx = next((i for i, m in enumerate(self.messages) if m.get("role") == "user" and int(m.get("turn_id") or -1) == int(turn_id)), None)
+            from ...core.sessions import is_user_prompt_message
+            idx = next((i for i, m in enumerate(self.messages) if is_user_prompt_message(m) and int(m.get("turn_id") or -1) == int(turn_id)), None)
+            if idx is None:
+                # Fallback for reloaded sessions whose JSON messages do not store turn_id:
+                # locate the N-th real user prompt (excluding internal tool/error nudges!)
+                real_u_indices = [
+                    i for i, m in enumerate(self.messages)
+                    if is_user_prompt_message(m)
+                ]
+                pos = max(0, int(turn_id) - 1)
+                if pos < len(real_u_indices):
+                    idx = real_u_indices[pos]
             if idx is not None:
                 if keep_user:
                     del self.messages[idx + 1:]
                 else:
                     del self.messages[idx:]
+            elif int(turn_id) <= 1 and not keep_user:
+                self.messages.clear()
             else:
                 if keep_user:
-                    self.messages = [m for m in self.messages if int(m.get("turn_id") or 0) <= int(turn_id) and m.get("role") == "user"]
+                    self.messages = [m for m in self.messages if int(m.get("turn_id") or 0) <= int(turn_id) and is_user_prompt_message(m)]
                 else:
                     self.messages = [m for m in self.messages if int(m.get("turn_id") or 0) < int(turn_id)]
 
             # 2. Truncate self._transcript from this turn onwards
             t_idx = next((i for i, t in enumerate(self._transcript) if isinstance(t, dict) and t.get("kind") == "user" and int(t.get("turn_id") or -1) == int(turn_id)), None)
+            if t_idx is None:
+                t_u_indices = [
+                    i for i, t in enumerate(self._transcript)
+                    if isinstance(t, dict) and t.get("kind") == "user"
+                ]
+                t_pos = max(0, int(turn_id) - 1)
+                if t_pos < len(t_u_indices):
+                    t_idx = t_u_indices[t_pos]
             if t_idx is not None:
                 if keep_user:
                     del self._transcript[t_idx + 1:]
                 else:
                     del self._transcript[t_idx:]
 
-            # 3. Save updated session
+            # 3. Remove UI widgets FIRST (batched) for instant responsiveness
+            chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
+            with self.batch_update():
+                for child in list(chat_scroll.children):
+                    c_turn = int(getattr(child, "turn_id", -1))
+                    if c_turn == int(turn_id):
+                        if keep_user and isinstance(child, UserMessageCard):
+                            continue
+                        try:
+                            child._pruning = True
+                            child.remove()
+                        except Exception:
+                            pass
+                    elif c_turn > int(turn_id):
+                        try:
+                            child._pruning = True
+                            child.remove()
+                        except Exception:
+                            pass
+
+            # Update turn counter and immediately rebuild TimelineRail dots
+            self._turn_counter = int(turn_id) if keep_user else max(0, int(turn_id) - 1)
+            self._current_assistant_card = None
             try:
-                self.session_manager.save_session(
-                    session_id=self.current_session_id,
-                    messages=self.messages,
-                    model_id=self.current_model_id,
-                    stats=self.stats,
-                    title=self.session_title,
-                    transcript=list(self._transcript),
-                    workdir=self.workdir,
-                    agent_mode=self.agent_mode,
-                )
+                self._refresh_timeline_rail()
+                self.call_after_refresh(self._refresh_timeline_rail)
             except Exception:
                 pass
 
-            # 4. Remove UI widgets from chat_scroll from turn_id onwards
-            chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
-            for child in list(chat_scroll.children):
-                c_turn = int(getattr(child, "turn_id", -1))
-                if c_turn == int(turn_id):
-                    # If keeping user message, remove only the assistant card / tools, keep UserMessageCard
-                    if keep_user and isinstance(child, UserMessageCard):
-                        continue
+            # 4. Save updated session asynchronously so disk I/O does not lag the UI
+            try:
+                snap_messages = list(self.messages)
+                snap_transcript = list(self._transcript)
+                snap_stats = dict(self.stats or {})
+                snap_sid = self.current_session_id
+                snap_model = self.current_model_id
+                snap_title = self.session_title
+                snap_workdir = self.workdir
+                snap_mode = self.agent_mode
+                mgr = self.session_manager
+
+                def _bg_save() -> None:
                     try:
-                        child.remove()
-                    except Exception:
-                        pass
-                elif c_turn > int(turn_id):
-                    try:
-                        child.remove()
+                        mgr.save_session(
+                            session_id=snap_sid,
+                            messages=snap_messages,
+                            model_id=snap_model,
+                            stats=snap_stats,
+                            title=snap_title,
+                            transcript=snap_transcript,
+                            workdir=snap_workdir,
+                            agent_mode=snap_mode,
+                        )
                     except Exception:
                         pass
 
-            # Update turn counter
-            self._turn_counter = int(turn_id) if keep_user else max(0, int(turn_id) - 1)
-            self._current_assistant_card = None
+                threading.Thread(target=_bg_save, daemon=True).start()
+            except Exception:
+                pass
             if notify:
                 if keep_user:
                     self.notify(f"Reverted model response for turn {turn_id}.", timeout=2.0)
@@ -926,7 +1009,11 @@ class SessionsMixin:
 
             if card is None:
                 has_think = any(isinstance(t, dict) and t.get("kind") == "thinking" for t in transcript)
-                card = AssistantTurnCard(self.current_model_id, has_thinking=True if has_think else None, turn_id=turn_id)
+                card = AssistantTurnCard(
+                    self._display_model_name(self.current_model_id, self.current_provider),
+                    has_thinking=True if has_think else None,
+                    turn_id=turn_id,
+                )
                 chat_scroll.mount(card)
             elif getattr(card, "_replay_finished_done", False) and kind in ("thinking", "assistant", "tool", "subagent"):
                 card.footer_widget.update("")
@@ -1079,6 +1166,13 @@ class SessionsMixin:
                 block.subagent_goal = str(item.get("goal", ""))
                 block.subagent_system = str(item.get("system", ""))
                 agent = item.get("agent") or {}
+                try:
+                    raw_stream = agent.get("stream") or []
+                    if raw_stream:
+                        from ...agent.subagents.stream import SubagentStream
+                        block.subagent_stream = SubagentStream.from_list(raw_stream, str(item.get("subagent_id") or ""))
+                except Exception:
+                    pass
                 sub_id = str(item.get("subagent_id") or agent.get("subagent_id") or "")
                 if sub_id:
                     block.subagent_id = sub_id
@@ -1087,13 +1181,17 @@ class SessionsMixin:
 
                 from ...agent.tasks import BackgroundTaskManager
                 bg_mgr = BackgroundTaskManager.get_instance()
+                cur_sid = str(getattr(self, "current_session_id", "") or "")
                 live_sub = bg_mgr.get_subagent(sub_id) if sub_id else None
-                if live_sub and str(live_sub.get("session_id") or "") != self.current_session_id:
-                    live_sub = None
+                if live_sub:
+                    ls_sid = str(live_sub.get("session_id") or "")
+                    if ls_sid and cur_sid and ls_sid != cur_sid:
+                        live_sub = None
                 if not live_sub:
                     running_subs = [
                         s for s in bg_mgr.list_subagents()
-                        if s.get("status") == "running" and str(s.get("session_id") or "") == self.current_session_id
+                        if s.get("status") == "running"
+                        and (not s.get("session_id") or not cur_sid or str(s.get("session_id") or "") == cur_sid)
                     ]
                     for s_info in running_subs:
                         if s_info.get("role", "").lower() == role.lower():
@@ -1115,6 +1213,12 @@ class SessionsMixin:
                     cur_tgt = live_sub.get("tool_target")
                     if cur_t:
                         block.subagent_live_tool = f"{cur_t} {cur_tgt}".strip()
+                    block._start_spinner()
+                    block.update_header()
+                elif agent.get("status") == "running":
+                    block.tool_running = True
+                    block.is_backgrounded = bool(item.get("is_backgrounded") or agent.get("is_backgrounded"))
+                    block.subagent_status = "running"
                     block._start_spinner()
                     block.update_header()
                 else:
@@ -1141,10 +1245,11 @@ class SessionsMixin:
 
         if is_active_generating:
             active_tid = int(active_info.get("turn_id") or turn_id or self._turn_counter or 1)
+            active_prov = str(active_info.get("provider_id") or self.current_provider)
             if card is None:
                 active_model = str(active_info.get("model_id") or self.current_model_id)
                 card = AssistantTurnCard(
-                    active_model,
+                    self._display_model_name(active_model, active_prov),
                     has_thinking=active_info.get("has_thinking"),
                     turn_id=active_tid,
                 )
@@ -1155,7 +1260,7 @@ class SessionsMixin:
                 else:
                     active_model = str(active_info.get("model_id") or self.current_model_id)
                     card = AssistantTurnCard(
-                        active_model,
+                        self._display_model_name(active_model, active_prov),
                         has_thinking=active_info.get("has_thinking"),
                         turn_id=active_tid,
                     )

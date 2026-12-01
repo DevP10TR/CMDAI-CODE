@@ -65,7 +65,7 @@ class PlanModal(ModalScreen[None]):
             )
 
             with Horizontal(id="modal-footer"):
-                yield Static("[b #58a6ff]Toggle[/] enter   [b #f85149]Delete[/] del   [dim]Add[/] a", id="modal-footer-left")
+                yield Static("[#8b949e]Del[/] [#6e7681]Delete[/]", id="modal-footer-left")
                 done_cnt = sum(1 for d, _ in self.tasks if d)
                 yield Static(f"[dim]{done_cnt}/{len(self.tasks)}[/dim]", id="modal-footer-right")
 

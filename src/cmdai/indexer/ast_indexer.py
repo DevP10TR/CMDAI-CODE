@@ -156,7 +156,7 @@ class ProjectIndexer:
         supported_exts = {".py", ".pyw", ".js", ".ts", ".jsx", ".tsx"}
         ignored_dirs = {
             ".git", "node_modules", "venv", ".venv", "__pycache__",
-            ".cmdai_code_project", "dist", "build", ".pytest_cache"
+            ".cmdai_code_project", ".cmdaicode", ".cmdai", "dist", "build", ".pytest_cache"
         }
 
         indexed_files = 0

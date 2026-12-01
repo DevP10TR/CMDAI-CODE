@@ -22,6 +22,7 @@ from .input_box import (
     ApprovalDiffPreview,
     AutoExpandingInput,
     HintRow,
+    QueueBar,
 )
 from .status_bars import (
     SessionNewTabBtn,
@@ -42,6 +43,7 @@ __all__ = [
     "HintRow",
     "LiveToolIndicator",
     "LoadingBlock",
+    "QueueBar",
     "SessionNewTabBtn",
     "SessionTabCloseBtn",
     "SessionTabItem",

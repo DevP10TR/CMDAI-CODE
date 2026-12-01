@@ -59,9 +59,6 @@ class ApiKeyModal(ModalScreen[bool]):
                     id="api-url-input",
                 )
 
-            with Horizontal(id="modal-footer"):
-                yield Static("[enter: Save & Fetch Models]")
-
     def on_mount(self) -> None:
         self.query_one("#api-key-input", Input).focus()
 

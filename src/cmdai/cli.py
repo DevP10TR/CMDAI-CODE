@@ -454,6 +454,8 @@ def handle_add_local_model():
 CLI_HELP = """
   [bold]Usage[/]
     cmdai code [target]            launch the app (default)
+    cmdai code web [--port 8787]   launch Rust-hosted Web UI locally
+    cmdai code tunnel              open Remote Tunnel (QR + PIN) in a new terminal
     cmdai code help | -h | --help  show this help
     cmdai editor [folder]          CMDAI EDITOR: pick/create a project,
                                    or open <folder> right away
@@ -626,6 +628,19 @@ def main():
     if "update" in words:
         sys.exit(handle_update())
 
+    if "tunnel" in words or "tunel" in words:
+        import secrets
+        from .core.tunnel import find_cloudflared, launch_tunnel_terminal
+        if not find_cloudflared():
+            print("[!] cloudflared is not installed. Run /tunnel inside CMDAI CODE once to auto-install it.")
+            sys.exit(1)
+        tok = secrets.token_urlsafe(18)
+        pin = f"{secrets.randbelow(1_000_000):06d}"
+        launch_tunnel_terminal(mode="tunnel", token=tok, pin=pin)
+        print(f"  ⌬  CMDAI CODE Remote Tunnel opened in a new terminal window (PIN: {pin}).")
+        print("     Close that terminal window or press [Q] inside it to disconnect.")
+        sys.exit(0)
+
     if "addlocal" in words or "add-model" in words:
         sys.exit(handle_add_local_model())
 
@@ -639,6 +654,9 @@ def main():
     parser.add_argument("--workdir", default=os.getcwd(), help="Target project working directory")
     parser.add_argument("--provider", default="", help="LLM Provider ID")
     parser.add_argument("--model", default="", help="Model ID")
+    parser.add_argument("--worktree", nargs="?", const="session", default="", help="Start TUI inside an isolated git worktree (.cmdaicode/worktrees/<name>)")
+    parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Resume the most recent session in the workspace")
+    parser.add_argument("--resume", nargs="?", const="__latest__", default="", help="Resume a saved session by ID or prefix")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
     args, unknown = parser.parse_known_args()
 
@@ -709,14 +727,27 @@ def main():
         settings.config["default_model"] = args.model
 
     workdir = os.path.abspath(args.workdir)
+    if getattr(args, "worktree", ""):
+        from .core.worktree import create_worktree
+        wt_res = create_worktree(workdir, args.worktree)
+        if not wt_res.get("ok"):
+            print(f"[!] Worktree error: {wt_res.get('error', 'Failed to create worktree')}")
+            sys.exit(1)
+        workdir = wt_res["path"]
+        print(f"  ⌬  Isolated git worktree active: {wt_res['branch']} -> {workdir}")
     try:
         sys.stdout.write("\x1b]11;#000000\x07")
         sys.stdout.flush()
     except Exception:
         pass
 
+    resume_target = (
+        "__latest__"
+        if getattr(args, "continue_last", False)
+        else str(getattr(args, "resume", "") or "").strip()
+    )
     try:
-        app = CMDAICodeTUI(workdir=workdir)
+        app = CMDAICodeTUI(workdir=workdir, resume_session=resume_target)
         app.run()
     except KeyboardInterrupt:
         pass

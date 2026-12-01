@@ -6,12 +6,13 @@ import ast
 import os
 from typing import Any, Dict, List, Set, Tuple
 
+from ..core.project_scope import is_unsafe_global_dir
 from .ast_indexer import extract_symbols_from_code
 
 SKIP_DIRS: Set[str] = {
     ".git", ".hg", ".svn", "__pycache__", "node_modules", "venv", ".venv",
     "env", "dist", "build", "target", ".mypy_cache", ".pytest_cache",
-    ".ruff_cache", ".cmdai", "models", "logs", "cache",
+    ".ruff_cache", ".cmdaicode", ".cmdai", "models", "logs", "cache", "appdata",
 }
 SUPPORTED_EXTS: Set[str] = {".py", ".pyw", ".js", ".ts", ".jsx", ".tsx"}
 
@@ -23,12 +24,12 @@ def build_repo_map(
 ) -> str:
     """Build a deterministic AST symbol outline of `workdir` within `max_tokens`."""
     abs_root = os.path.abspath(workdir or ".")
-    if not os.path.isdir(abs_root):
+    if is_unsafe_global_dir(abs_root) or not os.path.isdir(abs_root):
         return ""
 
     source_files: List[str] = []
     for root, dirs, files in os.walk(abs_root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith("."))
         for fname in sorted(files):
             ext = os.path.splitext(fname)[1].lower()
             if ext in SUPPORTED_EXTS:
@@ -97,12 +98,12 @@ def build_repo_graph(workdir: str, max_files: int = 45) -> Dict[str, Any]:
     edges: List[Tuple[str, str, str]] = []  # (src_id, dst_id, kind)
     node_ids: Set[str] = {"root"}
 
-    if not os.path.isdir(abs_root):
+    if is_unsafe_global_dir(abs_root) or not os.path.isdir(abs_root):
         return {"nodes": nodes, "edges": edges}
 
     source_files: List[str] = []
     for root, dirs, files in os.walk(abs_root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith("."))
         for fname in sorted(files):
             if os.path.splitext(fname)[1].lower() in SUPPORTED_EXTS:
                 source_files.append(os.path.join(root, fname))

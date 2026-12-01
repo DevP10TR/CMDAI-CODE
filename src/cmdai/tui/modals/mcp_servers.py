@@ -33,7 +33,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 # (glyph, colour) per status. The glyphs are the vocabulary:
@@ -104,10 +104,6 @@ class MCPServerModal(ModalScreen[None]):
 
     BINDINGS = [
         Binding("escape", "back", "Back", priority=True),
-        # No "enter" binding on purpose. OptionList turns Enter into
-        # OptionSelected, which _on_select handles. Binding enter as well
-        # gave the same key two paths to the same action, and an action
-        # that can run twice is worse than one that runs once.
         Binding("up", "cursor_up", "", show=False),
         Binding("down", "cursor_down", "", show=False),
         Binding("k", "cursor_up", "", show=False),
@@ -115,8 +111,7 @@ class MCPServerModal(ModalScreen[None]):
         Binding("e", "toggle_enabled", "Enable", show=False),
         Binding("r", "restart", "Restart", show=False),
         Binding("l", "logs", "Logs", show=False),
-        Binding("n", "add", "Add", show=False),
-        Binding("a", "toggle_hidden", "Hidden", show=False),
+        Binding("ctrl+n", "add", "Add", priority=True),
     ]
 
     def __init__(self, client: Any, config_path: str = "", **kwargs):
@@ -323,16 +318,10 @@ class MCPServerModal(ModalScreen[None]):
         if self.client.load_error:
             return "[warn]config unreadable:[/] " + one_line(self.client.load_error, 80)
         if self.view == "options":
-            return "[dim]↑↓[/] move  [dim]enter[/] change  [dim]esc[/] back to list"
+            return ""
         if not self.client.server_names():
-            return "[dim]n[/] add the first server  [dim]esc[/] close"
-        bits = ["[dim]↑↓[/] move  [dim]enter[/] open  [dim]esc[/] close"]
-        hidden = len(self.client.server_names()) - len(self._visible())
-        if hidden:
-            bits.append(f"[dim]a[/] show {hidden} hidden")
-        else:
-            bits.append("[dim]a[/] hide off")
-        return "  ".join(bits)
+            return "[#8b949e]Ctrl+N[/] [#6e7681]Add server[/]"
+        return ""
 
     def _title(self) -> str:
         if self.view == "options" and self.subject:
@@ -359,13 +348,15 @@ class MCPServerModal(ModalScreen[None]):
             else:
                 yield Static("[dim]no servers configured[/]", id="mcp-empty")
             yield Static("", id="mcp-status")
-            yield Static(self._footer(), id="mcp-footer")
+            footer_txt = self._footer()
+            if footer_txt:
+                yield Static(footer_txt, id="mcp-footer")
 
     def on_mount(self) -> None:
+        self._refresh_status()
         if self._rows():
             try:
                 self.query_one("#modal-list", OptionList).focus()
-                self._refresh_status()
             except Exception:
                 pass
 
@@ -400,8 +391,9 @@ class MCPServerModal(ModalScreen[None]):
     def _refresh_status(self) -> None:
         try:
             text, colour = self._status_line()
-            self.query_one("#mcp-status", Static).update(
-                Text(text, style=colour) if text else Text(""))
+            st_w = self.query_one("#mcp-status", Static)
+            st_w.display = bool(text)
+            st_w.update(Text(text, style=colour) if text else Text(""))
         except Exception:
             pass
         try:
@@ -706,8 +698,8 @@ class MCPAddModal(ModalScreen[Optional[str]]):
     """
 
     BINDINGS = [
-        Binding("escape", "cancel", "Anuluj", priority=True),
-        Binding("ctrl+s", "save", "Zapisz", show=True),
+        Binding("escape", "cancel", "Cancel", priority=True),
+        Binding("ctrl+s", "save", "Save", show=True),
     ]
 
     def __init__(self, client: Any, **kwargs):
@@ -718,25 +710,20 @@ class MCPAddModal(ModalScreen[Optional[str]]):
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog", classes="mcp-add-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("[bold white]Dodaj serwer MCP[/]", id="modal-title")
+                yield Static("[bold white]Add MCP Server[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             with Vertical(id="mcp-add-form"):
-                yield Static("[dim]nazwa[/]", classes="mcp-add-label")
+                yield Static("[dim]Name[/]", classes="mcp-add-label")
                 yield Input(placeholder="xph-docs", id="f-name")
-                yield Static("[dim]typ[/]", classes="mcp-add-label")
-                # Click to switch between the two transports. Two fields for
-                # one choice, because a stdio server needs a command and an
-                # HTTP one needs an address, and asking for both and then
-                # ignoring one is worse than showing one at a time.
+                yield Static("[dim]Type[/]", classes="mcp-add-label")
                 yield Static("stdio  ·  HTTP", id="f-type")
-                yield Static("[dim]polecenie  (stdio)[/]", classes="mcp-add-label")
-                yield Input(placeholder="python -m moj_serwer", id="f-cmd")
-                yield Static("[dim]albo  adres  (http)[/]", classes="mcp-add-label")
+                yield Static("[dim]Command (stdio)[/]", classes="mcp-add-label")
+                yield Input(placeholder="python -m my_server", id="f-cmd")
+                yield Static("[dim]or URL (http)[/]", classes="mcp-add-label")
                 yield Input(placeholder="http://127.0.0.1:8765/mcp", id="f-url")
-                yield Static("[dim]zmienne środowiskowe[/]", classes="mcp-add-label")
+                yield Static("[dim]Environment variables[/]", classes="mcp-add-label")
                 yield Input(placeholder="TOKEN=${GITHUB_TOKEN}", id="f-env")
-            yield Static("[dim]ctrl+s zapisz[/]", id="mcp-add-actions")
-            yield Static("", id="mcp-add-hint")
+            yield Button("Save", id="mcp-add-save-btn")
             yield Static("", id="mcp-add-error")
 
     def on_mount(self) -> None:
@@ -748,13 +735,14 @@ class MCPAddModal(ModalScreen[Optional[str]]):
         except Exception:
             pass
 
+    @on(Button.Pressed, "#mcp-add-save-btn")
+    def on_save_pressed(self, event: Button.Pressed) -> None:
+        self.action_save()
+
     def _toggle_type(self) -> None:
         self._type = "http" if self._type == "stdio" else "stdio"
         try:
             self.query_one("#f-type", Static).update(f"[b]{self._type.upper()}[/]")
-            # Disable the field this transport does not use, rather than
-            # validating it later: a greyed field cannot be filled in by
-            # accident and cannot then hold a stale value.
             self.query_one("#f-cmd", Input).disabled = self._type != "stdio"
             self.query_one("#f-url", Input).disabled = self._type != "http"
         except Exception:
@@ -767,26 +755,24 @@ class MCPAddModal(ModalScreen[Optional[str]]):
         from ...mcp.client import sanitize_name
         raw = self.query_one("#f-name", Input).value.strip()
         if not raw:
-            self._fail("nazwa jest wymagana")
+            self._fail("Name is required")
             return
-        # sanitize_name falls back to "server" when nothing survives, so
-        # that is the signal that the name was punctuation only.
         if sanitize_name(raw) == "server":
-            self._fail(f"'{raw}' nie nadaje się na nazwę")
+            self._fail(f"'{raw}' is not a valid server name")
             return
 
         entry: Dict[str, Any] = {}
         if self._type == "http":
             url = self.query_one("#f-url", Input).value.strip()
             if not url:
-                self._fail("adres jest wymagany dla HTTP")
+                self._fail("URL is required for HTTP")
                 return
             entry["type"] = "http"
             entry["url"] = url
         else:
             command = self.query_one("#f-cmd", Input).value.strip()
             if not command:
-                self._fail("polecenie jest wymagane dla stdio")
+                self._fail("Command is required for stdio")
                 return
             head, _, tail = command.partition(" ")
             entry["command"] = head
@@ -804,7 +790,7 @@ class MCPAddModal(ModalScreen[Optional[str]]):
         name = sanitize_name(raw)
         add = self.client.add_server
         if add is None or not add(name, entry):
-            self._fail("nie udało się zapisać - sprawdź uprawnienia do pliku")
+            self._fail("Failed to save — check file permissions")
             return
         self.dismiss(name)
 

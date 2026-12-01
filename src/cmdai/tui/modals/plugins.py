@@ -87,7 +87,7 @@ class PluginsModal(ModalScreen):
             yield OptionList(id="modal-list")
 
             with Horizontal(id="modal-footer"):
-                yield Static("enter: Toggle  ·  ctrl+n: New sample  ·  delete: Delete  ·  esc: Close", id="plugins-footer-text")
+                yield Static("[#8b949e]Ctrl+N[/] [#6e7681]New sample[/]   [#8b949e]Del[/] [#6e7681]Delete[/]", id="plugins-footer-text")
 
     def on_mount(self) -> None:
         self._reload_plugins()

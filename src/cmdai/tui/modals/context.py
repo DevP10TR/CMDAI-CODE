@@ -191,7 +191,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
                     yield Static(self._render_info_content(), id="context-info-content")
 
                 with Vertical(id="context-tree-container"):
-                    yield Static("[bold white]Workspace Files[/] [dim]— Space/Enter to Pin or Unpin[/dim]", id="context-tree-header")
+                    yield Static("[bold white]Workspace Files[/]", id="context-tree-header")
                     yield ContextDirectoryTree(
                         pathlib.Path(self.workdir),
                         pinned=set(self.pinned_files.keys()),
@@ -200,7 +200,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
 
             with Horizontal(id="modal-footer"):
                 yield Static(
-                    "[b #58a6ff]Space / Enter[/] Pin/Unpin file   [dim]Esc: Save & Close[/dim]",
+                    "[#8b949e]Space[/] [#6e7681]Pin / Unpin[/]",
                     id="modal-footer-left",
                 )
                 sys_tokens = self._estimate_tokens(self.system_prompt)

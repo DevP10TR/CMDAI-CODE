@@ -132,7 +132,13 @@ class UIMixin:
         """
         try:
             forget_uncached_capabilities()
-            cap = get_model_capability(self.current_model_id, self.current_provider)
+            cap_mod, cap_prov = self.current_model_id, self.current_provider
+            if cap_prov == "orchestrator":
+                preset = self.settings.get_orchestrator_preset(cap_mod)
+                if preset:
+                    cap_mod = str(preset.get("planner_model") or cap_mod)
+                    cap_prov = str(preset.get("planner_provider") or cap_prov)
+            cap = get_model_capability(cap_mod, cap_prov)
             # Kept so Ctrl+T never touches the network: it used to call
             # get_model_capability from the key handler, and a cold cache meant
             # a 3s freeze on every press.
@@ -216,7 +222,7 @@ class UIMixin:
                 running_sids.add(curr_sid)
 
         if self.is_generating or bg_active or running_sids:
-            self._meta_spinner_idx = (self._meta_spinner_idx + 1) % len(self.SPINNER_FRAMES)
+            self._meta_spinner_idx = (self._meta_spinner_idx + 1) % 8
             self._update_meta_bars()
             if prev_bg != bg_active and self._current_assistant_card is not None:
                 try:
@@ -253,19 +259,41 @@ class UIMixin:
                 self.start_generation("", resume_existing=True)
 
 
+    def _display_model_name(self, model_id: str, provider_id: str = "") -> str:
+        """Resolve user-facing model label (mapping Orchestrator preset IDs to preset names)."""
+        mid = str(model_id or "").strip()
+        pid = str(provider_id or "").strip()
+        if pid == "orchestrator" or mid.startswith("orch_"):
+            preset = self.settings.get_orchestrator_preset(mid)
+            if preset and str(preset.get("name") or "").strip():
+                return str(preset["name"]).strip()
+            return "Orchestrator"
+        return mid
+
     def _get_meta_left_text(self) -> str:
-        """The model name, with a marker that runs for the whole turn."""
-        disp = clean_model_name(self.current_model_id)
+        """The model name, compacted to fit cleanly on the bottom bar."""
+        def _cap(s: str, limit: int) -> str:
+            t = " ".join(str(s or "").split())
+            return t if len(t) <= limit else t[: max(1, limit - 1)].rstrip() + "…"
+
+        if self.current_provider == "orchestrator":
+            disp = _cap(self._display_model_name(self.current_model_id, self.current_provider), 22)
+        else:
+            disp = _cap(clean_model_name(self.current_model_id), 22)
         from ...agent.tasks import BackgroundTaskManager
         bg_mgr = BackgroundTaskManager.get_instance()
         curr_sid = str(getattr(self, "current_session_id", "") or "")
         has_bg = bg_mgr.has_active_background(session_id=curr_sid)
         if has_bg:
-            icon = self.META_MARKERS[(self._meta_spinner_idx // 3) % len(self.META_MARKERS)]
-            return f"[b #f0883e]{icon}  [/][bold white]{disp}[/]"
+            icon = self.META_MARKERS[self._meta_spinner_idx % len(self.META_MARKERS)]
+            colors = getattr(self, "META_SPIN_COLORS", ["#f0883e"])
+            color = colors[self._meta_spinner_idx % len(colors)]
+            return f"[b {color}]{icon}  [/][bold white]{disp}[/]"
         elif self.is_generating:
-            icon = self.META_MARKERS[(self._meta_spinner_idx // 3) % len(self.META_MARKERS)]
-            return f"[b #58a6ff]{icon}  [/][bold white]{disp}[/]"
+            icon = self.META_MARKERS[self._meta_spinner_idx % len(self.META_MARKERS)]
+            colors = getattr(self, "META_SPIN_COLORS", ["#58a6ff"])
+            color = colors[self._meta_spinner_idx % len(colors)]
+            return f"[b {color}]{icon}  [/][bold white]{disp}[/]"
         return f"[b #58a6ff]⌬  [/][bold white]{disp}[/]"
 
 
@@ -334,11 +362,47 @@ class UIMixin:
             self.query_one("#hero-meta-right", Static).update(f"[dim]{rel_work}[/dim]")
         except Exception:
             pass
+        try:
+            if hasattr(self, "_refresh_queue_bar"):
+                self._refresh_queue_bar()
+        except Exception:
+            pass
 
 
     def update_meta_bars(self) -> None:
         self._refresh_capabilities()
         self._update_meta_bars()
+
+    def _restore_live_view(self) -> None:
+        """Catch the visible chat up with the running agent in one frame.
+
+        Work continues while a modal covers the chat; this only refreshes the
+        card and scrolls. No replay, no typewriter, no visible catch-up.
+        """
+        try:
+            self._update_meta_bars()
+        except Exception:
+            pass
+        card = getattr(self, "_current_assistant_card", None)
+        if card is not None:
+            try:
+                card.refresh(layout=True)
+            except Exception:
+                pass
+        try:
+            self._scroll_chat_to_end_if_enabled(force=True)
+        except Exception:
+            pass
+        try:
+            from textual.widgets._toast import ToastRack
+            rack = self.screen.get_child_by_type(ToastRack)
+            rack.styles.dock = "top"
+            rack.styles.align_horizontal = "right"
+            rack.styles.align_vertical = "top"
+            rack.styles.width = "1fr"
+            rack.styles.margin = (0, 0, 0, 0)
+        except Exception:
+            pass
 
 
     def cycle_mode(self) -> None:
@@ -436,6 +500,8 @@ class UIMixin:
                 # Code mode: the checkpoint lands only after the user accepts.
                 self._create_turn_checkpoint()
                 self.notify("Changes approved.", timeout=2.5)
+                if hasattr(self, "_drain_prompt_queue"):
+                    self._drain_prompt_queue()
         elif msg.action == "reject":
             if bar:
                 bar.hide_request()
@@ -447,6 +513,8 @@ class UIMixin:
                 files_hint = msg.details.get("files", []) if msg.details else []
                 self._revert_files(files_hint)
                 self.notify("Changes rejected and reverted.", severity="warning", timeout=2.5)
+                if hasattr(self, "_drain_prompt_queue"):
+                    self._drain_prompt_queue()
         elif msg.action == "diff":
             self._open_diff_window()
 
@@ -456,6 +524,13 @@ class UIMixin:
         "Nie zatrzymuj się na samej",
         "Wywołaj teraz subagenta",
         "oraz przedstawić zwięzłe",
+        "Poprzednie wywołanie narzędzia zakończyło się błędem",
+        "Narzędzia zostały już wykonane.",
+        "Zakończyłeś fazę myślenia",
+        "[image question]",
+        "[vision:",
+        "[SYSTEM",
+        "[System",
     )
 
     def _get_timeline_user_cards(self, scroll: VerticalScroll) -> List[UserMessageCard]:
@@ -716,6 +791,16 @@ class UIMixin:
         cap = getattr(self, "_cap", None)
         if cap is not None and cap.model_id == self.current_model_id:
             return cap
+        if getattr(self, "current_provider", "") == "orchestrator":
+            try:
+                preset = self.settings.get_orchestrator_preset(self.current_model_id)
+            except Exception:
+                preset = None
+            if preset:
+                plan_mod = str(preset.get("planner_model") or "").strip()
+                plan_prov = str(preset.get("planner_provider") or "").strip()
+                if plan_mod:
+                    return get_model_capability(plan_mod, plan_prov or "orchestrator")
         return get_model_capability(self.current_model_id, self.current_provider)
 
 
@@ -797,6 +882,49 @@ class UIMixin:
         if timeout is None:
             timeout = 3.0
 
+        # Identical notices within two seconds are almost always a repeated
+        # keypress (e.g. Ctrl+T on a model without reasoning). One is enough.
+        try:
+            import time as _time
+            sig = (clean_title, clean_msg)
+            now = _time.time()
+            recent = getattr(self, "_recent_toasts", {})
+            if now - float(recent.get(sig, 0.0) or 0.0) < 2.0:
+                return
+            recent[sig] = now
+            if len(recent) > 24:
+                recent = {k: v for k, v in recent.items() if now - float(v) < 10.0}
+            self._recent_toasts = recent
+        except Exception:
+            pass
+
+        def _position_rack() -> None:
+            try:
+                from textual.screen import ModalScreen
+                if not any(isinstance(s, ModalScreen) for s in getattr(self, "screen_stack", [])):
+                    return
+                from textual.widgets._toast import ToastRack
+                rack = self.screen.get_child_by_type(ToastRack)
+                # Same toast look as always, top-right. The rack stays full
+                # width and aligns its children right, so the toast sits in
+                # the true top-right corner instead of drifting left.
+                rack.styles.height = "auto"
+                rack.styles.dock = "top"
+                rack.styles.width = "1fr"
+                rack.styles.align_horizontal = "right"
+                rack.styles.align_vertical = "top"
+                rack.styles.margin = (0, 1, 0, 0)
+            except Exception:
+                pass
+
+        try:
+            if getattr(self, "_thread_id", None) not in (None, threading.get_ident()):
+                self.call_from_thread(_position_rack)
+            else:
+                _position_rack()
+        except Exception:
+            pass
+
         super().notify(
             clean_msg,
             title=clean_title,
@@ -804,6 +932,37 @@ class UIMixin:
             timeout=timeout,
             markup=markup,
         )
+        try:
+            self.call_after_refresh(_position_rack)
+        except Exception:
+            pass
+
+    def _flush_deferred_toasts(self) -> None:
+        """Show toasts that were deferred while a modal screen was open."""
+        deferred = getattr(self, "_deferred_toasts", None)
+        if not deferred:
+            return
+        try:
+            from textual.screen import ModalScreen
+
+            if any(isinstance(s, ModalScreen) for s in getattr(self, "screen_stack", [])):
+                return
+        except Exception:
+            pass
+        pending = list(deferred)
+        deferred.clear()
+        for item in pending:
+            try:
+                App.notify(
+                    self,
+                    item.get("message", ""),
+                    title=item.get("title", ""),
+                    severity=item.get("severity", "information"),
+                    timeout=item.get("timeout", 3.0),
+                    markup=item.get("markup", True),
+                )
+            except Exception:
+                pass
 
 
     def action_cycle_thinking(self) -> None:
@@ -904,6 +1063,9 @@ class UIMixin:
             self.query_one("#jump-to-new", Static).update(
                 "[b #58a6ff]more below[/] [b #58a6ff]↓[/]" if visible else ""
             )
+            # Pull the dock up by one row while the hint is visible, so the
+            # hint occupies the existing gap instead of adding a second line.
+            self.query_one("#bottom-dock").set_class(visible, "jump-visible")
         except Exception:
             pass
 
@@ -993,7 +1155,29 @@ class UIMixin:
                 pass
 
 
+    def _chat_scroll_action_target(self):
+        """The top screen's own scroll handler, when it has one.
+
+        The App's scroll keys are priority bindings, so they run before the
+        focused widget and used to drive the hidden #chat-scroll even while a
+        subagent view was open.  A screen that implements ``scroll_chat_action``
+        owns those keys instead.
+        """
+        try:
+            top = self.screen_stack[-1]
+        except Exception:
+            return None
+        if top is self:
+            return None
+        fn = getattr(top, "scroll_chat_action", None)
+        return fn if callable(fn) else None
+
+
     def action_scroll_chat_up(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("up")
+            return
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             self._mark_scrolled_up()
@@ -1008,6 +1192,10 @@ class UIMixin:
 
 
     def action_scroll_chat_down(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("down")
+            return
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             try:
@@ -1023,6 +1211,10 @@ class UIMixin:
 
     def action_scroll_chat_top(self) -> None:
         """Always provide a reliable route back to the first message."""
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("home")
+            return
         self._mark_scrolled_up()
         try:
             self.query_one("#chat-scroll", VerticalScroll).scroll_home(animate=False)
@@ -1031,6 +1223,10 @@ class UIMixin:
 
 
     def action_scroll_chat_bottom(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("end")
+            return
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             try:
@@ -1045,21 +1241,35 @@ class UIMixin:
 
 
     def action_scroll_chat_line_up(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("line_up")
+            return
         self._chat_scroll_by(-2, is_up=True)
 
 
     def action_scroll_chat_line_down(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("line_down")
+            return
         self._chat_scroll_by(2, is_up=False)
 
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         # ChatScroll already handles + stops wheel events over the chat.
         # This is only a fallback for wheel events over the input dock.
+        if len(self.screen_stack) > 1:
+            # A subagent/modal view owns the wheel; never scroll the chat
+            # hidden underneath it.
+            return
         self._chat_scroll_by(-3, is_up=True)
 
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         # Fallback for wheel events outside ChatScroll (e.g. over input).
+        if len(self.screen_stack) > 1:
+            return
         self._chat_scroll_by(3, is_up=False)
 
 
@@ -1077,6 +1287,13 @@ class UIMixin:
 
 
     def action_send_to_background(self) -> None:
+        try:
+            top = self.screen_stack[-1]
+            if top is not self and getattr(top, "is_subagent_view", False):
+                top.action_send_to_background()
+                return
+        except Exception:
+            pass
         prov = str(getattr(self, "current_provider", "") or "").lower()
         is_local = prov in ("local_gguf", "localllmapi")
         target_block = None
@@ -1812,7 +2029,7 @@ class UIMixin:
             dt = min(0.5, max(0.0, now - last_tick))
             self._voice_last_tick_ts = now
 
-            if lvl >= 0.025:
+            if lvl >= 0.012:
                 self._voice_silence_elapsed = 0.0
                 self._voice_dirty_audio = True
             elif not getattr(self, "_voice_live_busy", False):
@@ -1827,17 +2044,17 @@ class UIMixin:
             is_busy = bool(getattr(self, "_voice_live_busy", False))
             if live:
                 self._set_voice_input_preview(f"{live} {spin}" if is_busy else live)
-            elif step % 3 == 0:
+            elif not getattr(self, "_voice_base_text", "") and step % 3 == 0:
                 dots = ("...", ".", "..")[int(getattr(self, "_voice_dot_step", 0)) % 3]
                 self._voice_dot_step = getattr(self, "_voice_dot_step", 0) + 1
                 self._set_voice_input_preview(f"Transcribing{dots}")
             last_done = float(getattr(self, "_voice_last_live_done_ts", 0.0))
             if (
                 rec is not None
-                and rec.elapsed_seconds >= 1.2
-                and getattr(self, "_voice_dirty_audio", False)
+                and rec.elapsed_seconds >= 0.9
+                and (getattr(self, "_voice_dirty_audio", False) or rec.elapsed_seconds >= 1.8)
                 and not getattr(self, "_voice_live_busy", False)
-                and (now - last_done) >= 1.6
+                and (now - last_done) >= 1.1
             ):
                 self._voice_dirty_audio = False
                 self._run_live_voice_snapshot()
@@ -2012,7 +2229,8 @@ class UIMixin:
             self._voice_req_id = getattr(self, "_voice_req_id", 0) + 1
             self._voice_state = "recording"
             self._set_mic_label("[b #f85149]■[/] [#8b949e]▂▂▂▂[/]")
-            self._set_voice_input_preview("Transcribing...")
+            if not self._voice_base_text:
+                self._set_voice_input_preview("Transcribing...")
             self._stop_voice_timer()
             self._voice_timer = self.set_interval(0.12, self._tick_voice_ui)
             return

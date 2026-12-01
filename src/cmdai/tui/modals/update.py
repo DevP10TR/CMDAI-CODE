@@ -74,10 +74,6 @@ class UpdateProgressModal(ModalScreen[bool]):
             with VerticalScroll(id="update-log"):
                 yield Static("", id="update-log-body")
             yield OptionList(id="update-actions-list")
-            with Horizontal(id="modal-footer"):
-                yield Static("[dim]esc closes the window - the update keeps running[/]",
-                            id="modal-footer-left")
-                yield Static("", id="modal-footer-right")
 
     # ------------------------------------------------------------- reporting
 
@@ -151,9 +147,7 @@ class UpdateProgressModal(ModalScreen[bool]):
             except Exception:
                 pass
             try:
-                self.query_one("#modal-footer-left", Static).update(
-                    "[dim]enter: Select action  ·  ↑/↓: Navigate  ·  esc: Close[/dim]"
-                )
+                self.query_one("#modal-footer-left", Static).update("")
             except Exception:
                 pass
         else:
@@ -204,7 +198,9 @@ class UpdateProgressModal(ModalScreen[bool]):
                 lines.append("")
                 lines.append("[dim #8b949e]Select an action below:[/dim]")
         try:
-            self.query_one("#update-log-body", Static).update("\n".join(lines))
+            body_txt = "\n".join(lines)
+            self.query_one("#update-log-body", Static).update(body_txt)
+            self.query_one("#update-log").styles.display = "block" if body_txt.strip() else "none"
         except Exception:
             pass
 

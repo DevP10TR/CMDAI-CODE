@@ -6,7 +6,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -22,6 +22,7 @@ from ...agent.render import (
     render_edit_diff_opencode,
     render_edit_diff_side_by_side,
     render_tool_header,
+    strip_internal_markup,
 )
 from ...core.capabilities import clean_model_name
 
@@ -99,7 +100,7 @@ class LoadingBlock(Vertical):
     }
     """
 
-    SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    SPINNERS = ["⌬", "✻"]
 
     def __init__(self, message: str = "Loading model…", **kwargs):
         super().__init__(classes="loading-block", **kwargs)
@@ -136,7 +137,7 @@ class LoadingBlock(Vertical):
     def update_header(self, live: bool = False) -> None:
         t = Text()
         if live:
-            glyph = ["⌬", "✻"][int(self.elapsed / 0.35) % 2]
+            glyph = ["⌬", "✻"][int(self.elapsed / 0.18) % 2]
             t.append(f"{glyph}  ", style="bold #58a6ff")
             t.append(self.message, style="#8b949e")
             t.append(f"  {self.elapsed:.1f}s", style="dim #8b949e")
@@ -404,7 +405,7 @@ class AssistantTurnCard(Vertical):
     """Unified assistant turn card containing model header, loading block, thinking block,
     tool blocks, markdown response, and completion footer (Swift style)."""
 
-    SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    SPINNERS = ["⌬", "✻"]
     DOT_SPINNERS = ["●", "●", "○", "○"]
 
     DEFAULT_CSS = """
@@ -421,6 +422,7 @@ class AssistantTurnCard(Vertical):
         self.model_name = model_name
         self.raw_text = initial_text
         self.turn_id = turn_id
+        self.has_error = False
         if has_thinking is None:
             try:
                 from ...core.capabilities import get_model_capability
@@ -473,6 +475,7 @@ class AssistantTurnCard(Vertical):
         self._pending_mounts: List[Any] = []
         self._last_finalized_text: str = ""
         self._keep_generating_on_mount: bool = False
+        self._deferred_finish: Optional[Tuple[float, int, float, int, int]] = None
 
         self._spinner_idx = 0
         self._spinner_timer = None
@@ -599,8 +602,10 @@ class AssistantTurnCard(Vertical):
     def update_header(self) -> None:
         model_display = clean_model_name(self.model_name).lstrip("⌬").strip()
         t = Text()
-        t.append("⌬  ", style="bold #58a6ff")
-        t.append(model_display, style="bold #e6edf3")
+        glyph_style = "bold #f85149" if getattr(self, "has_error", False) else "bold #58a6ff"
+        name_style = "bold #f85149" if getattr(self, "has_error", False) else "bold #e6edf3"
+        t.append("⌬  ", style=glyph_style)
+        t.append(model_display, style=name_style)
         t.justify = "center"
         self.header_widget.update(t)
 
@@ -1136,10 +1141,21 @@ class AssistantTurnCard(Vertical):
                     b.append_summary_chunk(chunk)
                 break
 
+    def add_shot_capture(self, cap: Dict[str, Any]) -> None:
+        blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
+        for b in reversed(blocks):
+            if getattr(b, "tool_running", False) and (getattr(b, "tool_name", "") or "").lower() in ("shots", "screenshot"):
+                b.add_live_capture(cap)
+                break
+
     def finish_tool(self, result: Dict[str, Any]) -> None:
         self.clear_generating_tool()
         blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
-        want_sum = isinstance(result, dict) and "summary" in result
+        want_sum = (
+            isinstance(result, dict)
+            and "summary" in result
+            and not any(k in result for k in ("captures", "steps", "steps_count", "path", "url"))
+        )
         for b in reversed(blocks):
             if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False):
                 if want_sum and (getattr(b, "tool_name", "") or "").lower() not in ("summarizing", "summarize", "compact", "context_compact"):
@@ -1207,7 +1223,7 @@ class AssistantTurnCard(Vertical):
         """Update the text widget positioned above a currently-running server tool."""
         w = getattr(self, "_pre_tool_body_widget", None)
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if w is not None and text.strip():
             self._last_finalized_text = text.strip()
             try:
@@ -1221,7 +1237,7 @@ class AssistantTurnCard(Vertical):
 
     def update_last_body(self, text: str) -> None:
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         last_final = getattr(self, "_last_finalized_text", "").strip()
         if last_final:
             clean_text = text.strip()
@@ -1249,7 +1265,7 @@ class AssistantTurnCard(Vertical):
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             return
         last_final = getattr(self, "_last_finalized_text", "").strip()
@@ -1306,6 +1322,13 @@ class AssistantTurnCard(Vertical):
         except Exception:
             new_body.update(Text(text, style="bold #f85149" if is_err else "white"))
 
+    def append_error_block(self, text: str) -> None:
+        """Append a red failure block (subagent/provider errors)."""
+        self.has_error = True
+        msg = str(text or "Subagent failed.").strip()
+        self.append_text_block(f"Error: {msg}")
+        self.update_header()
+
     def resume_turn(self) -> None:
         """Resumes the active card after a background task finishes so the model continues seamlessly."""
         self.is_generating = True
@@ -1335,7 +1358,7 @@ class AssistantTurnCard(Vertical):
 
     def _render_body(self, text: str) -> None:
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             if self.current_body_widget is not None:
                 self.current_body_widget.update("")
@@ -1420,6 +1443,24 @@ class AssistantTurnCard(Vertical):
         tokens_in: int = 0,
         tokens_out: int = 0,
     ) -> None:
+        running_subs = [
+            b for b in (list(getattr(self, "tool_blocks", []) or []))
+            if (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            and getattr(b, "tool_running", False)
+        ]
+        if running_subs:
+            # The lead agent's model turn is over, but its subagents are still
+            # working. Do not print Done and do not kill their spinners.
+            self._deferred_finish = (elapsed, tokens, tok_s, tokens_in, tokens_out)
+            self.current_status = "waiting"
+            try:
+                self.footer_widget.styles.display = "block"
+                self.footer_widget.update(
+                    Text("⌬  Waiting for subagents…", style="bold #58a6ff")
+                )
+            except Exception:
+                pass
+            return
         self.is_generating = False
         self._stop_spinner()
         self.clear_generating_tool()
@@ -1439,6 +1480,21 @@ class AssistantTurnCard(Vertical):
         self.current_status = ""
         self.update_header()
         self.update_footer(tokens, tok_s, tokens_in=tokens_in, tokens_out=tokens_out)
+
+    def maybe_finish_after_subagent(self) -> None:
+        """Finish a deferred turn once its last running subagent is done."""
+        if not getattr(self, "_deferred_finish", None):
+            return
+        running = any(
+            (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            and getattr(b, "tool_running", False)
+            for b in (getattr(self, "tool_blocks", []) or [])
+        )
+        if running:
+            return
+        args = self._deferred_finish
+        self._deferred_finish = None
+        self.finish(*args)
 
     def update_footer(
         self,
@@ -1585,12 +1641,13 @@ class ThinkingBlock(Vertical):
             self.update_header(live=False)
 
     def _update_body(self) -> None:
-        if not self.thinking_text.strip():
+        clean = strip_internal_markup(self.thinking_text, keep_thinking=False).strip()
+        if not clean:
             return
         try:
-            self.body_widget.update(Markdown(self.thinking_text))
+            self.body_widget.update(Markdown(clean))
         except Exception:
-            self.body_widget.update(Text(self.thinking_text, style="#8b949e"))
+            self.body_widget.update(Text(clean, style="#8b949e"))
 
     def append_chunk(self, chunk: str) -> None:
         if self.is_finished:
@@ -1636,20 +1693,18 @@ class ThinkingBlock(Vertical):
             return
         t = Text()
         if live:
-            glyph = self.SPINNERS[int(self.elapsed / 0.35) % len(self.SPINNERS)]
+            glyph = self.SPINNERS[int(self.elapsed / 0.18) % len(self.SPINNERS)]
             t.append(f"{glyph}  ", style="#58a6ff")
             t.append("Thinking", style="#8b949e")
             t.append(f"  {self.elapsed:.1f}s", style="dim #6e7681")
         else:
-            # The star is a marker, not an emphasis. It was `bold #ffffff` while
-            # the words beside it were grey, so the one glyph on the line was the
-            # only thing on it lit up.
+            # Finished thinking stays on screen as "Thinking" with its total
+            # time, matching the live header instead of switching wording.
             glyph = "✻" if self.is_expanded else "⌬"
             t.append(f"{glyph}  ", style="#8b949e")
+            t.append("Thinking", style="#8b949e")
             if self.elapsed > 0.0:
-                t.append(f"Thought for {max(0.1, self.elapsed):.1f}s", style="#8b949e")
-            else:
-                t.append("Thought", style="#8b949e")
+                t.append(f"  {self.elapsed:.1f}s", style="dim #6e7681")
 
         try:
             self.header_widget.update(t)
@@ -1671,6 +1726,53 @@ class ThinkingBlock(Vertical):
         self.set_expanded(not self.is_expanded)
 
 
+class _ScreenshotTreeRow(Static):
+    """Single clickable screenshot row rendered under a multi-capture Screenshot card."""
+
+    DEFAULT_CSS = """
+    _ScreenshotTreeRow {
+        width: 100%;
+        height: 1;
+        padding: 0;
+        text-wrap: nowrap;
+        overflow-x: hidden;
+    }
+    """
+
+    def __init__(
+        self,
+        shot_path: str,
+        shot_title: str,
+        display_text: Text,
+        gallery: List[Dict[str, Any]],
+        index: int,
+    ):
+        super().__init__(display_text)
+        self.shot_path = shot_path
+        self.shot_title = shot_title
+        self.gallery = gallery
+        self.index = index
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        event.prevent_default()
+        if not self.shot_path or not os.path.isfile(self.shot_path):
+            return
+        try:
+            from ...core.screenshot_viewer import open_screenshot_in_web
+            url = open_screenshot_in_web(
+                self.shot_path,
+                title=self.shot_title,
+                gallery=self.gallery,
+                index=self.index,
+            )
+            app = getattr(self, "app", None)
+            if app and hasattr(app, "notify"):
+                app.notify(f"Opened Screenshot: {url}", title="Screenshot", timeout=2.5)
+        except Exception:
+            pass
+
+
 class ToolBlock(Vertical):
     """Collapsible tool block rendered as 1 single gray line with ● vs ○ and animated spinner when running."""
 
@@ -1679,6 +1781,11 @@ class ToolBlock(Vertical):
         width: 100%;
         height: auto;
         margin: 0 0 1 0;
+    }
+    ToolBlock .screenshot-tree {
+        width: 100%;
+        height: auto;
+        display: none;
     }
     ToolBlock .tool-details {
         width: 100%;
@@ -1709,7 +1816,7 @@ class ToolBlock(Vertical):
             tl = tl[5:].strip()
         tl_clean = tl.replace("-", "").replace("_", "").replace(" ", "")
         if tl in self.NON_EXPANDABLE_TOOLS or tl_clean in (
-            "web", "webfetch", "fetch", "searchweb", "websearch", "read", "scratch", "glob", "search", "grep", "googlesearch", "bravesearch"
+            "web", "webfetch", "fetch", "searchweb", "websearch", "read", "scratch", "glob", "search", "grep", "googlesearch", "bravesearch", "screenshot", "shots", "browser"
         ):
             return False
         return True
@@ -1797,6 +1904,8 @@ class ToolBlock(Vertical):
         self.subagent_index: int = 1
         self.subagent_total: int = 1
         self.subagent_goal: str = ""
+        self.subagent_elapsed: float = 0.0
+        self.subagent_thinking_elapsed: float = 0.0
         self.subagent_system: str = ""
         self.subagent_history: List[Dict[str, Any]] = []
         self.subagent_findings: List[str] = []
@@ -1804,11 +1913,14 @@ class ToolBlock(Vertical):
         self.subagent_tool_count: int = 0
         self.subagent_live_tool: str = ""
         self.subagent_tokens: int = 0
-        self.subagent_elapsed: float = 0.0
         self.subagent_events: List[Dict[str, Any]] = []
+        self.subagent_stream: Any = None
 
         self.summary_live_text: str = ""
+        self.screenshot_captures: List[Dict[str, Any]] = []
+        self._shots_tree_retry_scheduled: bool = False
         self.header_widget = Static("", classes="tool-header")
+        self.shots_tree = Vertical(classes="screenshot-tree")
         is_sum_init = self.tool_name.lower() in ("summarizing", "summarize", "compact", "context_compact")
         self.details_widget = Static("", classes="thinking-body" if is_sum_init else "tool-details")
         self.details_widget.styles.display = "none"
@@ -1826,11 +1938,79 @@ class ToolBlock(Vertical):
 
     def compose(self):
         yield self.header_widget
+        yield self.shots_tree
         yield self.details_widget
         yield self.bg_hint_widget
 
+    def _render_screenshot_tree(self, force_single: bool = False) -> None:
+        min_rows = 1 if (force_single or (self.tool_name or "").lower().strip() == "shots") else 2
+        if len(self.screenshot_captures) < min_rows:
+            return
+        if not self.is_mounted or not getattr(self.shots_tree, "is_mounted", False):
+            if self.is_mounted and not getattr(self, "_shots_tree_retry_scheduled", False):
+                self._shots_tree_retry_scheduled = True
+                self.call_after_refresh(self._render_screenshot_tree, force_single=force_single)
+            return
+        self._shots_tree_retry_scheduled = False
+        try:
+            self.shots_tree.remove_children()
+            total = len(self.screenshot_captures)
+            for idx, cap in enumerate(self.screenshot_captures):
+                branch = "  └─ " if idx == total - 1 else "  ├─ "
+                lbl = str(cap.get("label") or cap.get("target") or "capture").strip()
+                meta_parts = []
+                dev_s = str(cap.get("device") or "").strip()
+                if dev_s:
+                    meta_parts.append(dev_s)
+                w = int(cap.get("width", 0) or 0)
+                h = int(cap.get("height", 0) or 0)
+                if w > 0 and h > 0:
+                    meta_parts.append(f"{w}×{h}")
+                sz = int(cap.get("size_bytes", 0) or 0)
+                if sz > 0:
+                    meta_parts.append(f"{max(1, sz // 1024)} KB")
+                shot_path = str(cap.get("path") or "")
+                if shot_path and not os.path.isfile(shot_path):
+                    meta_parts.append("missing")
+                row_txt = Text(no_wrap=True)
+                row_txt.append(branch, style="dim #6e7681")
+                row_txt.append(lbl, style="#8b949e")
+                if meta_parts:
+                    row_txt.append(f" ({' · '.join(meta_parts)})", style="dim #6e7681")
+                row = _ScreenshotTreeRow(
+                    shot_path=shot_path,
+                    shot_title=lbl,
+                    display_text=row_txt,
+                    gallery=self.screenshot_captures,
+                    index=idx,
+                )
+                self.shots_tree.mount(row)
+            self.shots_tree.styles.display = "block"
+        except Exception:
+            pass
+
+    def add_live_capture(self, cap: Dict[str, Any]) -> None:
+        """Append a captured shot immediately into the tree while Shots is still running."""
+        if not isinstance(cap, dict) or not cap.get("path"):
+            return
+        self.screenshot_captures.append(cap)
+        if not getattr(self, "screenshot_path", ""):
+            self.screenshot_path = str(cap["path"])
+        raw_t = str(getattr(self, "target", "") or cap.get("target") or "shots").split(" (")[0].strip()
+        if len(raw_t) > 38:
+            raw_t = raw_t[:37] + "…"
+        cnt = len(self.screenshot_captures)
+        self.target = f"{raw_t} ({cnt} capture{'s' if cnt != 1 else ''})"
+        self.update_header()
+        self._render_screenshot_tree(force_single=True)
+
     def on_mount(self) -> None:
         self.update_header()
+        if self.screenshot_captures:
+            self.call_after_refresh(
+                self._render_screenshot_tree,
+                force_single=((self.tool_name or "").lower().strip() == "shots"),
+            )
         if self._original_details is not None:
             try:
                 self.details_widget.update(self._original_details)
@@ -1878,6 +2058,81 @@ class ToolBlock(Vertical):
                 return
             elapsed = time.time() - self.start_time
             tl = (self.tool_name or "").lower()
+            if getattr(self, "is_backgrounded", False) and (self.subagent_role or tl in ("subagent", "task")):
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    mgr = BackgroundTaskManager.get_instance()
+                    sid = str(getattr(self, "subagent_id", "") or getattr(self, "bg_task_id", "") or "").strip()
+                    sub_info = mgr.get_subagent(sid) if sid else None
+                    if sub_info is not None:
+                        st = str(sub_info.get("status", "running") or "running").lower()
+                        if st == "running":
+                            ct = str(sub_info.get("current_tool") or "").strip()
+                            ctgt = str(sub_info.get("tool_target") or "").strip()
+                            if ct:
+                                self.subagent_live_tool = f"{ct} {ctgt}".strip()
+                        else:
+                            self.is_backgrounded = False
+                            self.finish_subagent({
+                                "role": self.subagent_role or "Subagent",
+                                "goal": self.subagent_goal,
+                                "system_prompt": self.subagent_system,
+                                "subagent_id": sid,
+                                "status": st,
+                                "summary": str(sub_info.get("result") or ""),
+                                "elapsed": float(sub_info.get("elapsed") or elapsed or 0.0),
+                            })
+                            return
+                except Exception:
+                    pass
+            if getattr(self, "is_backgrounded", False) and not self.subagent_role and tl in (
+                "command", "terminal", "shell", "bash", "cmd", "run_command", "sh", "exec"
+            ):
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    mgr = BackgroundTaskManager.get_instance()
+                    tasks = mgr.list_tasks()
+                    tid = str(getattr(self, "bg_task_id", "") or "").strip()
+                    matched = None
+                    if tid:
+                        for t in tasks:
+                            if str(t.get("task_id", "")).strip() == tid:
+                                matched = t
+                                break
+                    if matched is None:
+                        tgt_cmd = str(getattr(self, "target", "") or "").strip()
+                        for t in reversed(tasks):
+                            if str(t.get("cmd", "")).strip() == tgt_cmd:
+                                matched = t
+                                tid = str(t.get("task_id", "") or "").strip()
+                                if tid:
+                                    self.bg_task_id = tid
+                                break
+                    if matched is not None and not matched.get("running", False):
+                        self.is_backgrounded = False
+                        final_el = float(matched.get("elapsed") or elapsed or 0.0)
+                        if final_el > 0:
+                            self.start_time = time.time() - final_el
+                        rc = matched.get("returncode")
+                        ok = (rc == 0 or rc is None)
+                        t_obj = mgr.get_task(tid) if tid else None
+                        logs = ""
+                        if t_obj is not None:
+                            try:
+                                logs = t_obj.read_logs(max_lines=100)
+                            except Exception:
+                                logs = ""
+                        res_payload: Dict[str, Any] = {
+                            "success": ok,
+                            "output": logs or (f"Completed in {final_el:.1f}s" if ok else f"Exited with code {rc}"),
+                            "exit_code": 0 if ok else rc,
+                        }
+                        if not ok:
+                            res_payload["error"] = f"Command exited with code {rc}"
+                        self.finish(res_payload)
+                        return
+                except Exception:
+                    pass
             if tl in ("read", "file_read", "ls", "grep", "search", "glob") and elapsed > 20.0:
                 self.finish({"result": f"(Completed in {elapsed:.1f}s)"})
                 return
@@ -1944,10 +2199,15 @@ class ToolBlock(Vertical):
     def mark_backgrounded(self, task_id: str = "") -> None:
         """Mark this tool/subagent block as running in background."""
         self.is_backgrounded = True
+        self.tool_running = True
         if task_id:
             self.bg_task_id = str(task_id)
+            if self.subagent_role and not getattr(self, "subagent_id", ""):
+                self.subagent_id = str(task_id)
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
+        if self._spinner_timer is None:
+            self._start_spinner()
         self.update_header()
 
     def update_header(self) -> None:
@@ -1992,6 +2252,21 @@ class ToolBlock(Vertical):
                     pass
             target = ("  " + str(target).strip()) if str(target).strip() else ""
         is_exp = self.is_expanded if self.is_tool_expandable() else False
+        if (self.tool_name or "").lower().strip() == "browser":
+            t_clean = str(target or "").strip()
+            target = f"{t_clean}  · click to open" if t_clean else "click to open"
+        elif (self.tool_name or "").lower().strip() == "shots" and self.tool_running:
+            t_clean = str(target or "").strip()
+            target = f"{t_clean}  · click to open" if t_clean else "click to open"
+        elif (self.tool_name or "").lower().strip() in ("screenshot", "shots") and not self.tool_running:
+            has_shot = bool(
+                getattr(self, "screenshot_path", "")
+                or getattr(self, "screenshot_captures", None)
+                or (isinstance(getattr(self, "result_data", None), dict) and self.result_data.get("path"))
+            )
+            if has_shot:
+                t_clean = str(target or "").strip()
+                target = f"{t_clean}  · click to open" if t_clean else "click to open"
         text = render_tool_header(
             self.tool_name,
             target,
@@ -2012,10 +2287,34 @@ class ToolBlock(Vertical):
     def set_subagent_progress(self, progress: Any) -> None:
         """Mirror a SubagentProgress event into the chat marker."""
         try:
+            p_stream = getattr(progress, "stream", None)
+            if p_stream is not None:
+                self.subagent_stream = p_stream
+            p_goal = str(getattr(progress, "goal", "") or "").strip()
+            if p_goal and not str(getattr(self, "subagent_goal", "") or "").strip():
+                self.subagent_goal = p_goal
+            p_elapsed = float(getattr(progress, "elapsed", 0.0) or 0.0)
+            if p_elapsed <= 0 and getattr(self, "subagent_started", None):
+                import time as _time
+                p_elapsed = max(0.0, _time.monotonic() - float(self.subagent_started))
+            if p_elapsed > 0:
+                self.subagent_elapsed = max(float(getattr(self, "subagent_elapsed", 0.0) or 0.0), p_elapsed)
+            # Thinking time is not the subagent's runtime. The chat window
+            # measures it per reasoning phase from stream timestamps; never
+            # backfill it from p_elapsed or a finished block would keep
+            # counting after the model stopped thinking.
+            p_think = float(getattr(progress, "thinking_elapsed", 0.0) or 0.0)
+            if p_think > 0:
+                self.subagent_thinking_elapsed = max(
+                    float(getattr(self, "subagent_thinking_elapsed", 0.0) or 0.0), p_think
+                )
             tool = str(getattr(progress, "current_tool", "") or "")
             arg = str(getattr(progress, "tool_arg", "") or "")
             thought = str(getattr(progress, "thought", "") or getattr(progress, "thinking", "") or "")
-            if thought:
+            # Only a Thinking event may replace the reasoning text. Token and
+            # tool progress also carry assistant text, and using it overwrote
+            # the full thought with the last partial sentence.
+            if thought and tool.strip().lower() in ("thinking", "processing"):
                 self.thinking = thought
             if tool.lower() == "thinking":
                 self.subagent_live_tool = "Thinking …"
@@ -2078,23 +2377,49 @@ class ToolBlock(Vertical):
             if hasattr(self, "bg_hint_widget"):
                 self.bg_hint_widget.styles.display = "none"
             self.result_data = agent
-            if agent.get("is_backgrounded") or agent.get("background"):
-                self.is_backgrounded = True
             st = str(agent.get("status", "completed")).lower()
+            if st != "running":
+                self.is_backgrounded = False
+            elif agent.get("is_backgrounded") or agent.get("background"):
+                self.is_backgrounded = True
             self.subagent_status = st
             self.subagent_goal = str(agent.get("goal", "") or self.subagent_goal)
             self.subagent_system = str(agent.get("system_prompt", "") or self.subagent_system)
+            think_val = str(agent.get("thinking", "") or "").strip()
+            if think_val:
+                self.thinking = think_val
             hist = agent.get("history") or []
             if hist:
                 self.subagent_history = list(hist)
+            raw_stream = agent.get("stream") or []
+            if raw_stream:
+                try:
+                    from ...agent.subagents.stream import SubagentStream
+                    self.subagent_stream = SubagentStream.from_list(raw_stream, str(self.subagent_id or ""))
+                except Exception:
+                    pass
             self.subagent_findings = list(agent.get("findings") or [])
             self.subagent_notes = list(agent.get("notes") or [])
             self.subagent_tool_count = int(agent.get("tool_count", 0) or 0)
             self.subagent_live_tool = ""
             self.subagent_events = list(agent.get("events") or [])
-            self.has_error = (st == "failed")
-
             summary = str(agent.get("summary", "")).strip()
+            summary_low = summary.lower()
+            self.has_error = bool(
+                st == "failed"
+                or agent.get("error")
+                or "unknown provider" in summary_low
+                or "subagent failed" in summary_low
+            )
+            if not str(self.subagent_goal or "").strip():
+                for msg in self.subagent_history:
+                    if msg.get("role") == "user":
+                        cand = str(msg.get("content") or "").strip()
+                        if cand and not cand.startswith("[tool:"):
+                            self.subagent_goal = cand[:500]
+                            break
+                if not self.subagent_goal:
+                    self.subagent_goal = summary[:500]
             if st in ("cancelled", "stopped"):
                 self.target = "cancelled"
                 self.subagent_live_tool = "Cancelled"
@@ -2115,12 +2440,24 @@ class ToolBlock(Vertical):
                 if started:
                     import time as _time
                     self.subagent_elapsed = max(0.0, _time.monotonic() - started)
+            # Thinking time keeps whatever the per-phase measurement left.
+            # It used to be max()'d with the whole run length, which made a
+            # finished Thinking header show the subagent's total runtime.
+            reported_think = float(agent.get("thinking_elapsed", 0.0) or 0.0)
+            if reported_think > 0:
+                self.subagent_thinking_elapsed = reported_think
 
             # No details body: a subagent marker never expands, so the chat
             # window is the only place the report, findings and notes appear.
             self._safe_update_details(Text(""))
             self.update_header()
             self.refresh(layout=True)
+            try:
+                card = next((a for a in self.ancestors if isinstance(a, AssistantTurnCard)), None)
+                if card is not None:
+                    card.maybe_finish_after_subagent()
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -2197,6 +2534,10 @@ class ToolBlock(Vertical):
     def finish(self, result: Dict[str, Any]) -> None:
         self.tool_running = False
         self._stop_spinner()
+        if isinstance(result, dict):
+            self.result_data = result
+            if (self.tool_name or "").lower().strip() in ("screenshot", "shots") and result.get("path"):
+                self.screenshot_path = str(result.get("path"))
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
         elapsed = time.time() - self.start_time
@@ -2404,14 +2745,39 @@ class ToolBlock(Vertical):
             else:
                 txt.append(f"  No symbols found for query: {self.target}\n", style="dim #8b949e")
             self._safe_update_details(txt)
-        elif self.tool_name == "screenshot":
+        elif self.tool_name in ("screenshot", "shots"):
             txt = Text(no_wrap=True)
-            if result.get("path"):
-                if "(" not in self.target:
-                    self.target = f"{self.target} ({(result.get('size_bytes', 0) // 1024)} KB)"
-                    self.update_header()
+            captures = [c for c in (result.get("captures") or []) if isinstance(c, dict) and c.get("path")]
+            show_tree = (len(captures) >= 2) or (self.tool_name == "shots" and len(captures) >= 1)
+            if show_tree:
+                self.screenshot_captures = captures
+                base_lbl = str(result.get("target") or self.target or self.tool_name).split(" (")[0].strip()
+                if len(base_lbl) > 38:
+                    base_lbl = base_lbl[:37] + "…"
+                cnt = len(captures)
+                self.target = f"{base_lbl} ({cnt} capture{'s' if cnt != 1 else ''})"
+                self.update_header()
+                self._render_screenshot_tree(force_single=(self.tool_name == "shots"))
+                txt.append(f"  {cnt} capture{'s' if cnt != 1 else ''} saved (click any row or header to open)\n", style="dim #8b949e")
+            elif result.get("path"):
+                self.screenshot_captures = []
+                base_lbl = str(result.get("target") or self.target or "screenshot").strip()
+                if len(base_lbl) > 38:
+                    base_lbl = base_lbl[:37] + "…"
+                sel_lbl = str(result.get("selector") or "").strip()
+                if sel_lbl and sel_lbl not in base_lbl:
+                    base_lbl = f"{base_lbl} · {sel_lbl}"
+                meta_parts = []
+                dev_lbl = str(result.get("device") or "").strip()
+                if dev_lbl:
+                    meta_parts.append(dev_lbl)
+                if result.get("full_page"):
+                    meta_parts.append("full")
+                meta_parts.append(f"{max(1, int(result.get('size_bytes', 0) or 0) // 1024)} KB")
+                self.target = f"{base_lbl} ({' · '.join(meta_parts)})"
+                self.update_header()
                 txt.append(f"  {result['path']}\n", style="#e6edf3")
-                txt.append("  (open the file to view; call <tool:vision> to analyze it)\n", style="dim #8b949e")
+                txt.append("  (click card header to open in Web Screenshot Viewer)\n", style="dim #8b949e")
             else:
                 txt.append(f"  Screenshot failed: {result.get('error', 'unknown')}\n", style="#f85149")
             self._safe_update_details(txt)
@@ -2688,6 +3054,52 @@ class ToolBlock(Vertical):
                     if app and hasattr(app, "notify"):
                         app.notify(f"Could not open subagent: {ex}", severity="error")
             return
+        if tl == "browser":
+            event.stop()
+            event.prevent_default()
+            try:
+                from ...browser import open_live_browser_viewer
+                url = open_live_browser_viewer()
+                app = getattr(self, "app", None)
+                if app and hasattr(app, "notify"):
+                    app.notify(f"Opened CMDAI Browser: {url}", title="Browser", timeout=2.5)
+            except Exception:
+                pass
+            return
+
+        if tl in ("screenshot", "shots"):
+            event.stop()
+            event.prevent_default()
+            if tl == "shots" and self.tool_running:
+                try:
+                    from ...browser import open_live_browser_viewer
+                    url = open_live_browser_viewer()
+                    app = getattr(self, "app", None)
+                    if app and hasattr(app, "notify"):
+                        app.notify(f"Opened Live Shots Viewer: {url}", title="Shots", timeout=2.5)
+                except Exception:
+                    pass
+                return
+            shot_p = getattr(self, "screenshot_path", "") or (
+                self.result_data.get("path", "") if isinstance(getattr(self, "result_data", None), dict) else ""
+            )
+            if shot_p and os.path.isfile(shot_p):
+                try:
+                    from ...core.screenshot_viewer import open_screenshot_in_web
+                    gal = list(getattr(self, "screenshot_captures", []) or [])
+                    url = open_screenshot_in_web(
+                        shot_p,
+                        title=str(gal[0].get("label") if gal else (self.target or "")),
+                        gallery=gal or None,
+                        index=0,
+                    )
+                    app = getattr(self, "app", None)
+                    if app and hasattr(app, "notify"):
+                        toast_t = "Shots" if tl == "shots" else "Screenshot"
+                        app.notify(f"Opened Screenshot: {url}", title=toast_t, timeout=2.5)
+                except Exception:
+                    pass
+            return
 
         # Clicking the background shortcut hint sends non-subagent tasks to background
         if getattr(event, "widget", None) == getattr(self, "bg_hint_widget", None):
@@ -2700,18 +3112,6 @@ class ToolBlock(Vertical):
         if tl in ("summarizing", "summarize", "compact", "context_compact") or self.tool_running:
             self.set_expanded(not self.is_expanded)
             return
-        if self.tool_name == "screenshot" and self.result_data and self.result_data.get("path"):
-            import os as _os
-            import subprocess as _sp
-            p = self.result_data["path"]
-            try:
-                if _os.name == "nt":
-                    _os.startfile(p)
-                else:
-                    _sp.Popen(["xdg-open", p])
-                return
-            except Exception:
-                pass
         w = getattr(event, "widget", None)
         if w is not None:
             if w == self.details_widget:

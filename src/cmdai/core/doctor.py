@@ -92,10 +92,27 @@ def run_doctor() -> int:
 
     def_prov = str(cfg.get("default_provider", "local_gguf") or "local_gguf")
     def_mod = str(cfg.get("default_model", "") or "(not set)")
-    dyn_limit = get_dynamic_context_limit(def_mod, def_prov)
+    def_mod_disp = def_mod
+    eff_prov, eff_mod = def_prov, def_mod
+    if def_prov == "orchestrator":
+        preset = settings.get_orchestrator_preset(def_mod)
+        if preset:
+            p_name = str(preset.get("name") or "Orchestrator").strip()
+            p_mod_full = str(preset.get("planner_model") or "").strip()
+            c_mod_full = str(preset.get("coder_model") or "").strip()
+            p_short = p_mod_full.split("/")[-1]
+            c_short = c_mod_full.split("/")[-1]
+            if len(p_short) > 22:
+                p_short = p_short[:21] + "…"
+            if len(c_short) > 22:
+                c_short = c_short[:21] + "…"
+            def_mod_disp = f"{p_name} ({p_short} → {c_short})"
+            eff_prov = str(preset.get("planner_provider") or def_prov)
+            eff_mod = p_mod_full or def_mod
+    dyn_limit = get_dynamic_context_limit(eff_mod, eff_prov)
 
     _line("·", "\x1b[36m", "Default Provider", def_prov)
-    _line("·", "\x1b[36m", "Default Model", f"{def_mod} \x1b[90m(L_ctx: {dyn_limit:,} tokens)\x1b[0m")
+    _line("·", "\x1b[36m", "Default Model", f"{def_mod_disp} \x1b[90m(L_ctx: {dyn_limit:,} tokens)\x1b[0m")
     _line("·", "\x1b[36m", "GGUF Runtime", f"loader={active_loader}  flash_attn={'ON' if flash_attn else 'OFF'}  kv={kv_type}")
     _line("·", "\x1b[36m", "API Keyring", "ON (Windows Credential Manager)" if use_kr else "\x1b[90mOFF (config.json / env)\x1b[0m")
 
@@ -149,8 +166,8 @@ def run_doctor() -> int:
         print(f"  \x1b[90m○\x1b[0m  {pname:<28} {status}")
 
     # ── 4. Workspace / Sessions Summary ──────────────────────────────────────
-    app_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sessions_dir = os.path.join(app_root, "app", "sessions")
+    base_dir = getattr(settings, "base_dir", "") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    sessions_dir = os.path.join(base_dir, "app", "sessions")
     sess_count = 0
     if os.path.exists(sessions_dir):
         sess_count = sum(1 for f in os.listdir(sessions_dir) if f.endswith(".json"))

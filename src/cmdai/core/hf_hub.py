@@ -175,19 +175,32 @@ def get_curated_repos(query: str = "") -> List[Dict[str, Any]]:
     return out
 
 
+_HF_SEARCH_CACHE: Dict[Tuple[str, int, str], Tuple[float, List[Dict[str, Any]]]] = {}
+_HF_SEARCH_TTL_SEC = 300.0
+
+
 def search_hf_models(
     query: str = "",
-    limit: int = 20,
+    limit: int = 10,
     timeout: float = 12.0,
+    sort: str = "trendingScore",
 ) -> List[Dict[str, Any]]:
-    """Search Hugging Face Hub for GGUF repositories."""
+    """Search Hugging Face Hub for GGUF repositories with a 5-minute TTL cache."""
+    clean_q = (query or "").strip()
+    lim = max(1, min(int(limit), 50))
+    sort_key = sort or ("downloads" if clean_q else "trendingScore")
+    cache_key = (clean_q.lower(), lim, sort_key)
+    cached = _HF_SEARCH_CACHE.get(cache_key)
+    if cached and (time.time() - cached[0]) < _HF_SEARCH_TTL_SEC:
+        return [dict(item) for item in cached[1]]
+
     params: Dict[str, Any] = {
         "filter": "gguf",
-        "sort": "downloads",
+        "sort": sort_key,
         "direction": -1,
-        "limit": max(1, min(int(limit), 50)),
+        "limit": lim,
+        "expand[]": ["trendingScore", "likes", "gguf"],
     }
-    clean_q = (query or "").strip()
     if clean_q:
         params["search"] = clean_q
 
@@ -209,6 +222,16 @@ def search_hf_models(
         repo_id = str(entry.get("id") or entry.get("modelId") or "").strip()
         if not repo_id:
             continue
+        gguf_meta = entry.get("gguf") if isinstance(entry.get("gguf"), dict) else {}
+        total_bytes = int(gguf_meta.get("totalFileSize") or 0)
+        total_params = int(gguf_meta.get("total") or 0)
+        if total_bytes > 0:
+            size_mb = max(1, int(round(total_bytes / (1024 * 1024))))
+        elif total_params > 0:
+            # Estimate typical Q4_K_M weight size (~0.55 bytes per param) in MB
+            size_mb = max(1, int(round((total_params * 0.55) / (1024 * 1024))))
+        else:
+            size_mb = 0
         results.append(
             {
                 "repo_id": repo_id,
@@ -216,10 +239,17 @@ def search_hf_models(
                 "description": "",
                 "downloads": int(entry.get("downloads") or 0),
                 "likes": int(entry.get("likes") or 0),
+                "trending_score": int(entry.get("trendingScore") or 0),
+                "size_mb": size_mb,
                 "last_modified": str(entry.get("lastModified") or ""),
                 "curated": False,
             }
         )
+    if sort_key == "downloads":
+        results.sort(key=lambda r: int(r.get("downloads") or 0), reverse=True)
+    else:
+        results.sort(key=lambda r: (int(r.get("trending_score") or 0), int(r.get("likes") or 0)), reverse=True)
+    _HF_SEARCH_CACHE[cache_key] = (time.time(), [dict(item) for item in results])
     return results
 
 
@@ -379,6 +409,8 @@ def download_gguf_model(
     dest_dir: Optional[str] = None,
     on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     is_cancelled: Optional[Callable[[], bool]] = None,
+    on_response: Optional[Callable[[Any], None]] = None,
+    remove_partial_on_cancel: bool = True,
     timeout: float = 30.0,
 ) -> str:
     """Download a GGUF file from Hugging Face Hub with HTTP Range resume support."""
@@ -390,71 +422,92 @@ def download_gguf_model(
     part_path = dest_path + ".part"
     url = f"{HF_API_BASE}/{repo_id.strip('/')}/resolve/main/{rfilename.lstrip('/')}"
 
+    if is_cancelled and is_cancelled():
+        raise InterruptedError("Download cancelled by user.")
+
     existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
     headers: Dict[str, str] = {"User-Agent": HF_USER_AGENT}
     if existing > 0:
         headers["Range"] = f"bytes={existing}-"
 
-    with requests.get(
-        url,
-        headers=headers,
-        stream=True,
-        allow_redirects=True,
-        timeout=timeout,
-    ) as resp:
-        if resp.status_code == 416 and existing > 0:
-            os.replace(part_path, dest_path)
-            return dest_path
-
-        resp.raise_for_status()
-        resuming = resp.status_code == 206 and existing > 0
-        downloaded = existing if resuming else 0
-        mode = "ab" if resuming else "wb"
-
-        content_len = int(resp.headers.get("Content-Length") or 0)
-        total_bytes = (existing + content_len) if (resuming and content_len > 0) else content_len
-        if total_bytes <= 0 and "Content-Range" in resp.headers:
-            cr = resp.headers["Content-Range"]
-            if "/" in cr:
+    try:
+        with requests.get(
+            url,
+            headers=headers,
+            stream=True,
+            allow_redirects=True,
+            timeout=timeout,
+        ) as resp:
+            if on_response:
                 try:
-                    total_bytes = int(cr.rsplit("/", 1)[1])
+                    on_response(resp)
                 except Exception:
                     pass
+            if is_cancelled and is_cancelled():
+                raise InterruptedError("Download cancelled by user.")
 
-        started_at = time.monotonic()
-        last_emit = 0.0
-        session_bytes = 0
+            if resp.status_code == 416 and existing > 0:
+                os.replace(part_path, dest_path)
+                return dest_path
 
-        with open(part_path, mode) as out_f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if is_cancelled and is_cancelled():
-                    raise InterruptedError("Download cancelled by user.")
-                if not chunk:
-                    continue
-                out_f.write(chunk)
-                chunk_len = len(chunk)
-                downloaded += chunk_len
-                session_bytes += chunk_len
+            resp.raise_for_status()
+            resuming = resp.status_code == 206 and existing > 0
+            downloaded = existing if resuming else 0
+            mode = "ab" if resuming else "wb"
 
-                now = time.monotonic()
-                if on_progress and (now - last_emit >= 0.15 or (total_bytes > 0 and downloaded >= total_bytes)):
-                    elapsed = max(0.05, now - started_at)
-                    speed = session_bytes / elapsed
-                    pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
-                    eta = ((total_bytes - downloaded) / speed) if (total_bytes > 0 and speed > 1.0) else 0.0
-                    on_progress(
-                        {
-                            "repo_id": repo_id,
-                            "filename": local_name,
-                            "dest_path": dest_path,
-                            "downloaded_bytes": downloaded,
-                            "total_bytes": total_bytes,
-                            "percent": min(100.0, pct),
-                            "speed_bps": speed,
-                            "eta_sec": eta,
-                        }
-                    )
-                    last_emit = now
+            content_len = int(resp.headers.get("Content-Length") or 0)
+            total_bytes = (existing + content_len) if (resuming and content_len > 0) else content_len
+            if total_bytes <= 0 and "Content-Range" in resp.headers:
+                cr = resp.headers["Content-Range"]
+                if "/" in cr:
+                    try:
+                        total_bytes = int(cr.rsplit("/", 1)[1])
+                    except Exception:
+                        pass
+
+            started_at = time.monotonic()
+            last_emit = 0.0
+            session_bytes = 0
+
+            with open(part_path, mode) as out_f:
+                for chunk in resp.iter_content(chunk_size=1024 * 64):
+                    if is_cancelled and is_cancelled():
+                        raise InterruptedError("Download cancelled by user.")
+                    if not chunk:
+                        continue
+                    out_f.write(chunk)
+                    chunk_len = len(chunk)
+                    downloaded += chunk_len
+                    session_bytes += chunk_len
+
+                    now = time.monotonic()
+                    if on_progress and (now - last_emit >= 0.15 or (total_bytes > 0 and downloaded >= total_bytes)):
+                        elapsed = max(0.05, now - started_at)
+                        speed = session_bytes / elapsed
+                        pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                        eta = ((total_bytes - downloaded) / speed) if (total_bytes > 0 and speed > 1.0) else 0.0
+                        on_progress(
+                            {
+                                "repo_id": repo_id,
+                                "filename": local_name,
+                                "dest_path": dest_path,
+                                "downloaded_bytes": downloaded,
+                                "total_bytes": total_bytes,
+                                "percent": min(100.0, pct),
+                                "speed_bps": speed,
+                                "eta_sec": eta,
+                            }
+                        )
+                        last_emit = now
+    except Exception as exc:
+        if (isinstance(exc, InterruptedError)) or (is_cancelled and is_cancelled()):
+            if remove_partial_on_cancel and os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
+            raise InterruptedError("Download cancelled by user.") from exc
+        raise
 
     os.replace(part_path, dest_path)
     if on_progress:

@@ -1,4 +1,4 @@
-"""Plugin discovery and lifecycle for CMDAI CODE (.cmdai/plugins & ~/.cmdai/plugins)."""
+"""Plugin discovery and lifecycle for CMDAI CODE (.cmdaicode/plugins & ~/.cmdaicode/plugins)."""
 
 from __future__ import annotations
 
@@ -19,14 +19,20 @@ def get_plugins_dirs(
     workdir: str = ".",
     global_plugins_dir: Optional[str] = None,
 ) -> List[tuple[str, Path]]:
-    """Return (scope, directory) pairs for global and project plugin roots."""
+    """Return (scope, directory) pairs for global and project plugin roots (with legacy fallback)."""
     if global_plugins_dir:
-        g_dir = Path(global_plugins_dir)
+        g_dirs = [Path(global_plugins_dir)]
     else:
         env_g = os.environ.get("CMDAI_GLOBAL_PLUGINS_DIR", "").strip()
-        g_dir = Path(env_g) if env_g else (Path.home() / ".cmdai" / "plugins")
-    p_dir = Path(workdir or ".") / ".cmdai" / "plugins"
-    return [("global", g_dir), ("project", p_dir)]
+        if env_g:
+            g_dirs = [Path(env_g)]
+        else:
+            g_dirs = [Path.home() / ".cmdai" / "plugins", Path.home() / ".cmdaicode" / "plugins"]
+    wd = Path(workdir or ".")
+    pairs: List[tuple[str, Path]] = [("global", gd) for gd in g_dirs]
+    pairs.append(("project", wd / ".cmdai" / "plugins"))
+    pairs.append(("project", wd / ".cmdaicode" / "plugins"))
+    return pairs
 
 
 def _read_json_dict(path: Path) -> Dict[str, Any]:
@@ -52,7 +58,11 @@ def _load_disabled_from_settings() -> Set[str]:
     return set()
 
 
-def set_plugin_enabled(plugin_id: str, enabled: bool) -> bool:
+def set_plugin_enabled(
+    plugin_id: str,
+    enabled: bool,
+    base_dir: Optional[str] = None,
+) -> bool:
     """Persist enabled/disabled state of `plugin_id` in SettingsManager."""
     pid = (plugin_id or "").strip().lower()
     if not pid:
@@ -60,7 +70,7 @@ def set_plugin_enabled(plugin_id: str, enabled: bool) -> bool:
     try:
         from .settings import SettingsManager
 
-        sm = SettingsManager()
+        sm = SettingsManager(base_dir)
         raw = sm.config.get("disabled_plugins", [])
         disabled = {str(x).strip().lower() for x in (raw if isinstance(raw, list) else []) if str(x).strip()}
         if enabled:
@@ -68,7 +78,7 @@ def set_plugin_enabled(plugin_id: str, enabled: bool) -> bool:
         else:
             disabled.add(pid)
         sm.config["disabled_plugins"] = sorted(disabled)
-        sm.save()
+        sm.save_config()
         return True
     except Exception:
         return False
@@ -236,7 +246,12 @@ def create_sample_plugin(
     """Scaffold a sample plugin with manifest, command, and rule."""
     slug = _safe_plugin_slug(name)
     dirs = dict(get_plugins_dirs(workdir, global_plugins_dir=global_plugins_dir))
-    root = dirs.get("global" if scope == "global" else "project", Path(workdir or ".") / ".cmdai" / "plugins")
+    if global_plugins_dir or os.environ.get("CMDAI_GLOBAL_PLUGINS_DIR", "").strip():
+        g_root = dirs.get("global", Path.home() / ".cmdaicode" / "plugins")
+    else:
+        g_root = Path.home() / ".cmdaicode" / "plugins"
+    p_root = Path(workdir or ".") / ".cmdaicode" / "plugins"
+    root = g_root if scope == "global" else p_root
     plugin_dir = root / slug
     (plugin_dir / "commands").mkdir(parents=True, exist_ok=True)
     (plugin_dir / "rules").mkdir(parents=True, exist_ok=True)
@@ -261,11 +276,11 @@ def create_sample_plugin(
 
 
 def delete_plugin(plugin_path: str) -> bool:
-    """Safely delete a plugin directory inside `.cmdai/plugins`."""
+    """Safely delete a plugin directory inside `.cmdaicode/plugins` (or legacy `.cmdai/plugins`)."""
     p = Path(plugin_path)
     if not p.is_dir():
         return False
-    if p.parent.name != "plugins" or p.parent.parent.name != ".cmdai":
+    if p.parent.name != "plugins" or p.parent.parent.name not in (".cmdaicode", ".cmdai"):
         return False
     shutil.rmtree(p, ignore_errors=False)
     return True
