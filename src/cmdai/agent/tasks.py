@@ -227,6 +227,13 @@ class BackgroundTaskManager:
             self.subagents[sid]["current_tool"] = tool
             self.subagents[sid]["tool_target"] = target
 
+    def update_subagent_stream(self, sid: str, stream: Any) -> None:
+        if sid in self.subagents:
+            self.subagents[sid]["stream"] = stream
+
+    def get_subagent_stream(self, sid: str) -> Any:
+        return (self.subagents.get(sid) or {}).get("stream")
+
     def finish_subagent(self, sid: str, status: str = "finished", result: Any = None) -> None:
         if sid in self.subagents:
             self.subagents[sid]["status"] = status

@@ -66,8 +66,8 @@ class ModeSelectModal(ModalScreen[Optional[str]]):
                 ol.add_option(Option(t, id=mode_id))
             yield ol
             with Horizontal(id="modal-footer"):
-                yield Static("[dim]Enter select  •  Shift+Tab cycle[/dim]", id="modal-footer-left")
-                yield Static("[dim]Esc close[/dim]", id="modal-footer-right")
+                yield Static("[#8b949e]Shift+Tab[/] [#6e7681]Cycle mode[/]", id="modal-footer-left")
+                yield Static("", id="modal-footer-right")
 
     def on_mount(self) -> None:
         ol = self.query_one("#mode-list", OptionList)

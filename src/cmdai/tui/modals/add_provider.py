@@ -43,7 +43,7 @@ class AddProviderModal(ModalScreen[Optional[str]]):
             yield Input(placeholder="e.g. llama-3.3-70b-versatile", id="prov-model")
 
             with Horizontal(id="modal-footer"):
-                yield Static("enter on last field: Add Provider  ·  ctrl+s: Save  ·  esc: Cancel")
+                yield Static("[#8b949e]Ctrl+S[/] [#6e7681]Save[/]")
 
     def on_mount(self) -> None:
         self.query_one("#prov-name", Input).focus()

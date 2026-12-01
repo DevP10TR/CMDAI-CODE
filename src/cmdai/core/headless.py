@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ..agent.runner import AgentRunner, _strip_xml_tool_calls_clean, get_agent_system_prompt
 from ..agent.tool_specs import get_native_tool_schemas
 from ..agent.tools import AgentContext
-from .providers import stream_chat_completion
+from .agent_loop import append_tool_turn_messages, call_model_step, execute_tool_batch
 from .sessions import SessionManager, clean_title_from_prompt
 from .settings import get_settings
 
@@ -83,51 +83,40 @@ def run_headless(
     final_text = ""
     error_msg: Optional[str] = None
 
-    def _call_llm(msgs: List[Dict[str, str]]) -> Tuple[str, str]:
-        if completion_fn is not None:
-            return completion_fn(prov, mod, msgs)
-        if prov == "local_gguf":
-            from .engine import SimpleGGUFLoader
-            loader = SimpleGGUFLoader(settings.get_models_dir())
-            return loader.stream_chat(
-                messages=msgs,
-                temperature=gen_params.get("temperature", 0.3),
-                max_tokens=gen_params.get("max_tokens", 4096),
-                model_filename=mod,
-            )
-        return stream_chat_completion(
-            provider_id=prov,
-            model_id=mod,
-            messages=msgs,
-            api_key=api_key,
-            generation_params=gen_params,
-            tools=native_tools,
-        )
-
     try:
         for _turn in range(max_turns):
-            resp_text, _thinking = _call_llm(messages)
+            resp_text, _thinking, step_usage = call_model_step(
+                prov,
+                mod,
+                messages,
+                api_key=api_key,
+                gen_params=gen_params,
+                native_tools=native_tools,
+                completion_fn=completion_fn,
+            )
             tool_calls = runner.parse_xml_tool_calls(resp_text)
             clean_text = _strip_xml_tool_calls_clean(resp_text).strip()
             if clean_text:
                 final_text = clean_text
-            messages.append({"role": "assistant", "content": resp_text})
 
             if not tool_calls:
+                messages.append({"role": "assistant", "content": resp_text})
                 break
 
-            tool_results_parts: List[str] = []
-            for t_name, t_args in tool_calls:
-                res = runner.execute_tool(t_name, t_args, ctx=ctx, ask=False, notify=False)
+            tool_results = execute_tool_batch(runner, tool_calls, ctx=ctx, ask=False)
+            for t_name, t_args, res in tool_results:
                 executed_tools.append({
                     "tool": t_name,
                     "args": t_args,
                     "ok": bool(res.get("ok", True)) if isinstance(res, dict) else True,
                 })
-                res_json = json.dumps(res, ensure_ascii=False) if isinstance(res, dict) else str(res)
-                tool_results_parts.append(f'<tool_result name="{t_name}">\n{res_json}\n</tool_result>')
-
-            messages.append({"role": "user", "content": "\n\n".join(tool_results_parts)})
+            append_tool_turn_messages(
+                messages,
+                resp_text,
+                step_usage.get("native_tool_calls"),
+                tool_results,
+                strip_fn=_strip_xml_tool_calls_clean,
+            )
 
         sm.save_session(
             session_id=session_id,

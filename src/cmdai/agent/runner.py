@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,6 +26,7 @@ from .tools import (
     tool_read,
     tool_scratch,
     tool_screenshot,
+    tool_shots,
     tool_search,
     tool_vision,
     tool_web,
@@ -74,7 +76,7 @@ def _parse_json_body(body: str, tool_name: str) -> Dict[str, Any]:
     if not text:
         return {}
     try:
-        data = json.loads(text)
+        data = json.loads(text, strict=False)
     except Exception as exc:
         return {"__json_error__": f"Arguments for {tool_name} are not valid JSON: {exc}"}
     if not isinstance(data, dict):
@@ -133,6 +135,17 @@ def _strip_xml_tool_calls_clean(text: str) -> str:
     clean = re.sub(r'<(?:tool:\w+|tool_call|function_call)[\s\S]*?(?:/>|</(?:tool:)?\w+>|</tool_call>|</function_call>)', '', text, flags=re.IGNORECASE)
     clean = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean, flags=re.IGNORECASE)
     clean = re.sub(r'<(?:tool:\w+|tool_call|function_call)[^>]*$', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'<\|tool_call>[\s\S]*?(?:<tool_call\|>|$)', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'<\|?tool_response>[\s\S]*?(?:<tool_response\|>|$)', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'</?\|?(?:tool_call|tool_response)\|?>', '', clean, flags=re.IGNORECASE)
+    if "<channel|>" in clean:
+        after_ch = clean.rsplit("<channel|>", 1)[-1]
+        if after_ch.strip():
+            clean = after_ch
+        else:
+            clean = clean.replace("<channel|>", "")
+    clean = re.sub(r'<\|?channel\|?>(?:thought\b)?', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'</?(?:think|thought)>', '', clean, flags=re.IGNORECASE)
     return clean
 
 
@@ -235,6 +248,7 @@ class AgentRunner:
         self.on_tool_start = on_tool_start
         self.on_tool_finish = on_tool_finish
         self.on_todo_updated = on_todo_updated
+        self.on_shot_captured: Optional[Callable[[Dict[str, Any]], None]] = None
         self.ask_handler = ask_handler
         self.mcp = mcp_client
         self.permissions = getattr(ctx, "permissions", None)
@@ -804,6 +818,12 @@ class AgentRunner:
             elif t_name == "subagent":
                 if not a_dict.get("goal") and not a_dict.get("task") and b_text:
                     a_dict["goal"] = b_text
+            elif t_name == "exit_plan_mode":
+                if b_text and not a_dict.get("plan") and not a_dict.get("content") and not a_dict.get("text"):
+                    a_dict["plan"] = b_text
+            elif t_name == "enter_plan_mode":
+                if b_text and not a_dict.get("summary") and not a_dict.get("content") and not a_dict.get("text"):
+                    a_dict["summary"] = b_text
 
         _NORM_NAMES = {
             "create_file": "write", "write_file": "write", "write_to_file": "write", "save_file": "write",
@@ -817,6 +837,42 @@ class AgentRunner:
         }
 
         raw_matches = []
+
+        # Gemma 4 native syntax: <|tool_call>call:name{...}<tool_call|>
+        gemma4_native_pattern = re.compile(
+            r'<\|tool_call>call:(\w+)\s*(\{[\s\S]*?\})\s*<tool_call\|>',
+            re.DOTALL | re.IGNORECASE,
+        )
+        _gemma4_kv_re = re.compile(
+            r'([A-Za-z_][A-Za-z0-9_]*)\s*:\s*<\|"\|>([\s\S]*?)<\|"\|>',
+            re.DOTALL,
+        )
+        for match in gemma4_native_pattern.finditer(text):
+            if _inside_inline_code(match.start()):
+                continue
+            tool_name = _NORM_NAMES.get(match.group(1).lower(), match.group(1).lower())
+            raw_obj = match.group(2).strip()
+            attrs: Dict[str, str] = {}
+            # First extract `<|"|>...<|"|>` fields directly so raw newlines & unescaped quotes in HTML/JS/CSS never break JSON!
+            if '<|"|>' in raw_obj:
+                for kv_m in _gemma4_kv_re.finditer(raw_obj):
+                    attrs[kv_m.group(1)] = kv_m.group(2)
+                # Also pick up simple non-string scalar fields (booleans/numbers) if present
+                stripped_obj = _gemma4_kv_re.sub("", raw_obj)
+                for sc_m in re.finditer(r'([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(true|false|\d+(?:\.\d+)?)', stripped_obj, re.IGNORECASE):
+                    if sc_m.group(1) not in attrs:
+                        attrs[sc_m.group(1)] = sc_m.group(2)
+            if not attrs:
+                norm_obj = raw_obj.replace('<|"|>', '"')
+                norm_obj = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:', r'\1"\2":', norm_obj)
+                try:
+                    parsed_obj = json.loads(norm_obj, strict=False)
+                    if isinstance(parsed_obj, dict):
+                        attrs = {str(k): ("" if v is None else str(v)) for k, v in parsed_obj.items()}
+                except Exception:
+                    attrs = _parse_json_body(norm_obj, tool_name)
+            _normalize_attrs(tool_name, attrs, "")
+            raw_matches.append((match.start(), match.end(), tool_name, attrs))
 
         gemma_pattern = re.compile(
             r'<\|tool_call>call:(\w+)(?:\s+([^>]*?))?(?:\s*/>|>(.*?)</\|tool_call>)',
@@ -1095,6 +1151,25 @@ class AgentRunner:
                 agent's chat as extra markers next to the subagent marker.
         """
         name = tool_name.lower().strip()
+        try:
+            from ..core.settings import get_settings
+            _dis = {str(t).strip().lower() for t in (get_settings().config.get("disabled_tools") or []) if str(t).strip()}
+        except Exception:
+            _dis = set()
+        _alias_to_doc = {
+            "shell": "command", "bash": "command", "terminal": "command", "sh": "command", "cmd": "command", "run_command": "command",
+            "web": "fetch", "web_fetch": "fetch", "web_search": "fetch",
+            "scratch": "todo",
+            "multi_edit": "edit",
+            "code_search": "search",
+        }
+        canonical_tool = _alias_to_doc.get(name, name)
+        if name in _dis or canonical_tool in _dis:
+            return {
+                "success": False,
+                "error": f"Tool '{canonical_tool}' is disabled by user in /tools.",
+            }
+
         # Without this every tool that takes a context (ls, read, write, glob,
         # search...) got None and died on "NoneType has no attribute
         # resolve_path". The subagent window showed it twice in a row.
@@ -1140,6 +1215,41 @@ class AgentRunner:
                 "success": False,
                 "error": f"Permission denied: execution of tool '{name}' is forbidden by permissions configuration.",
             }
+
+        # Normalize tool family for lifecycle hooks (`PreToolUse` / `PostToolUse`)
+        if name in ("multi_edit", "multiedit"):
+            _hook_tool = "multi_edit"
+        elif name in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command"):
+            _hook_tool = "command"
+        else:
+            _hook_tool = name
+
+        _hook_args = dict(args or {})
+        if _hook_tool in ("write", "edit", "multi_edit") and not _hook_args.get("path"):
+            _hook_args["path"] = (
+                args.get("file") or args.get("targetfile") or args.get("target_file")
+                or args.get("filepath") or args.get("file_path") or args.get("filename")
+                or args.get("file_name") or args.get("dest") or args.get("target") or ""
+            )
+        elif _hook_tool == "command" and not _hook_args.get("cmd"):
+            _hook_args["cmd"] = args.get("command") or args.get("command_line") or ""
+
+        if _hook_tool in ("write", "edit", "multi_edit", "command"):
+            try:
+                from ..core.custom_extensions import run_pre_tool_hooks
+                pre_res = run_pre_tool_hooks(getattr(ctx, "workdir", self.workdir), _hook_tool, _hook_args)
+                if pre_res.get("blocked"):
+                    reason = str(pre_res.get("reason") or f"Blocked by PreToolUse hook on '{_hook_tool}'.")
+                    tgt_lbl = str(_hook_args.get("cmd") or _hook_args.get("path") or _hook_tool)
+                    err_res = {"success": False, "error": f"Blocked by PreToolUse hook: {reason}", "blocked_by_hook": True}
+                    if notify and self.on_tool_start:
+                        self.on_tool_start(_hook_tool, tgt_lbl)
+                    if notify and self.on_tool_finish:
+                        self.on_tool_finish(_hook_tool, tgt_lbl, err_res)
+                    return err_res
+            except Exception:
+                pass
+
         should_ask = (perm_decision == "ask")
         if should_ask and self.ask_handler and ask:
             target = args.get("path") or args.get("cmd") or name
@@ -1307,6 +1417,14 @@ class AgentRunner:
                 if notify and self.on_tool_start:
                     self.on_tool_start("multi_edit", path)
                 res = tool_multi_edit(ctx, path, raw_edits if isinstance(raw_edits, list) else [])
+                if isinstance(res, dict) and res.get("success", True):
+                    try:
+                        from ..core.custom_extensions import run_post_tool_hooks
+                        hook_res = run_post_tool_hooks(getattr(ctx, "workdir", self.workdir), "multi_edit", _hook_args)
+                        if hook_res:
+                            res["hook_results"] = hook_res
+                    except Exception:
+                        pass
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("multi_edit", path, res)
                 return res
@@ -1453,6 +1571,14 @@ class AgentRunner:
                     background=is_bg,
                     detach_check=lambda: self.detach_requested,
                 )
+                if isinstance(res, dict) and res.get("success", True):
+                    try:
+                        from ..core.custom_extensions import run_post_tool_hooks
+                        hook_res = run_post_tool_hooks(getattr(ctx, "workdir", self.workdir), "command", _hook_args)
+                        if hook_res:
+                            res["hook_results"] = hook_res
+                    except Exception:
+                        pass
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("command", cmd, res)
                 return res
@@ -1501,6 +1627,48 @@ class AgentRunner:
                 res = tool_web(ctx, target)
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("web", target, res)
+                return res
+
+            elif name == "browser":
+                from .tools import tool_browser
+                task_arg = str(args.get("task") or args.get("goal") or "").strip()
+                url_arg = str(args.get("url") or args.get("path") or args.get("file") or "").strip()
+                port_raw = args.get("port")
+                port_arg = int(port_raw) if port_raw not in (None, "") and str(port_raw).strip().isdigit() else None
+                device_arg = str(args.get("device") or args.get("viewport") or "desktop").strip().lower()
+                action = str(args.get("action") or ("run" if (task_arg or url_arg) else "snapshot")).strip()
+                if action == "open" and task_arg:
+                    action = "run"
+                sel_arg = str(args.get("selector") or "").strip()
+                txt_arg = str(args.get("text") or "")
+                dir_arg = str(args.get("direction") or "down").strip()
+                submit_arg = str(args.get("submit", "")).strip().lower() in ("true", "1", "yes")
+                idx_raw = args.get("index")
+                idx_arg = int(idx_raw) if idx_raw not in (None, "") and str(idx_raw).isdigit() else None
+                x_raw, y_raw = args.get("x"), args.get("y")
+                x_arg = int(float(x_raw)) if x_raw not in (None, "") else None
+                y_arg = int(float(y_raw)) if y_raw not in (None, "") else None
+                target_lbl = url_arg or f"{action} {sel_arg or (f'#{idx_arg}' if idx_arg else '')}".strip()
+                if notify and self.on_tool_start:
+                    self.on_tool_start("browser", target_lbl)
+                res = tool_browser(
+                    ctx,
+                    action=action,
+                    url=url_arg,
+                    task=task_arg,
+                    port=port_arg,
+                    device=device_arg,
+                    selector=sel_arg,
+                    index=idx_arg,
+                    text=txt_arg,
+                    direction=dir_arg,
+                    submit=submit_arg,
+                    x=x_arg,
+                    y=y_arg,
+                )
+                done_lbl = f"{url_arg} ({res.get('steps_count', 0)} steps)" if res.get("steps_count") else target_lbl
+                if notify and self.on_tool_finish:
+                    self.on_tool_finish("browser", done_lbl, res)
                 return res
 
             elif name in ("scratch", "todo", "tasks"):
@@ -1603,23 +1771,77 @@ class AgentRunner:
                 return res
 
             elif name == "screenshot":
-                if not (self.vision_capable and self.vision_capable()):
-                    err_res = {
-                        "success": False,
-                        "error": "The active model does not support vision or image analysis. Screenshot tool is disabled.",
-                        "note": "Switch to a vision-capable multimodal model (e.g. Gemini, GPT-4o, Claude) to capture and inspect screenshots.",
-                    }
-                    if notify and self.on_tool_start:
-                        self.on_tool_start("screenshot", str(args.get("target", "")))
-                    if notify and self.on_tool_finish:
-                        self.on_tool_finish("screenshot", str(args.get("target", "")), err_res)
-                    return err_res
-                target = args.get("target", "active_window")
+                target = str(args.get("target") or args.get("url") or args.get("path") or "auto").strip()
+                sel_arg = str(args.get("selector") or "").strip()
+                dev_arg = str(args.get("device") or "").strip()
+                click_arg = str(args.get("click") or "").strip()
+                fp_raw = args.get("full_page", False)
+                full_page_arg = fp_raw if isinstance(fp_raw, bool) else str(fp_raw).strip().lower() in ("1", "true", "yes")
+                lbl_parts = [target]
+                if sel_arg:
+                    lbl_parts.append(sel_arg)
+                if dev_arg:
+                    lbl_parts.append(dev_arg)
+                lbl_shot = " · ".join(p for p in lbl_parts if p) or "auto"
                 if notify and self.on_tool_start:
-                    self.on_tool_start("screenshot", target)
-                res = tool_screenshot(ctx, target)
+                    self.on_tool_start("screenshot", lbl_shot)
+                res = tool_screenshot(
+                    ctx,
+                    target,
+                    selector=sel_arg,
+                    device=dev_arg,
+                    full_page=full_page_arg,
+                    click=click_arg,
+                )
+                if res.get("success") and not (self.vision_capable and self.vision_capable()):
+                    res["note"] = "Screenshot captured and saved for the user to view in Web Screenshot Viewer (active model is text-only; do not call vision)."
+                res_lbl = str(res.get("target") or lbl_shot).strip()
                 if notify and self.on_tool_finish:
-                    self.on_tool_finish("screenshot", target, res)
+                    self.on_tool_finish("screenshot", res_lbl, res)
+                return res
+
+            elif name == "shots":
+                url_arg = str(args.get("url") or args.get("target") or args.get("path") or "auto").strip()
+                task_arg = str(args.get("task") or args.get("goal") or "").strip()
+                dev_arg = str(args.get("device") or "").strip()
+                mc_raw = args.get("max_captures") or args.get("max_pages") or 8
+                try:
+                    max_cap = max(1, min(12, int(mc_raw))) if mc_raw not in (None, "") else 8
+                except Exception:
+                    max_cap = 8
+                raw_shots = args.get("shots")
+                shots_arg = None
+                if isinstance(raw_shots, str) and raw_shots.strip().startswith("["):
+                    try:
+                        import json as _json_shots
+                        parsed_s = _json_shots.loads(raw_shots)
+                        if isinstance(parsed_s, list):
+                            raw_shots = parsed_s
+                    except Exception:
+                        raw_shots = None
+                if isinstance(raw_shots, list):
+                    shots_arg = [s for s in raw_shots if isinstance(s, dict)] or None
+
+                lbl_shots = url_arg[:37] + "…" if len(url_arg) > 38 else url_arg
+                if shots_arg:
+                    lbl_shots = f"{lbl_shots} ({len(shots_arg)} captures)"
+                if notify and self.on_tool_start:
+                    self.on_tool_start("shots", lbl_shots)
+                res = tool_shots(
+                    ctx,
+                    url=url_arg,
+                    task=task_arg,
+                    device=dev_arg,
+                    max_captures=max_cap,
+                    shots=shots_arg,
+                    on_capture=(self.on_shot_captured if notify else None),
+                )
+                if res.get("success") and not (self.vision_capable and self.vision_capable()):
+                    res["note"] = "Screenshots captured and saved for the user to view in Web Screenshot Viewer (active model is text-only; do not call vision)."
+                raw_res_lbl = str(res.get("target") or url_arg or "shots").strip()
+                res_lbl = raw_res_lbl[:37] + "…" if len(raw_res_lbl) > 38 else raw_res_lbl
+                if notify and self.on_tool_finish:
+                    self.on_tool_finish("shots", res_lbl, res)
                 return res
 
             elif name == "vision":
@@ -1691,9 +1913,9 @@ class AgentRunner:
             display_name = tool_name or name
             target_str = str(args.get("path") or args.get("prompt") or args.get("cmd") or args.get("target") or args.get("url") or "")
             has_vis = bool(self.vision_capable and self.vision_capable())
-            allowed_tools = "read, write, edit, ls, glob, search, command, web, todo, ask, subagent, mcp, memory"
+            allowed_tools = "read, write, edit, ls, glob, search, command, web, todo, ask, subagent, mcp, memory, screenshot, shots"
             if has_vis:
-                allowed_tools += ", screenshot, vision"
+                allowed_tools += ", vision"
             err_res = {
                 "success": False,
                 "error": f"Tool '{display_name}' does not exist and cannot be executed.",
@@ -1719,7 +1941,7 @@ class AgentRunner:
         on_progress: Optional[Callable[[Any], None]] = None,
         is_local: Optional[bool] = None,
         model_call: Optional[Callable[[List[Dict[str, Any]]], str]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Run a batch of <tool:subagent ... /> calls.
 
@@ -1746,6 +1968,38 @@ class AgentRunner:
             goal = raw["goal"]
             system = raw["system"]
             call_workdir = (raw.get("workdir") or self.workdir)
+            wt_path = ""
+            wt_branch = ""
+            wt_name = ""
+            wt_flag = raw.get("worktree")
+            # Like Claude Code's isolation: worktree: every subagent runs in its
+            # own temporary branch by default. A caller can still opt out with
+            # worktree=false (for a non-git workspace or a truly read-only run).
+            if wt_flag is None:
+                use_wt = True
+            else:
+                use_wt = str(wt_flag).strip().lower() not in ("false", "0", "no", "off")
+            if use_wt:
+                try:
+                    from ..core.worktree import create_worktree
+                    wt_res = create_worktree(self.workdir, role or "subagent")
+                    if wt_res.get("ok") and wt_res.get("path"):
+                        call_workdir = str(wt_res["path"])
+                        wt_path = call_workdir
+                        wt_branch = str(wt_res.get("branch") or "")
+                        wt_name = str(wt_res.get("name") or "")
+                except Exception:
+                    pass
+            task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", "")}
+            try:
+                from .subagents.stream import SubagentStream
+                task_ctx["stream"] = SubagentStream(str(raw.get("_sid") or ""))
+            except Exception:
+                pass
+            if wt_path:
+                task_ctx["worktree_path"] = wt_path
+                task_ctx["worktree_branch"] = wt_branch
+                task_ctx["worktree_name"] = wt_name
             task = SubagentTask(
                 role=role,
                 goal=goal,
@@ -1754,7 +2008,7 @@ class AgentRunner:
                 # defaults to a 4-item read-only list, and run_subagent only
                 # falls back to SUBAGENT_AVAILABLE_TOOLS when tools is empty.
                 tools=list(SUBAGENT_AVAILABLE_TOOLS),
-                context={"workdir": call_workdir, "subagent_id": raw.get("_sid", "")},
+                context=task_ctx,
             )
             tasks.append(task)
 
@@ -1817,9 +2071,6 @@ class AgentRunner:
             provider = getattr(self, "provider_id", "local_gguf") or "local_gguf"
             is_local = provider in ("local_gguf", "local", "llama_cpp", "ollama")
 
-        if is_local and (max_turns is None or max_turns > 6):
-            max_turns = 6
-
         results = orch.execute_tasks(
             tasks,
             on_progress=on_progress,
@@ -1857,7 +2108,13 @@ class AgentRunner:
                            + str(r.summary or "").strip())
             else:
                 summary = r.summary
-            agents.append({
+            summary_low = str(summary or "").lower()
+            if any(
+                marker in summary_low
+                for marker in ("subagent failed", "unknown provider", "no coder model", "provider error")
+            ):
+                status = "failed"
+            agent_entry: Dict[str, Any] = {
                 "role": r.role,
                 "goal": getattr(task, "goal", "") if task else "",
                 "status": status,
@@ -1868,15 +2125,72 @@ class AgentRunner:
                 "error": "" if status == "completed" else summary,
                 "history": history,
                 "events": list(r.events or []),
+                "thinking": str(getattr(r, "thinking", "") or ""),
                 "elapsed": float(r.elapsed or 0.0),
+                "stream": (
+                    getattr(
+                        (getattr(task, "context", {}) or {}).get("stream")
+                        if isinstance(getattr(task, "context", None), dict) else None,
+                        "to_list",
+                        lambda: [],
+                    )()
+                ),
                 "tools_all_failed": all_failed,
                 "system_prompt": r.system_prompt,
                 "tokens": int(r.tokens_in or 0) + int(r.tokens_out or 0),
-            })
+            }
+            t_ctx = getattr(task, "context", None) if task else None
+            if isinstance(t_ctx, dict) and t_ctx.get("worktree_path"):
+                agent_entry["worktree_path"] = str(t_ctx["worktree_path"])
+                agent_entry["worktree_branch"] = str(t_ctx.get("worktree_branch") or "")
+            agents.append(agent_entry)
+
+        # Claude-style cleanup: a subagent worktree with no changes is removed
+        # at once; one with work stays until the user reviews/merges it.
+        for task in tasks:
+            t_ctx = getattr(task, "context", None)
+            if not isinstance(t_ctx, dict) or not t_ctx.get("worktree_path"):
+                continue
+            wt_path = str(t_ctx.get("worktree_path") or "")
+            wt_name = str(t_ctx.get("worktree_name") or "")
+            try:
+                st = subprocess.run(
+                    ["git", "-C", wt_path, "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                clean = st.returncode == 0 and not (st.stdout or "").strip()
+                if clean:
+                    # A subagent may have committed instead of leaving a dirty
+                    # tree. A commit must keep the branch for review.
+                    base_rev = subprocess.run(
+                        ["git", "-C", self.workdir, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, timeout=10,
+                    ).stdout.strip()
+                    wt_rev = subprocess.run(
+                        ["git", "-C", wt_path, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, timeout=10,
+                    ).stdout.strip()
+                    clean = bool(base_rev and wt_rev and base_rev == wt_rev)
+            except Exception:
+                clean = False
+            if clean:
+                try:
+                    from ..core.worktree import remove_worktree
+                    remove_worktree(self.workdir, wt_name or wt_path, force=True, delete_branch=True)
+                except Exception:
+                    pass
+                for entry in agents:
+                    if entry.get("worktree_path") == wt_path:
+                        entry.pop("worktree_path", None)
+                        entry.pop("worktree_branch", None)
 
         total_tools = sum(a["tool_count"] for a in agents)
         total_notes = sum(len(a["notes"]) for a in agents)
         failed_n = sum(1 for a in agents if a["status"] == "failed")
+        wt_entries = [
+            {"role": a["role"], "path": a["worktree_path"], "branch": a.get("worktree_branch", "")}
+            for a in agents if a.get("worktree_path")
+        ]
         out: Dict[str, Any] = {
             "success": failed_n < len(agents),
             "subagents": agents,
@@ -1885,6 +2199,10 @@ class AgentRunner:
             "notes": [f"{a['role']}: {n}" for a in agents for n in a["notes"]],
             "is_local": bool(is_local),
         }
+        if wt_entries:
+            out["worktrees"] = wt_entries
+            out["worktree_path"] = wt_entries[0]["path"]
+            out["worktree_branch"] = wt_entries[0]["branch"]
         if failed_n:
             # Only set the key when it carries a message. format_tool_result_for_llm
             # treats the mere presence of "error" as a tool failure.
@@ -1944,6 +2262,12 @@ class AgentRunner:
         except Exception:
             pass
 
+        clean = re.sub(
+            r'<\|tool_call>call:\w+\s*\{[\s\S]*?\}\s*<tool_call\|>',
+            '',
+            clean,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
         clean = re.sub(
             r'<\|tool_call>call:\w+(?:\s+[^>]*?)?(?:\s*/>|>(.*?)</\|tool_call>)',
             '',
@@ -2055,6 +2379,30 @@ class AgentRunner:
                     lines.append(f"Stdout:\n{res['stdout']}")
                 if res.get("stderr"):
                     lines.append(f"Stderr:\n{res['stderr']}")
+        elif name == "browser":
+            if res.get("summary"):
+                lines.append(f"Browser Agent Report ({res.get('steps_count', 0)} steps on {res.get('url', '')}):")
+                lines.append(str(res["summary"]))
+                if res.get("steps"):
+                    lines.append("Steps performed: " + " -> ".join(str(s) for s in res["steps"][:12]))
+            elif res.get("url"):
+                lines.append(f"Browser URL: {res.get('url')} | Title: {res.get('title', '')}")
+            if res.get("clicked"):
+                c = res["clicked"]
+                lines.append(f"Clicked: {c.get('label', '')} at ({c.get('x')}, {c.get('y')})")
+            if res.get("typed"):
+                lines.append(f"Typed: {res.get('typed')}")
+            if res.get("elements"):
+                lines.append("Interactive elements:")
+                for el in res["elements"][:25]:
+                    lines.append(f"  [{el.get('index')}] <{el.get('tag')}{el.get('id', '')}> {el.get('text', '')}")
+            errs = res.get("console_errors") or res.get("logs") or []
+            if errs:
+                lines.append("Browser console:")
+                for e in errs[:12]:
+                    lines.append(f"  [{e.get('level', 'log')}] {e.get('text', '')}")
+            if res.get("path"):
+                lines.append(f"Screenshot saved: {res.get('path')}")
         elif name == "web":
             results = res.get("results", [])
             if results:
@@ -2106,10 +2454,28 @@ class AgentRunner:
                 lines.append(diff_txt if diff_txt.strip() else "(no diff)")
             else:
                 lines.append(f"git_diff failed: {res.get('error', 'unknown')}")
-        elif name == "screenshot":
-            if res.get("path"):
+        elif name in ("screenshot", "shots"):
+            captures = res.get("captures") or []
+            has_vis = bool(self.vision_capable and self.vision_capable())
+            if res.get("summary"):
+                lines.append(f"Summary: {res['summary']}")
+            if len(captures) > 1 or (name == "shots" and captures):
+                lines.append(f"Captured {len(captures)} screenshots for {res.get('target', 'target')}:")
+                for cap in captures:
+                    c_lbl = cap.get("label") or cap.get("target") or "capture"
+                    c_dims = f"{cap.get('width', 0)}x{cap.get('height', 0)}" if cap.get("width") and cap.get("height") else ""
+                    c_meta = ", ".join(p for p in (cap.get("device"), c_dims, f"{cap.get('size_bytes', 0)} bytes") if p)
+                    lines.append(f"- {c_lbl}: {cap.get('path')} ({c_meta})")
+                if has_vis:
+                    lines.append("To analyze any screenshot visually, call <tool:vision ... /> with its image_path.")
+                else:
+                    lines.append("Saved for the user to view in Web Screenshot Viewer.")
+            elif res.get("path"):
                 lines.append(f"Screenshot saved: {res['path']} ({res.get('size_bytes', 0)} bytes)")
-                lines.append("To analyze it, call <tool:vision ... /> with this image_path.")
+                if has_vis:
+                    lines.append("To analyze it, call <tool:vision ... /> with this image_path.")
+                else:
+                    lines.append("Saved for the user to view in Web Screenshot Viewer.")
             else:
                 lines.append(f"Screenshot failed: {res.get('error', 'unknown')}")
         elif name == "vision":
@@ -2274,9 +2640,10 @@ def _full_tools_block(vision: bool) -> str:
         "13. Spawn Subagent: <tool:subagent name=\"Role\" system=\"instructions for the subagent\">the task it must do</tool:subagent> (optional attribute background=\"true\" to run in background)\n"
         "14. Persistent Memory: <tool:memory action=\"add|list|remove|clear\" scope=\"project|global\" content=\"concise fact\" /> (saves cross-session facts/preferences)\n"
         "15. Git Status / Diff (read-only): <tool:git_status /> and <tool:git_diff path=\"optional_file\" staged=\"false\" />\n"
+        "16. Screenshot (1 image): <tool:screenshot target=\"https://...\" /> (loads any https:// URL, local HTML, selector/click crop, or OS window like 'VS Code'/'screen')\n"
+        "17. Shots (autonomous Screenshot Subagent — like browser, but captures & saves PNGs): <tool:shots url=\"https://...\" task=\"which pages/views/states to visit and capture\" />\n"
         + (
-            "15. Screenshot: <tool:screenshot target=\"active_window\" /> (captures an OS window title or 'active_window'/'desktop' to PNG; never pass a file path like index.html — open it in a browser window first)\n"
-            "16. Vision: <tool:vision image_path=\"path.png\" question=\"what to check\" /> (attaches the image to your next request)\n"
+            "18. Vision: <tool:vision image_path=\"path.png\" question=\"what to check\" /> (attaches the image to your next request)\n"
             if vision else ""
         )
     )
@@ -2291,15 +2658,25 @@ _FULL_DIRECTIVES_BLOCK = (
     "- BACKGROUND EXECUTION (`background=\"true\"`): Only when the user explicitly asks to run a command or subagent in the background, add `background=\"true\"` to `<tool:command cmd=\"...\" background=\"true\" />` or `<tool:subagent name=\"...\" background=\"true\">...</tool:subagent>`.\n"
     "- SUBAGENT CONTRACT: `name` is the short role shown in the UI (e.g. \"Code Reviewer\"). `system` is the prompt you generate for it, so spell out what it must and must not do. The element body is the task itself, and it is the only text the user sees under TASK. Subagents can use every tool you have except spawning more subagents. They cannot ask the user anything, so never give them a task that needs a decision.\n"
     "- AGENT NOTES: a subagent works in its own context. It cannot spawn more subagents and cannot ask the user anything. What reaches you is its final report, plus any notes it chose to send with <tool:agent_note text=\"...\" />, all arriving when the batch finishes. Treat that report as the subagent's answer, synthesize its findings clearly for the user in your own words, and if files were modified, verify with <tool:bugs />.\n"
+    "- SCREENSHOTS: Use `screenshot` for 1 capture or `shots` for multiple views/subpages/interactive captures (both load any `https://` URL or local HTML directly—never use `browser` for screenshots).\n"
     "- Be fast, direct, and proactive: execute the necessary reads, edits, writes, and commands to complete the user request.\n"
     "- Always verify your work with `<tool:bugs />` or `<tool:command>` to ensure zero errors.\n"
 )
 
 
-def load_project_instructions(workdir: str = ".") -> str:
+def _estimate_rule_tokens(text: str) -> int:
+    """Approximate token count (~4 chars/token) for rule budgeting."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return 0
+    return max(1, len(cleaned) // 4)
+
+
+def load_project_instructions(workdir: str = ".", active_paths: Optional[List[str]] = None) -> str:
     """Read project rules (AGENTS.md/CLAUDE.md), cross-session memory, and enabled plugin rules."""
     import os
     sections: List[str] = []
+
     if workdir and os.path.isdir(workdir):
         candidates = ["AGENTS.md", "agents.md", ".agents.md", "CLAUDE.md", ".cursorrules"]
         for fname in candidates:
@@ -2329,10 +2706,45 @@ def load_project_instructions(workdir: str = ".") -> str:
             sections.append(f"\n\n### ENABLED PLUGIN RULES:\n{plug_block}\n")
     except Exception:
         pass
+    try:
+        from ..core.rules import format_conditional_rules_prompt
+
+        cond_block = format_conditional_rules_prompt(workdir or ".", active_paths=active_paths)
+        if cond_block:
+            sections.append(cond_block)
+    except Exception:
+        pass
     return "".join(sections)
 
 
-def get_agent_system_prompt(workdir: str = ".", mode: str = "auto", vision: bool = False) -> str:
+def inspect_project_rules(workdir: str = ".") -> Dict[str, Any]:
+    """Return metadata, content, and token count for the project's AGENTS.md."""
+    abs_work = os.path.abspath(workdir or ".")
+    agents_path = os.path.join(abs_work, "AGENTS.md")
+    exists = os.path.isfile(agents_path)
+    content = ""
+    if exists:
+        try:
+            with open(agents_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except Exception:
+            content = ""
+    return {
+        "workdir": abs_work,
+        "path": agents_path,
+        "exists": exists,
+        "content": content,
+        "chars": len(content),
+        "tokens": _estimate_rule_tokens(content),
+    }
+
+
+def get_agent_system_prompt(
+    workdir: str = ".",
+    mode: str = "auto",
+    vision: bool = False,
+    active_paths: Optional[List[str]] = None,
+) -> str:
     import os
     abs_work = os.path.abspath(workdir)
     mode_clean = (mode or "auto").strip().lower()
@@ -2380,7 +2792,7 @@ def get_agent_system_prompt(workdir: str = ".", mode: str = "auto", vision: bool
         tools_block = _full_tools_block(vision)
         directives_block = _FULL_DIRECTIVES_BLOCK
 
-    project_rules = load_project_instructions(workdir)
+    project_rules = load_project_instructions(workdir, active_paths=active_paths)
     repo_map_section = ""
     try:
         from ..indexer.repo_map import build_repo_map
@@ -2389,10 +2801,29 @@ def get_agent_system_prompt(workdir: str = ".", mode: str = "auto", vision: bool
             repo_map_section = f"\n\n### REPOSITORY AST MAP (STATIC OVERVIEW)\n```text\n{rmap}\n```"
     except Exception:
         repo_map_section = ""
+    browser_section = ""
+    try:
+        from ..core.settings import get_settings
+        if bool((get_settings().config.get("browser") or {}).get("enabled", False)):
+            browser_section = (
+                "\n\n### AUTONOMOUS BROWSER SUBAGENT (ENABLED — SEPARATE CONTEXT)\n"
+                "- Whenever the user asks you to open, preview, test, click through, or visually inspect a web page/app (for screenshots use `screenshot` or `shots`, NOT `browser`), make ONE SINGLE call:\n"
+                "  `<tool:browser url=\"src/index.html\" task=\"Detailed goal of everything to click, test, and inspect\" />`\n"
+                "- **Static frontend apps (index.html / src/index.html with NO backend/server):** NEVER say you cannot run the app because there is no server code! "
+                "Just pass the local file path directly (e.g. `url=\"src/index.html\"` or `url=\"index.html\"`) — `browser` automatically starts a built-in local HTTP server on a random free port (or on `port=\"1010\"` / `url=\"http://127.0.0.1:1010\"` if the user requested a specific port).\n"
+                "- **Mobile view:** ONLY pass `device=\"mobile\"` (390×844 smartphone with touch) when the user asks for mobile/phone view; omit `device` completely for normal PC/desktop view.\n"
+                "- This launches an isolated Browser Subagent with its own context and unlimited steps (it stops via `browser_stop` when done). "
+                "All live thinking appears next to the virtual cursor, keeping the main chat completely clean.\n"
+                "- Do NOT narrate individual clicks in the main chat — invoke `<tool:browser ... />` ONCE and present the final report.\n"
+            )
+    except Exception:
+        browser_section = ""
+
     return (
         f"\n\n### AUTONOMOUS CODE AGENT ({mode_clean.upper()} MODE) IN WORKSPACE: `{abs_work}`\n"
         f"{mode_section}\n\n"
         f"{tools_block}"
+        f"{browser_section}"
         f"{directives_block}"
         f"{project_rules}"
         f"{repo_map_section}"

@@ -125,24 +125,13 @@ class CommandsMixin:
 
         if prompt.startswith("/"):
             self._hide_hints()
-            cmd = prompt.split(maxsplit=1)[0].lower()
-            modal_cmds = (
-                "/models", "/installmodels", "/pull", "/hf", "/voicemodel", "/system", "/sessions", "/stats", "/modelinfo",
-                "/settings", "/new", "/params", "/help", "/loader",
-                "/exit", "/tools", "/status",
-                "/diff", "/commit", "/todo", "/bg",
-                "/ctx", "/add", "/mode", "/thinking",
-                "/cd", "/changelog", "/update", "/updatesettings", "/mcp",
-                "/custom", "/plugins", "/memory", "/map"
-            )
-            if cmd in modal_cmds:
-                pass
-            elif not self.in_chat_mode:
-                self._switch_to_chat()
             if self._dispatch_command(prompt):
                 return
 
         if self.is_generating:
+            self._hide_hints()
+            self._get_prompt_queue().append(prompt)
+            self._refresh_queue_bar()
             return
 
         self._hide_hints()
@@ -209,10 +198,12 @@ class CommandsMixin:
             "/thinking": self._cmd_thinking,
             "/new": self._cmd_new,
             "/branch": self._cmd_branch,
+            "/worktree": self._cmd_worktree,
             "/git": self._cmd_git,
             "/commit": self._cmd_commit,
             "/revert": self._cmd_revert,
             "/diff": self._cmd_diff,
+            "/verify": self._cmd_verify,
             "/editor": self._cmd_editor,
             "/todo": self._cmd_plan,
             "/plan": self._cmd_plan,
@@ -229,13 +220,21 @@ class CommandsMixin:
             "/tools": self._cmd_tools,
             "/status": self._cmd_status,
             "/sessions": self._cmd_sessions,
-            "/system": self._cmd_system,
+            "/tunnel": self._cmd_tunnel,
+            "/tunel": self._cmd_tunnel,
+            "/share": self._cmd_share,
+            "/unshare": self._cmd_unshare,
+            "/live": self._cmd_live,
+            "/spectate": self._cmd_live,
+            "/browser": self._cmd_browser,
             "/params": self._cmd_params,
             "/settings": self._cmd_settings,
             "/summarize": self._cmd_summarize,
             "/ctx": self._cmd_context,
             "/map": self._cmd_map,
             "/stats": self._cmd_stats,
+            "/usage": self._cmd_usage,
+            "/activity": self._cmd_usage,
             "/changelog": self._cmd_releases,
             "/update": self._cmd_update,
             "/updatesettings": self._cmd_update_settings,
@@ -243,6 +242,8 @@ class CommandsMixin:
             "/custom": self._cmd_custom,
             "/plugins": self._cmd_plugins,
             "/memory": self._cmd_memory,
+            "/rules": self._cmd_rules,
+            "/agents": self._cmd_rules,
             "/loader": self._cmd_loader,
             "/exit": self._cmd_quit,
         }
@@ -269,6 +270,101 @@ class CommandsMixin:
     def _cmd_memory(self, arg: str = "") -> None:
         from ..modals.memory import MemoryModal
         self.push_screen(MemoryModal(self.workdir))
+
+    def _cmd_verify(self, arg: str = "") -> None:
+        from ..modals.verify import VerifyModal
+        self.push_screen(VerifyModal(self.workdir, initial_command=arg), self._on_verify_modal_closed)
+
+    def _on_verify_modal_closed(self, result: Any) -> None:
+        if not (isinstance(result, dict) and result.get("action") == "fix"):
+            return
+        cmd = str(result.get("command") or "")
+        if cmd == "__syntax_scan__":
+            cmd = "built-in syntax scan"
+        out = str(result.get("output") or "")
+        tail = "\n".join(out.splitlines()[-80:])
+        prompt = (
+            f"The verification command `{cmd}` failed (exit {result.get('returncode', 1)}).\n"
+            f"Fix the root cause in the code, then re-run `{cmd}` to confirm it passes.\n\n"
+            f"Error output (last lines):\n```\n{tail}\n```"
+        )
+        self._handle_submit(prompt, from_hero=(not self.in_chat_mode))
+
+    def _cmd_rules(self, arg: str = "") -> None:
+        from ..modals.rules import RulesModal
+        self.push_screen(RulesModal(self.workdir))
+
+    def _cmd_worktree(self, arg: str = "") -> None:
+        from ...core.worktree import (
+            _common_repo_root,
+            create_worktree,
+            list_worktrees,
+            merge_worktree,
+            remove_worktree,
+        )
+
+        raw = (arg or "").strip()
+        parts = raw.split(maxsplit=1)
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if sub in ("list", "ls", ""):
+            wts = list_worktrees(self.workdir)
+            if not wts:
+                self.notify("No git worktrees found (not a git repo or no worktrees).", title="Worktree", severity="warning", timeout=4.0)
+                return
+            lines = []
+            cur_norm = os.path.abspath(self.workdir)
+            for wt in wts:
+                tag = "[CMDAI] " if wt.get("managed") else ("[MAIN] " if wt.get("is_main") else "")
+                cur = " (active)" if os.path.abspath(wt["path"]) == cur_norm else ""
+                lines.append(f"{tag}{wt['branch']} -> {wt['path']}{cur}")
+            self.notify("\n".join(lines) + "\n\nUsage: /worktree create [name] | merge <name> | remove <name>", title="Git Worktrees", timeout=7.0)
+            return
+
+        if sub in ("create", "new", "add"):
+            res = create_worktree(self.workdir, rest or "session")
+            if not res.get("ok"):
+                self.notify(str(res.get("error") or "Failed to create worktree"), title="Worktree", severity="error", timeout=4.5)
+                return
+            self._cmd_cd(res["path"])
+            self.notify(f"Switched into isolated worktree:\nBranch: {res['branch']}\nPath: {res['path']}", title="Worktree Ready", timeout=5.0)
+            return
+
+        if sub == "merge":
+            if not rest:
+                self.notify("Usage: /worktree merge <name-or-branch>", title="Worktree", severity="warning", timeout=3.5)
+                return
+            repo_root = _common_repo_root(self.workdir)
+            base_dir = str(repo_root) if repo_root else self.workdir
+            if repo_root and os.path.abspath(self.workdir) != str(repo_root):
+                self._cmd_cd(str(repo_root))
+            res = merge_worktree(base_dir, rest)
+            if not res.get("ok"):
+                self.notify(str(res.get("error") or "Merge failed"), title="Worktree Merge Error", severity="error", timeout=6.0)
+                return
+            note = f"Merged {res['merged_branch']} -> {res['into_branch']}"
+            if res.get("cleaned_up"):
+                note += " (worktree removed)"
+            self.notify(note, title="Worktree Merged", timeout=5.0)
+            return
+
+        if sub in ("remove", "rm", "delete"):
+            if not rest:
+                self.notify("Usage: /worktree remove <name-or-branch>", title="Worktree", severity="warning", timeout=3.5)
+                return
+            repo_root = _common_repo_root(self.workdir)
+            base_dir = str(repo_root) if repo_root else self.workdir
+            if repo_root and os.path.abspath(self.workdir) != str(repo_root):
+                self._cmd_cd(str(repo_root))
+            res = remove_worktree(base_dir, rest)
+            if not res.get("ok"):
+                self.notify(str(res.get("error") or "Failed to remove worktree"), title="Worktree", severity="error", timeout=4.5)
+                return
+            self.notify(f"Removed worktree: {res['removed_path']}", title="Worktree Removed", timeout=4.0)
+            return
+
+        self.notify("Usage: /worktree [list | create [name] | merge <name> | remove <name>]", title="Worktree", severity="warning", timeout=4.0)
 
     def _cmd_map(self, arg: str = "") -> None:
         target = os.path.join(self.workdir, arg.strip()) if arg.strip() else self.workdir
@@ -324,7 +420,9 @@ class CommandsMixin:
         levels = cycle_order(cap.levels) if (cap and cap.thinking) else []
         if not levels:
             self.notify(
-                f"{self.current_model_id} does not reason", severity="warning", timeout=3.0
+                f"{self._display_model_name(self.current_model_id, self.current_provider)} does not reason",
+                severity="warning",
+                timeout=3.0,
             )
             return
 
@@ -335,7 +433,7 @@ class CommandsMixin:
                     self._cmd_thinking(level)
 
             self.push_screen(
-                ThinkingModal(self.thinking_level, self.current_model_id,
+                ThinkingModal(self.thinking_level, self._display_model_name(self.current_model_id, self.current_provider),
                               self.current_provider, cap=cap),
                 on_picked,
             )
@@ -356,13 +454,6 @@ class CommandsMixin:
     def _on_help_command(self, cmd: Optional[str]) -> None:
         if not cmd:
             return
-        modal_cmds = ("/models", "/installmodels", "/pull", "/hf", "/voicemodel", "/system", "/sessions", "/stats", "/modelinfo",
-                      "/new", "/params", "/help", "/loader", "/settings",
-                      "/tools", "/status", "/diff", "/commit",
-                      "/todo", "/bg", "/ctx", "/add", "/mode", "/thinking",
-                      "/changelog", "/update", "/updatesettings", "/mcp", "/custom", "/plugins", "/memory", "/exit")
-        if not self.in_chat_mode and cmd not in modal_cmds:
-            self._switch_to_chat()
         self._dispatch_command(cmd)
 
 
@@ -479,15 +570,355 @@ class CommandsMixin:
 
 
     def _cmd_sessions(self, arg: str = "") -> None:
+        if getattr(self, "messages", None) or getattr(self, "_transcript", None):
+            try:
+                self._save_current_session()
+            except Exception:
+                pass
+        self.push_screen(SessionsModal(workdir=self.workdir), self._on_session_selected)
+
+    def _cmd_tunnel(self, arg: str = "") -> None:
+        from ...core.tunnel import find_cloudflared
+        from ..modals.share_modal import CloudflaredInstallModal
+
+        sub = (arg or "").strip().lower()
+        if sub in ("stop", "off", "close"):
+            proc = getattr(self, "_tunnel_proc", None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            self._tunnel_proc = None
+            if self.http_server is not None:
+                self.http_server.revoke_remote()
+            self.notify("Remote tunnel disconnected and token revoked.", title="Tunnel", timeout=3.0)
+            return
+
+        if not find_cloudflared():
+            def _after_install(installed: bool) -> None:
+                if installed:
+                    self._launch_tunnel_now()
+
+            self.push_screen(CloudflaredInstallModal(feature_name="/tunnel"), _after_install)
+            return
+
+        self._launch_tunnel_now()
+
+    def _launch_tunnel_now(self) -> None:
+        from ...core.tunnel import launch_tunnel_terminal
+
+        if self.http_server is None:
+            port = self.settings.config.get("server", {}).get("port", 8080)
+            self.http_server = BackgroundHTTPServer(port=port, app_ref=self)
+        if not self.http_server.is_running:
+            self.http_server.start()
+
+        # Terminate previous tunnel window if still open
+        old = getattr(self, "_tunnel_proc", None)
+        if old is not None and old.poll() is None:
+            try:
+                old.terminate()
+            except Exception:
+                pass
+
+        token, pin = self.http_server.enable_remote()
+        try:
+            self._tunnel_proc = launch_tunnel_terminal(
+                mode="tunnel",
+                backend_port=self.http_server.port,
+                token=token,
+                pin=pin,
+                title=getattr(self, "session_title", "") or self.current_session_id,
+                session_id=self.current_session_id,
+            )
+            self.notify(
+                f"Remote Rust Web UI tunnel opened in a new terminal (PIN: {pin}). Close that terminal or run /tunnel stop to disconnect.",
+                title="Remote Tunnel",
+                timeout=6.0,
+            )
+        except Exception as exc:
+            self.notify(f"Failed to launch tunnel terminal: {exc}", title="Tunnel Error", severity="error", timeout=4.0)
+
+    def _cmd_live(self, arg: str = "") -> None:
+        from ...core.tunnel import find_cloudflared
+        from ..modals.share_modal import CloudflaredInstallModal
+
+        sub = (arg or "").strip().lower()
+        if sub in ("stop", "off", "close"):
+            proc = getattr(self, "_live_proc", None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            self._live_proc = None
+            if self.http_server is not None:
+                self.http_server.revoke_spectate()
+            self.notify("Live spectate stream stopped and token revoked.", title="Live Spectate", timeout=3.0)
+            return
+
+        if not find_cloudflared():
+            def _after_install(installed: bool) -> None:
+                if installed:
+                    self._launch_live_now()
+
+            self.push_screen(CloudflaredInstallModal(feature_name="/live"), _after_install)
+            return
+
+        self._launch_live_now()
+
+    def _launch_live_now(self) -> None:
+        from ...core.tunnel import launch_tunnel_terminal
+
+        if self.http_server is None:
+            port = self.settings.config.get("server", {}).get("port", 8080)
+            self.http_server = BackgroundHTTPServer(port=port, app_ref=self)
+        if not self.http_server.is_running:
+            self.http_server.start()
+
+        old = getattr(self, "_live_proc", None)
+        if old is not None and old.poll() is None:
+            try:
+                old.terminate()
+            except Exception:
+                pass
+
+        token = self.http_server.enable_spectate()
+        try:
+            self._live_proc = launch_tunnel_terminal(
+                mode="live",
+                backend_port=self.http_server.port,
+                token=token,
+                title=getattr(self, "session_title", "") or self.current_session_id,
+                session_id=self.current_session_id,
+            )
+            self.notify(
+                "Live Read-Only Spectate tunnel opened in a new terminal (auto-copied URL + QR). Close that window or run /live stop to disconnect.",
+                title="Live Spectate",
+                timeout=6.0,
+            )
+        except Exception as exc:
+            self.notify(f"Failed to launch live spectate terminal: {exc}", title="Live Spectate Error", severity="error", timeout=4.0)
+
+    def _cmd_share(self, arg: str = "") -> None:
+        from ...core.exporter import summarize_session_counts
+        from ...core.sessions import clean_title_from_prompt
+        from ..modals.share_modal import ShareSessionModal
+
         try:
             self._save_current_session()
         except Exception:
             pass
-        self.push_screen(SessionsModal(workdir=self.workdir), self._on_session_selected)
 
+        cur_title = getattr(self, "session_title", "") or "Current Session"
+        if cur_title in ("", "New session") and self.messages:
+            for m in self.messages:
+                if m.get("role") == "user" and m.get("content"):
+                    cur_title = clean_title_from_prompt(str(m["content"])) or "Current Session"
+                    break
 
-    def _cmd_system(self, arg: str = "") -> None:
-        self.push_screen(SystemPromptModal(), self._on_prompt_selected)
+        cur_counts = summarize_session_counts(self.messages)
+        entries: List[Dict[str, Any]] = []
+        if self.messages:
+            entries.append({
+                "id": self.current_session_id,
+                "title": cur_title,
+                "is_current": True,
+                "msg_count": len(self.messages),
+                "turn_count": cur_counts["turns"],
+                "tool_count": cur_counts["tools"],
+                "updated_rel": "now",
+                "dir_name": os.path.basename(self.workdir.rstrip("\\/")) or "",
+                "is_current_dir": True,
+                "model": self.current_model_id,
+            })
+        seen = {self.current_session_id} if self.messages else set()
+        try:
+            saved = self.session_manager.list_sessions(current_dir=self.workdir) or []
+            for s in saved[:60]:
+                sid = str(s.get("id") or "")
+                if not sid or sid in seen:
+                    continue
+                seen.add(sid)
+                turn_count = None
+                tool_count = None
+                try:
+                    loaded_s = self.session_manager.load_session(sid) or {}
+                    raw_m = loaded_s.get("messages") or []
+                    if not raw_m:
+                        continue
+                    c_info = summarize_session_counts(raw_m)
+                    turn_count = c_info["turns"]
+                    tool_count = c_info["tools"]
+                except Exception:
+                    pass
+                entries.append({
+                    "id": sid,
+                    "title": s.get("title") or sid,
+                    "is_current": False,
+                    "msg_count": int(s.get("msg_count") or s.get("message_count") or 0),
+                    "turn_count": turn_count,
+                    "tool_count": tool_count,
+                    "updated_rel": s.get("relative_time") or "",
+                    "updated_at": s.get("updated_ts") or s.get("last_written_ts"),
+                    "dir_name": s.get("dir_name") or "",
+                    "is_current_dir": bool(s.get("is_current_dir", True)),
+                    "model": s.get("model_id") or s.get("model") or self.current_model_id,
+                })
+        except Exception:
+            pass
+        if not entries:
+            entries.append({
+                "id": self.current_session_id,
+                "title": cur_title,
+                "is_current": True,
+                "msg_count": 0,
+                "turn_count": 0,
+                "tool_count": 0,
+                "updated_rel": "now",
+                "dir_name": os.path.basename(self.workdir.rstrip("\\/")) or "",
+                "is_current_dir": True,
+                "model": self.current_model_id,
+            })
+
+        self.push_screen(
+            ShareSessionModal(sessions=entries, current_session_id=self.current_session_id),
+            self._on_share_session_chosen,
+        )
+
+    def _on_share_session_chosen(self, chosen: Optional[Dict[str, Any]]) -> None:
+        if not chosen:
+            return
+        from ...core.tunnel import find_cloudflared
+        from ..modals.share_modal import CloudflaredInstallModal
+
+        if not find_cloudflared():
+            def _after_install(installed: bool) -> None:
+                if installed:
+                    self._launch_share_for_session(chosen)
+
+            self.push_screen(CloudflaredInstallModal(feature_name="/share"), _after_install)
+            return
+
+        self._launch_share_for_session(chosen)
+
+    def _launch_share_for_session(self, chosen: Dict[str, Any]) -> None:
+        from ...core.exporter import render_session_html
+        from ...core.tunnel import launch_tunnel_terminal, write_temp_share_html
+
+        sid = str(chosen.get("id") or self.current_session_id)
+        title = str(chosen.get("title") or sid)
+        if chosen.get("is_current"):
+            msgs = list(self.messages)
+            model_id = self.current_model_id
+            stats = dict(getattr(self, "stats", {}) or {})
+        else:
+            loaded = self.session_manager.load_session(sid) or {}
+            msgs = list(loaded.get("messages") or [])
+            meta = loaded.get("metadata") or {}
+            model_id = str(
+                loaded.get("model")
+                or loaded.get("model_id")
+                or meta.get("model")
+                or chosen.get("model")
+                or self.current_model_id
+            )
+            stats = dict(loaded.get("stats") or {})
+
+        html_doc = render_session_html(
+            session_id=sid,
+            messages=msgs,
+            stats=stats,
+            model_id=model_id,
+            workdir=self.workdir,
+            redact=True,
+        )
+        tmp_path = write_temp_share_html(html_doc, session_id=sid)
+        try:
+            proc = launch_tunnel_terminal(
+                mode="share",
+                share_html_path=tmp_path,
+                title=title,
+                session_id=sid,
+            )
+            self._share_procs.append(proc)
+            self.notify(
+                f"Sharing '{title}' in a new terminal with QR code & HTTPS link. Close that window or run /unshare to stop.",
+                title="Session Share",
+                timeout=6.0,
+            )
+        except Exception as exc:
+            self.notify(f"Failed to launch share terminal: {exc}", title="Share Error", severity="error", timeout=4.0)
+
+    def _cmd_browser(self, arg: str = "") -> None:
+        from ...browser import get_browser_engine
+        raw = (arg or "").strip()
+        parts = raw.split(None, 1)
+        sub = parts[0].lower() if parts else "status"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        b_cfg = self.settings.config.setdefault("browser", {})
+
+        if sub in ("on", "enable"):
+            b_cfg["enabled"] = True
+            self.settings.save_config()
+            self.notify("Browser Control (Headless CDP) enabled. Agent can now use <tool:browser>.", title="Browser Control", timeout=4.0)
+            return
+        if sub in ("off", "disable"):
+            b_cfg["enabled"] = False
+            self.settings.save_config()
+            get_browser_engine().close()
+            self.notify("Browser Control disabled and headless browser closed.", title="Browser Control", timeout=4.0)
+            return
+        if sub in ("view", "show"):
+            from ...browser import open_live_browser_viewer
+            url = open_live_browser_viewer()
+            self.notify(f"Opened Live Browser Viewer: {url}", title="Browser Control", timeout=3.5)
+            return
+        if sub == "close":
+            get_browser_engine().close()
+            self.notify("Headless browser closed.", title="Browser Control", timeout=3.0)
+            return
+        if sub == "open" and rest:
+            b_cfg["enabled"] = True
+            self.settings.save_config()
+            res = get_browser_engine().open_url(rest)
+            if res.get("success"):
+                errs = len(res.get("console_errors") or [])
+                self.notify(
+                    f"Opened: {res.get('url')} ({res.get('elements_count', 0)} elements, {errs} console errors)",
+                    title="Browser Control",
+                    timeout=5.0,
+                )
+            else:
+                self.notify(f"Failed: {res.get('error')}", title="Browser Error", severity="error", timeout=4.0)
+            return
+
+        st = get_browser_engine().get_state()
+        enabled_lbl = "ON" if b_cfg.get("enabled", False) else "OFF"
+        run_lbl = f"Running ({st.get('url')})" if st.get("running") else "Idle"
+        self.notify(
+            f"Browser Control: {enabled_lbl} · {run_lbl} · {st.get('console_errors', 0)} errors\n"
+            f"Usage: /browser on | off | open <url> | close",
+            title="Browser Control",
+            timeout=5.0,
+        )
+
+    def _cmd_unshare(self, arg: str = "") -> None:
+        procs = list(getattr(self, "_share_procs", []) or [])
+        stopped = 0
+        for p in procs:
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                    stopped += 1
+                except Exception:
+                    pass
+        self._share_procs = []
+        if stopped:
+            self.notify(f"Stopped {stopped} active share terminal(s).", title="Unshare", timeout=3.0)
+        else:
+            self.notify("No active share terminals running.", title="Unshare", timeout=2.5)
 
 
     def _cmd_params(self, arg: str = "") -> None:
@@ -538,6 +969,29 @@ class CommandsMixin:
             new_loader = str(self.settings.config.get("active_loader", "cpu") or "cpu").strip().lower()
             if new_loader != prev_loader:
                 self._on_loader_selected(new_loader)
+            try:
+                cfg_mode = str(self.settings.config.get("agent", {}).get("mode") or "").strip().lower()
+                if cfg_mode in ("auto", "plan", "code") and cfg_mode != getattr(self, "agent_mode", ""):
+                    self.agent_mode = cfg_mode
+                    if getattr(self, "agent_ctx", None) is not None:
+                        self.agent_ctx.mode = cfg_mode
+            except Exception:
+                pass
+            if hasattr(self, "apply_configured_keybinds"):
+                try:
+                    self.apply_configured_keybinds()
+                except Exception:
+                    pass
+            if hasattr(self, "apply_appearance_settings"):
+                try:
+                    self.apply_appearance_settings()
+                except Exception:
+                    pass
+            if hasattr(self, "_update_meta_bars"):
+                try:
+                    self._update_meta_bars()
+                except Exception:
+                    pass
 
         self.push_screen(SettingsModal(), _on_settings_closed)
 
@@ -555,7 +1009,60 @@ class CommandsMixin:
 
 
     def _cmd_stats(self, arg: str = "") -> None:
-        self.push_screen(StatsModal(self.stats), lambda _: None)
+        payload = dict(getattr(self, "stats", None) or {})
+        mod_id = str(getattr(self, "current_model_id", "") or "")
+        prov_id = str(getattr(self, "current_provider", "") or "")
+        msgs = list(getattr(self, "messages", None) or [])
+        eff_mod, eff_prov = mod_id, prov_id
+        if prov_id == "orchestrator":
+            preset = self.settings.get_orchestrator_preset(mod_id)
+            if preset:
+                p_name = str(preset.get("name") or "Orchestrator")
+                disp_name = p_name if p_name.lower().startswith("orchestrator") else f"Orchestrator · {p_name}"
+            else:
+                disp_name = "Orchestrator"
+            if preset:
+                eff_mod = str(preset.get("planner_model") or mod_id)
+                eff_prov = str(preset.get("planner_provider") or prov_id)
+        else:
+            disp_name = clean_model_name(mod_id) if mod_id else "—"
+        try:
+            max_ctx = get_dynamic_context_limit(eff_mod, eff_prov)
+        except Exception:
+            max_ctx = 8192
+        try:
+            ctx_tok = estimate_token_count(msgs)
+        except Exception:
+            ctx_tok = 0
+        payload.update({
+            "model_id": mod_id,
+            "model_name": disp_name,
+            "max_context": max_ctx,
+            "context_tokens": ctx_tok,
+            "message_count": len(msgs),
+        })
+        self.push_screen(StatsModal(payload), lambda _: None)
+
+
+    def _cmd_usage(self, arg: str = "") -> None:
+        from ..modals.usage import UsageModal
+        raw = str(arg or "").strip().lower()
+        init_tab = "details" if any(k in raw for k in ("detail", "model")) else "overview"
+        init_year = None
+        for tok in raw.split():
+            if tok.isdigit() and len(tok) == 4:
+                init_year = int(tok)
+                break
+        sess_mgr = getattr(self, "session_manager", None)
+        sess_dir = getattr(sess_mgr, "repo_sessions_dir", "") or ""
+        self.push_screen(
+            UsageModal(
+                sessions_dir=sess_dir,
+                settings=self.settings,
+                initial_tab=init_tab,
+                initial_year=init_year,
+            )
+        )
 
 
     def _cmd_update_settings(self, arg: str = "") -> None:
@@ -682,7 +1189,31 @@ class CommandsMixin:
 
     def show_user_actions(self, turn_id: int) -> None:
         from ..modals.actions import ActionMenuModal
-        self.push_screen(ActionMenuModal(), lambda act: self._on_user_action(act, turn_id))
+        self.push_screen(
+            ActionMenuModal(),
+            lambda act: self._on_user_action_safe(act, turn_id),
+        )
+
+    def _on_user_action_safe(self, action: object, turn_id: int) -> None:
+        """Run a card action without ever taking the whole app down.
+
+        Textual calls the screen result callback synchronously, before the
+        modal is popped.  An exception here used to propagate into the event
+        loop and close the app (the revert path trips over paths outside the
+        workspace).  A failed action now becomes a toast.
+        """
+        try:
+            self._on_user_action(action, turn_id)
+        except Exception as exc:
+            try:
+                self.notify(
+                    f"Action failed: {exc}",
+                    title="Message action",
+                    severity="error",
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
 
 
     def show_assistant_actions(self, turn_id: int) -> None:
@@ -743,7 +1274,13 @@ class CommandsMixin:
             if action == "revert":
                 user_prompt = ""
                 for m in self.messages:
-                    if m.get("role") == "user" and int(m.get("turn_id") or -1) == int(turn_id):
+                    if not isinstance(m, dict):
+                        continue
+                    try:
+                        m_turn = int(m.get("turn_id") or -1)
+                    except (TypeError, ValueError):
+                        continue
+                    if m.get("role") == "user" and m_turn == int(turn_id):
                         user_prompt = str(m.get("content", "")).strip()
                         break
                 if not user_prompt:
@@ -761,7 +1298,18 @@ class CommandsMixin:
                     except Exception:
                         pass
 
-                reverted = self._revert_files(from_turn=int(turn_id))
+                try:
+                    reverted = self._revert_files(from_turn=int(turn_id))
+                except Exception as exc:
+                    reverted = []
+                    try:
+                        self.notify(
+                            f"Files could not be reverted: {exc}",
+                            severity="warning",
+                            timeout=4.0,
+                        )
+                    except Exception:
+                        pass
                 self._delete_turn(int(turn_id), keep_user=False, notify=False)
                 if user_prompt:
                     self._restore_prompt_to_input(user_prompt)
@@ -813,20 +1361,30 @@ class CommandsMixin:
     def _build_base_system_prompt(self, vision: Optional[bool] = None) -> str:
         if vision is None:
             vision = self._model_supports_vision()
-        tools_list = [
-            "- <tool:ls path=\".\" /> : List files in directory",
-            "- <tool:read path=\"file.py\" lines=\"1-50\" /> : Read file contents",
-            "- <tool:glob pattern=\"*.py\" dir=\".\" /> : Find files matching glob",
-            "- <tool:search query=\"text\" path=\".\" /> : Search text across files",
-            "- <tool:write path=\"file.py\">content</tool:write> : Create or overwrite file",
-            "- <tool:edit path=\"file.py\"><old>exact_code</old><new>replacement_code</new></tool:edit> : Edit code",
-            "- <tool:command>shell_command</tool:command> : Run terminal command. To run in background: <tool:command background=\"true\">cmd</tool:command>",
-            "- <tool:web query=\"...\" /> or <tool:web url=\"...\" /> : Web search or page fetch",
-            "- <tool:scratch action=\"add|done|clear\">step note</tool:scratch> : Update TODO queue",
-            "- <tool:ask question=\"Question to user\" options=\"Option 1|Option 2|Option 3\" /> : Prompt user for choice/confirmation",
-            "- <tool:subagent name=\"Code Reviewer\" system=\"Inspect project files...\">task</tool:subagent> : Spawn subagent. To run in background: <tool:subagent background=\"true\" name=\"...\">task</tool:subagent>",
-            "- <tool:mcp /> : List MCP servers. Then <tool:mcp open server=\"NAME\" /> reveals that server's tools; call them as <tool:mcp__NAME__TOOL>{\"arg\":\"v\"}</tool:mcp__NAME__TOOL>",
+        try:
+            disabled = {
+                str(t).strip().lower()
+                for t in (self.settings.config.get("disabled_tools") or [])
+                if str(t).strip()
+            }
+        except Exception:
+            disabled = set()
+
+        tool_defs = [
+            ("ls", "- <tool:ls path=\".\" /> : List files in directory"),
+            ("read", "- <tool:read path=\"file.py\" lines=\"1-50\" /> : Read file contents"),
+            ("glob", "- <tool:glob pattern=\"*.py\" dir=\".\" /> : Find files matching glob"),
+            ("search", "- <tool:search query=\"text\" path=\".\" /> : Search text across files"),
+            ("write", "- <tool:write path=\"file.py\">content</tool:write> : Create or overwrite file"),
+            ("edit", "- <tool:edit path=\"file.py\"><old>exact_code</old><new>replacement_code</new></tool:edit> : Edit code"),
+            ("command", "- <tool:command>shell_command</tool:command> : Run terminal command. To run in background: <tool:command background=\"true\">cmd</tool:command>"),
+            ("fetch", "- <tool:web query=\"...\" /> or <tool:web url=\"...\" /> : Web search or page fetch"),
+            ("todo", "- <tool:scratch action=\"add|done|clear\">step note</tool:scratch> : Update TODO queue"),
+            ("ask", "- <tool:ask question=\"Question to user\" options=\"Option 1|Option 2|Option 3\" /> : Prompt user for choice/confirmation"),
+            ("subagent", "- <tool:subagent name=\"Code Reviewer\" system=\"Inspect project files...\">task</tool:subagent> : Spawn subagent. To run in background: <tool:subagent background=\"true\" name=\"...\">task</tool:subagent>"),
+            ("mcp", "- <tool:mcp /> : List MCP servers. Then <tool:mcp open server=\"NAME\" /> reveals that server's tools; call them as <tool:mcp__NAME__TOOL>{\"arg\":\"v\"}</tool:mcp__NAME__TOOL>"),
         ]
+        tools_list = [desc for tname, desc in tool_defs if tname not in disabled]
         if vision:
             tools_list.append("- <tool:screenshot target=\"active_window\" /> : Capture screen or active window to PNG")
             tools_list.append("- <tool:vision image_path=\"file.png\" question=\"what to inspect\" /> : Inspect and analyze an image using vision")
@@ -835,15 +1393,8 @@ class CommandsMixin:
 
         workdir_val = getattr(self, "workdir", ".")
         return (
-            "You are CMDAI CODE, an autonomous terminal AI programming agent running on Windows.\n"
+            "You are CMDAI CODE, an AI coding assistant running on Windows.\n"
             f"Current working directory: {workdir_val}\n\n"
-            "CRITICAL INSTRUCTIONS FOR CODE AGENT BEHAVIOR:\n"
-            "1. You are an AUTONOMOUS CODE AGENT. NEVER tell the user to inspect files, run commands, or check directory structure themselves. YOU MUST DO IT YOURSELF using the XML tools immediately.\n"
-            "2. When the user asks you to check, build, edit, or debug a project, DO NOT ask permission or tell the user to prepare the project — immediately run <tool:ls path=\".\" /> or <tool:read path=\"file\" /> to inspect it.\n"
-            "3. Answer in the same language as the user.\n"
-            "4. When you emit a tool call, the system will execute it and return the result inside <tool_response name=\"...\">...</tool_response>. You will then see the output and continue working until the task is complete.\n"
-            "5. If a tool call fails (e.g. <tool:edit> fails with \"don't match\"), DO NOT GIVE UP or stop! You MUST immediately inspect the file using <tool:read>, locate the exact content, and retry <tool:edit> or use <tool:write>. The turn is only complete when all changes are properly applied.\n"
-            "6. STRICT TOOL WHITELIST: You may ONLY use the tools listed below. NEVER invent or hallucinate non-existent tools (e.g. <tool:Experimental_image_generate>, <tool:download>, <tool:fetch>). To generate graphics, write SVG files directly with <tool:write>. To download images/files, execute curl or PowerShell via <tool:command>.\n\n"
             "AVAILABLE XML TOOLS:\n"
             f"{tools_str}\n"
         )
@@ -891,9 +1442,24 @@ class CommandsMixin:
     def _subagent_target(self) -> Tuple[str, str]:
         """Which provider and model a subagent runs on.
 
-        Always uses the same provider and model as the main agent so subagents
-        share the exact active configuration.
+        In Orchestrator mode the active provider is the orchestrator itself,
+        which is not a model backend. Subagents therefore run on the preset's
+        Coder; Planner is the fallback when no Coder is configured.
         """
+        if getattr(self, "current_provider", "") == "orchestrator":
+            try:
+                preset = self.settings.get_orchestrator_preset(self.current_model_id)
+            except Exception:
+                preset = None
+            if preset:
+                prov = str(preset.get("coder_provider") or "").strip()
+                mod = str(preset.get("coder_model") or "").strip()
+                if not (prov and mod):
+                    prov = str(preset.get("planner_provider") or "").strip()
+                    mod = str(preset.get("planner_model") or "").strip()
+                if prov and mod:
+                    return (prov, mod)
+            return ("", "")
         return (self.current_provider, self.current_model_id)
 
 
@@ -1125,10 +1691,15 @@ class CommandsMixin:
         import subprocess
         clean_args = [os.path.normpath(str(a)).rstrip("\\") for a in args if str(a).strip()]
         flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
+        src_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir
         subprocess.Popen(
             [sys.executable, script_path, *clean_args],
             creationflags=flags,
             cwd=self.workdir,
+            env=env,
         )
 
 
@@ -1225,6 +1796,24 @@ class CommandsMixin:
                 fnds = list(getattr(b, "subagent_findings", []) or [])
                 hsty = list(getattr(b, "subagent_history", []) or [])
                 summ = str(res_d.get("summary", "") or (b_info.get("result", "") if b_info else "") or "")
+                started = getattr(b, "subagent_started", None)
+                live_elapsed = max(0.0, time.monotonic() - float(started)) if started else 0.0
+                wall_elapsed = 0.0
+                if isinstance(b_info, dict):
+                    started_wall = float(b_info.get("start_time") or 0.0)
+                    if started_wall > 0:
+                        wall_elapsed = max(0.0, time.time() - started_wall)
+                elapsed_val = max(
+                    float(getattr(b, "subagent_elapsed", 0.0) or 0.0),
+                    float(b_info.get("elapsed", 0.0) if b_info else 0.0),
+                    live_elapsed,
+                    wall_elapsed,
+                )
+                # thinking_elapsed is a reasoning-phase duration measured by the
+                # window from stream timestamps; it must not be inflated to the
+                # subagent's total runtime (that made a finished "Thinking" row
+                # keep counting).
+                think_val = float(getattr(b, "subagent_thinking_elapsed", 0.0) or 0.0)
                 if b_info and isinstance(b_info, dict):
                     if b_info.get("events") and len(b_info["events"]) > len(evs):
                         evs = list(b_info["events"])
@@ -1244,18 +1833,42 @@ class CommandsMixin:
                     "notes": nts,
                     "events": evs,
                     "status": getattr(b, "subagent_status", "running" if getattr(b, "tool_running", False) else "completed"),
-                    "elapsed": float(getattr(b, "subagent_elapsed", 0.0) or (b_info.get("elapsed", 0.0) if b_info else 0.0)),
+                    "elapsed": elapsed_val,
+                    "thinking_elapsed": think_val,
                     "tokens": int(getattr(b, "subagent_tokens", 0) or 0),
                     "error": getattr(b, "error_msg", "") if getattr(b, "has_error", False) else "",
                     "thinking": str(getattr(b, "thinking", "") or (b_info.get("thinking") if b_info else "") or ""),
+                    "stream": getattr(b, "subagent_stream", None) or (b_info.get("stream") if b_info else None),
                 })
             running = bool(getattr(block, "tool_running", False))
+            try:
+                from ...agent.tasks import BackgroundTaskManager
+                _bid = str(getattr(block, "subagent_id", "") or "")
+                _binfo = BackgroundTaskManager.get_instance().get_subagent(_bid) if _bid else None
+                if isinstance(_binfo, dict) and str(_binfo.get("status", "")).lower() == "running":
+                    running = True
+                    block.tool_running = True
+                    block.subagent_status = "running"
+            except Exception:
+                pass
+            current_agent = agents[idx - 1] if agents else {}
+            goal_val = (
+                str(getattr(block, "subagent_goal", "") or "").strip()
+                or str(current_agent.get("goal") or "").strip()
+            )
+            if not goal_val:
+                for msg in list(current_agent.get("history") or []):
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        cand = str(msg.get("content") or "").strip()
+                        if cand and not cand.startswith("[tool:"):
+                            goal_val = cand[:500]
+                            break
             self.push_screen(SubagentChatModal(
                 role=getattr(block, "subagent_role", "") or getattr(block, "target", "") or "Subagent",
-                goal=getattr(block, "subagent_goal", "") or "",
+                goal=goal_val,
                 system_prompt=getattr(block, "subagent_system", "") or "",
-                history=list(getattr(block, "subagent_history", []) or []),
-                findings=list(getattr(block, "subagent_findings", []) or []),
+                history=list(getattr(block, "subagent_history", []) or list(current_agent.get("history") or [])),
+                findings=list(getattr(block, "subagent_findings", []) or list(current_agent.get("findings") or [])),
                 agent_index=idx,
                 agent_total=len(agents),
                 agents=agents,
@@ -1765,6 +2378,11 @@ class CommandsMixin:
             self.settings.config["default_provider"] = self.current_provider
             self.settings.config["default_model"] = self.current_model_id
             self.settings.save_config()
+            try:
+                from ...core.model_directory import record_recent_model
+                record_recent_model(self.current_provider, self.current_model_id)
+            except Exception:
+                pass
             self.update_meta_bars()
             if old_model != self.current_model_id and self.gguf_loader.llm is not None:
                 self.gguf_loader.unload()
