@@ -1,12 +1,18 @@
 Copyright (c) 2026 DevP10TR. All Rights Reserved.
 
+0. DEFINITIONS
+"Software" means the software and associated documentation files in the
+repository that contains this License file.
+"Official Repository" means the repository that contains this License file and
+is maintained by the author (DevP10TR) on GitHub or another platform chosen by
+the author. Copies, mirrors, and forks of it are not the Official Repository.
+
 1. GRANT OF USE
 Permission is hereby granted to any individual to download, install, and
-execute this software and associated documentation files (the "Software")
-solely for personal, educational, and non-commercial purposes, subject to the
-terms of this License. You may also modify the Software locally for your own
-personal, educational, non-commercial use, provided those modifications are
-not published or distributed.
+execute the Software solely for personal, educational, and non-commercial
+purposes, subject to the terms of this License. You may also modify the
+Software locally for your own personal, educational, non-commercial use,
+provided those modifications are not published or distributed.
 
 2. RESTRICTIONS
 Except as expressly permitted by the author in writing:
@@ -20,17 +26,16 @@ Except as expressly permitted by the author in writing:
 
 (c) Derivative Works and Forks: You may not publish or distribute derivative
     works, modifications, standalone forks, or repackaged versions of the
-    Software outside of the official repository
-    (https://github.com/DevP10TR/CMDAI-CODE).
+    Software anywhere other than the Official Repository.
 
 3. CONTRIBUTIONS AND BRANCHES
 (a) Modifications, bug fixes, and feature enhancements are welcomed within the
-    official repository, in the form of branches (e.g. main, test, or feature
+    Official Repository, in the form of branches (e.g. main, test, or feature
     branches) and Pull Requests. The author decides which changes are merged
     into each branch.
 
 (b) A fork created on GitHub solely for the purpose of preparing a Pull
-    Request to the official repository is permitted, provided it is not used
+    Request to the Official Repository is permitted, provided it is not used
     to distribute the Software or derivative works independently.
 
 (c) By submitting a contribution, you represent that you have the right to do
@@ -43,8 +48,8 @@ Except as expressly permitted by the author in writing:
 4. INTELLECTUAL PROPERTY
 All rights, title, and interest in and to the Software, including source code,
 architecture, branding, names, and trademarks, remain the exclusive property
-of DevP10TR. No right to use the names "CMDAI", "CMDAI-CODE", or "CaiCode" is
-granted except to refer to the Software itself.
+of DevP10TR. No right to use the names or branding of the Software is granted
+except to refer to the Software itself.
 
 5. TERMINATION
 This License terminates automatically if you breach any of its terms. Upon
@@ -60,7 +65,7 @@ OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 7. THIRD-PARTY LIBRARIES
-This Software uses third-party open-source libraries, which are the property
+The Software may use third-party open-source libraries, which are the property
 of their respective copyright holders and are licensed under their own
 licenses (such as MIT, Apache-2.0, or BSD). Nothing in this License limits or
 modifies your rights or obligations under those licenses.
