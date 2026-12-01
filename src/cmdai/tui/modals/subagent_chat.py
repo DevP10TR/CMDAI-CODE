@@ -103,7 +103,9 @@ SubagentChatModal {
     height: auto;
     width: 100%;
     background: #000000;
-    padding: 1 0 0 2;
+    /* The footer above already contributes one line; a top padding here made
+       the window show two blank lines under the report. */
+    padding: 0 0 0 2;
     margin: 0;
 }
 
