@@ -72,6 +72,19 @@ def create_worktree(workdir: str, name: str = "session") -> Dict[str, Any]:
     if repo_root is None:
         return {"ok": False, "error": "Current directory is not inside a git repository."}
 
+    # Keep managed worktrees out of the main checkout's `git status`.
+    try:
+        exclude = repo_root / ".git" / "info" / "exclude"
+        if exclude.parent.is_dir():
+            existing = exclude.read_text(encoding="utf-8", errors="replace") if exclude.exists() else ""
+            if "/.cmdaicode/worktrees/" not in existing:
+                with exclude.open("a", encoding="utf-8") as fh:
+                    if existing and not existing.endswith("\n"):
+                        fh.write("\n")
+                    fh.write("/.cmdaicode/worktrees/\n")
+    except Exception:
+        pass
+
     head_chk = _git(["rev-parse", "--verify", "HEAD"], cwd=str(repo_root))
     if head_chk.returncode != 0:
         return {"ok": False, "error": "Git repository has no commits yet. Create an initial commit first."}

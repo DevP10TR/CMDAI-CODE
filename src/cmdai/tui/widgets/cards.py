@@ -6,7 +6,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -22,6 +22,7 @@ from ...agent.render import (
     render_edit_diff_opencode,
     render_edit_diff_side_by_side,
     render_tool_header,
+    strip_internal_markup,
 )
 from ...core.capabilities import clean_model_name
 
@@ -136,7 +137,7 @@ class LoadingBlock(Vertical):
     def update_header(self, live: bool = False) -> None:
         t = Text()
         if live:
-            glyph = ["⌬", "✻"][int(self.elapsed / 0.35) % 2]
+            glyph = ["⌬", "✻"][int(self.elapsed / 0.18) % 2]
             t.append(f"{glyph}  ", style="bold #58a6ff")
             t.append(self.message, style="#8b949e")
             t.append(f"  {self.elapsed:.1f}s", style="dim #8b949e")
@@ -421,6 +422,7 @@ class AssistantTurnCard(Vertical):
         self.model_name = model_name
         self.raw_text = initial_text
         self.turn_id = turn_id
+        self.has_error = False
         if has_thinking is None:
             try:
                 from ...core.capabilities import get_model_capability
@@ -473,6 +475,7 @@ class AssistantTurnCard(Vertical):
         self._pending_mounts: List[Any] = []
         self._last_finalized_text: str = ""
         self._keep_generating_on_mount: bool = False
+        self._deferred_finish: Optional[Tuple[float, int, float, int, int]] = None
 
         self._spinner_idx = 0
         self._spinner_timer = None
@@ -599,8 +602,10 @@ class AssistantTurnCard(Vertical):
     def update_header(self) -> None:
         model_display = clean_model_name(self.model_name).lstrip("⌬").strip()
         t = Text()
-        t.append("⌬  ", style="bold #58a6ff")
-        t.append(model_display, style="bold #e6edf3")
+        glyph_style = "bold #f85149" if getattr(self, "has_error", False) else "bold #58a6ff"
+        name_style = "bold #f85149" if getattr(self, "has_error", False) else "bold #e6edf3"
+        t.append("⌬  ", style=glyph_style)
+        t.append(model_display, style=name_style)
         t.justify = "center"
         self.header_widget.update(t)
 
@@ -1218,7 +1223,7 @@ class AssistantTurnCard(Vertical):
         """Update the text widget positioned above a currently-running server tool."""
         w = getattr(self, "_pre_tool_body_widget", None)
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if w is not None and text.strip():
             self._last_finalized_text = text.strip()
             try:
@@ -1232,7 +1237,7 @@ class AssistantTurnCard(Vertical):
 
     def update_last_body(self, text: str) -> None:
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         last_final = getattr(self, "_last_finalized_text", "").strip()
         if last_final:
             clean_text = text.strip()
@@ -1260,7 +1265,7 @@ class AssistantTurnCard(Vertical):
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             return
         last_final = getattr(self, "_last_finalized_text", "").strip()
@@ -1317,6 +1322,13 @@ class AssistantTurnCard(Vertical):
         except Exception:
             new_body.update(Text(text, style="bold #f85149" if is_err else "white"))
 
+    def append_error_block(self, text: str) -> None:
+        """Append a red failure block (subagent/provider errors)."""
+        self.has_error = True
+        msg = str(text or "Subagent failed.").strip()
+        self.append_text_block(f"Error: {msg}")
+        self.update_header()
+
     def resume_turn(self) -> None:
         """Resumes the active card after a background task finishes so the model continues seamlessly."""
         self.is_generating = True
@@ -1346,7 +1358,7 @@ class AssistantTurnCard(Vertical):
 
     def _render_body(self, text: str) -> None:
         import re
-        text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', str(text or ''), flags=re.IGNORECASE).strip()
+        text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             if self.current_body_widget is not None:
                 self.current_body_widget.update("")
@@ -1431,6 +1443,24 @@ class AssistantTurnCard(Vertical):
         tokens_in: int = 0,
         tokens_out: int = 0,
     ) -> None:
+        running_subs = [
+            b for b in (list(getattr(self, "tool_blocks", []) or []))
+            if (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            and getattr(b, "tool_running", False)
+        ]
+        if running_subs:
+            # The lead agent's model turn is over, but its subagents are still
+            # working. Do not print Done and do not kill their spinners.
+            self._deferred_finish = (elapsed, tokens, tok_s, tokens_in, tokens_out)
+            self.current_status = "waiting"
+            try:
+                self.footer_widget.styles.display = "block"
+                self.footer_widget.update(
+                    Text("⌬  Waiting for subagents…", style="bold #58a6ff")
+                )
+            except Exception:
+                pass
+            return
         self.is_generating = False
         self._stop_spinner()
         self.clear_generating_tool()
@@ -1450,6 +1480,21 @@ class AssistantTurnCard(Vertical):
         self.current_status = ""
         self.update_header()
         self.update_footer(tokens, tok_s, tokens_in=tokens_in, tokens_out=tokens_out)
+
+    def maybe_finish_after_subagent(self) -> None:
+        """Finish a deferred turn once its last running subagent is done."""
+        if not getattr(self, "_deferred_finish", None):
+            return
+        running = any(
+            (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            and getattr(b, "tool_running", False)
+            for b in (getattr(self, "tool_blocks", []) or [])
+        )
+        if running:
+            return
+        args = self._deferred_finish
+        self._deferred_finish = None
+        self.finish(*args)
 
     def update_footer(
         self,
@@ -1596,12 +1641,13 @@ class ThinkingBlock(Vertical):
             self.update_header(live=False)
 
     def _update_body(self) -> None:
-        if not self.thinking_text.strip():
+        clean = strip_internal_markup(self.thinking_text, keep_thinking=False).strip()
+        if not clean:
             return
         try:
-            self.body_widget.update(Markdown(self.thinking_text))
+            self.body_widget.update(Markdown(clean))
         except Exception:
-            self.body_widget.update(Text(self.thinking_text, style="#8b949e"))
+            self.body_widget.update(Text(clean, style="#8b949e"))
 
     def append_chunk(self, chunk: str) -> None:
         if self.is_finished:
@@ -1647,20 +1693,18 @@ class ThinkingBlock(Vertical):
             return
         t = Text()
         if live:
-            glyph = self.SPINNERS[int(self.elapsed / 0.35) % len(self.SPINNERS)]
+            glyph = self.SPINNERS[int(self.elapsed / 0.18) % len(self.SPINNERS)]
             t.append(f"{glyph}  ", style="#58a6ff")
             t.append("Thinking", style="#8b949e")
             t.append(f"  {self.elapsed:.1f}s", style="dim #6e7681")
         else:
-            # The star is a marker, not an emphasis. It was `bold #ffffff` while
-            # the words beside it were grey, so the one glyph on the line was the
-            # only thing on it lit up.
+            # Finished thinking stays on screen as "Thinking" with its total
+            # time, matching the live header instead of switching wording.
             glyph = "✻" if self.is_expanded else "⌬"
             t.append(f"{glyph}  ", style="#8b949e")
+            t.append("Thinking", style="#8b949e")
             if self.elapsed > 0.0:
-                t.append(f"Thought for {max(0.1, self.elapsed):.1f}s", style="#8b949e")
-            else:
-                t.append("Thought", style="#8b949e")
+                t.append(f"  {self.elapsed:.1f}s", style="dim #6e7681")
 
         try:
             self.header_widget.update(t)
@@ -1860,6 +1904,8 @@ class ToolBlock(Vertical):
         self.subagent_index: int = 1
         self.subagent_total: int = 1
         self.subagent_goal: str = ""
+        self.subagent_elapsed: float = 0.0
+        self.subagent_thinking_elapsed: float = 0.0
         self.subagent_system: str = ""
         self.subagent_history: List[Dict[str, Any]] = []
         self.subagent_findings: List[str] = []
@@ -1867,8 +1913,8 @@ class ToolBlock(Vertical):
         self.subagent_tool_count: int = 0
         self.subagent_live_tool: str = ""
         self.subagent_tokens: int = 0
-        self.subagent_elapsed: float = 0.0
         self.subagent_events: List[Dict[str, Any]] = []
+        self.subagent_stream: Any = None
 
         self.summary_live_text: str = ""
         self.screenshot_captures: List[Dict[str, Any]] = []
@@ -2241,10 +2287,34 @@ class ToolBlock(Vertical):
     def set_subagent_progress(self, progress: Any) -> None:
         """Mirror a SubagentProgress event into the chat marker."""
         try:
+            p_stream = getattr(progress, "stream", None)
+            if p_stream is not None:
+                self.subagent_stream = p_stream
+            p_goal = str(getattr(progress, "goal", "") or "").strip()
+            if p_goal and not str(getattr(self, "subagent_goal", "") or "").strip():
+                self.subagent_goal = p_goal
+            p_elapsed = float(getattr(progress, "elapsed", 0.0) or 0.0)
+            if p_elapsed <= 0 and getattr(self, "subagent_started", None):
+                import time as _time
+                p_elapsed = max(0.0, _time.monotonic() - float(self.subagent_started))
+            if p_elapsed > 0:
+                self.subagent_elapsed = max(float(getattr(self, "subagent_elapsed", 0.0) or 0.0), p_elapsed)
+            # Thinking time is not the subagent's runtime. The chat window
+            # measures it per reasoning phase from stream timestamps; never
+            # backfill it from p_elapsed or a finished block would keep
+            # counting after the model stopped thinking.
+            p_think = float(getattr(progress, "thinking_elapsed", 0.0) or 0.0)
+            if p_think > 0:
+                self.subagent_thinking_elapsed = max(
+                    float(getattr(self, "subagent_thinking_elapsed", 0.0) or 0.0), p_think
+                )
             tool = str(getattr(progress, "current_tool", "") or "")
             arg = str(getattr(progress, "tool_arg", "") or "")
             thought = str(getattr(progress, "thought", "") or getattr(progress, "thinking", "") or "")
-            if thought:
+            # Only a Thinking event may replace the reasoning text. Token and
+            # tool progress also carry assistant text, and using it overwrote
+            # the full thought with the last partial sentence.
+            if thought and tool.strip().lower() in ("thinking", "processing"):
                 self.thinking = thought
             if tool.lower() == "thinking":
                 self.subagent_live_tool = "Thinking …"
@@ -2315,17 +2385,41 @@ class ToolBlock(Vertical):
             self.subagent_status = st
             self.subagent_goal = str(agent.get("goal", "") or self.subagent_goal)
             self.subagent_system = str(agent.get("system_prompt", "") or self.subagent_system)
+            think_val = str(agent.get("thinking", "") or "").strip()
+            if think_val:
+                self.thinking = think_val
             hist = agent.get("history") or []
             if hist:
                 self.subagent_history = list(hist)
+            raw_stream = agent.get("stream") or []
+            if raw_stream:
+                try:
+                    from ...agent.subagents.stream import SubagentStream
+                    self.subagent_stream = SubagentStream.from_list(raw_stream, str(self.subagent_id or ""))
+                except Exception:
+                    pass
             self.subagent_findings = list(agent.get("findings") or [])
             self.subagent_notes = list(agent.get("notes") or [])
             self.subagent_tool_count = int(agent.get("tool_count", 0) or 0)
             self.subagent_live_tool = ""
             self.subagent_events = list(agent.get("events") or [])
-            self.has_error = (st == "failed")
-
             summary = str(agent.get("summary", "")).strip()
+            summary_low = summary.lower()
+            self.has_error = bool(
+                st == "failed"
+                or agent.get("error")
+                or "unknown provider" in summary_low
+                or "subagent failed" in summary_low
+            )
+            if not str(self.subagent_goal or "").strip():
+                for msg in self.subagent_history:
+                    if msg.get("role") == "user":
+                        cand = str(msg.get("content") or "").strip()
+                        if cand and not cand.startswith("[tool:"):
+                            self.subagent_goal = cand[:500]
+                            break
+                if not self.subagent_goal:
+                    self.subagent_goal = summary[:500]
             if st in ("cancelled", "stopped"):
                 self.target = "cancelled"
                 self.subagent_live_tool = "Cancelled"
@@ -2346,12 +2440,24 @@ class ToolBlock(Vertical):
                 if started:
                     import time as _time
                     self.subagent_elapsed = max(0.0, _time.monotonic() - started)
+            # Thinking time keeps whatever the per-phase measurement left.
+            # It used to be max()'d with the whole run length, which made a
+            # finished Thinking header show the subagent's total runtime.
+            reported_think = float(agent.get("thinking_elapsed", 0.0) or 0.0)
+            if reported_think > 0:
+                self.subagent_thinking_elapsed = reported_think
 
             # No details body: a subagent marker never expands, so the chat
             # window is the only place the report, findings and notes appear.
             self._safe_update_details(Text(""))
             self.update_header()
             self.refresh(layout=True)
+            try:
+                card = next((a for a in self.ancestors if isinstance(a, AssistantTurnCard)), None)
+                if card is not None:
+                    card.maybe_finish_after_subagent()
+            except Exception:
+                pass
         except Exception:
             pass
 

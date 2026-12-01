@@ -222,7 +222,7 @@ class UIMixin:
                 running_sids.add(curr_sid)
 
         if self.is_generating or bg_active or running_sids:
-            self._meta_spinner_idx = (self._meta_spinner_idx + 1) % len(self.SPINNER_FRAMES)
+            self._meta_spinner_idx = (self._meta_spinner_idx + 1) % 8
             self._update_meta_bars()
             if prev_bg != bg_active and self._current_assistant_card is not None:
                 try:
@@ -285,11 +285,15 @@ class UIMixin:
         curr_sid = str(getattr(self, "current_session_id", "") or "")
         has_bg = bg_mgr.has_active_background(session_id=curr_sid)
         if has_bg:
-            icon = self.META_MARKERS[(self._meta_spinner_idx // 3) % len(self.META_MARKERS)]
-            return f"[b #f0883e]{icon}  [/][bold white]{disp}[/]"
+            icon = self.META_MARKERS[self._meta_spinner_idx % len(self.META_MARKERS)]
+            colors = getattr(self, "META_SPIN_COLORS", ["#f0883e"])
+            color = colors[self._meta_spinner_idx % len(colors)]
+            return f"[b {color}]{icon}  [/][bold white]{disp}[/]"
         elif self.is_generating:
-            icon = self.META_MARKERS[(self._meta_spinner_idx // 3) % len(self.META_MARKERS)]
-            return f"[b #58a6ff]{icon}  [/][bold white]{disp}[/]"
+            icon = self.META_MARKERS[self._meta_spinner_idx % len(self.META_MARKERS)]
+            colors = getattr(self, "META_SPIN_COLORS", ["#58a6ff"])
+            color = colors[self._meta_spinner_idx % len(colors)]
+            return f"[b {color}]{icon}  [/][bold white]{disp}[/]"
         return f"[b #58a6ff]⌬  [/][bold white]{disp}[/]"
 
 
@@ -368,6 +372,37 @@ class UIMixin:
     def update_meta_bars(self) -> None:
         self._refresh_capabilities()
         self._update_meta_bars()
+
+    def _restore_live_view(self) -> None:
+        """Catch the visible chat up with the running agent in one frame.
+
+        Work continues while a modal covers the chat; this only refreshes the
+        card and scrolls. No replay, no typewriter, no visible catch-up.
+        """
+        try:
+            self._update_meta_bars()
+        except Exception:
+            pass
+        card = getattr(self, "_current_assistant_card", None)
+        if card is not None:
+            try:
+                card.refresh(layout=True)
+            except Exception:
+                pass
+        try:
+            self._scroll_chat_to_end_if_enabled(force=True)
+        except Exception:
+            pass
+        try:
+            from textual.widgets._toast import ToastRack
+            rack = self.screen.get_child_by_type(ToastRack)
+            rack.styles.dock = "top"
+            rack.styles.align_horizontal = "right"
+            rack.styles.align_vertical = "top"
+            rack.styles.width = "1fr"
+            rack.styles.margin = (0, 0, 0, 0)
+        except Exception:
+            pass
 
 
     def cycle_mode(self) -> None:
@@ -756,6 +791,16 @@ class UIMixin:
         cap = getattr(self, "_cap", None)
         if cap is not None and cap.model_id == self.current_model_id:
             return cap
+        if getattr(self, "current_provider", "") == "orchestrator":
+            try:
+                preset = self.settings.get_orchestrator_preset(self.current_model_id)
+            except Exception:
+                preset = None
+            if preset:
+                plan_mod = str(preset.get("planner_model") or "").strip()
+                plan_prov = str(preset.get("planner_provider") or "").strip()
+                if plan_mod:
+                    return get_model_capability(plan_mod, plan_prov or "orchestrator")
         return get_model_capability(self.current_model_id, self.current_provider)
 
 
@@ -837,6 +882,49 @@ class UIMixin:
         if timeout is None:
             timeout = 3.0
 
+        # Identical notices within two seconds are almost always a repeated
+        # keypress (e.g. Ctrl+T on a model without reasoning). One is enough.
+        try:
+            import time as _time
+            sig = (clean_title, clean_msg)
+            now = _time.time()
+            recent = getattr(self, "_recent_toasts", {})
+            if now - float(recent.get(sig, 0.0) or 0.0) < 2.0:
+                return
+            recent[sig] = now
+            if len(recent) > 24:
+                recent = {k: v for k, v in recent.items() if now - float(v) < 10.0}
+            self._recent_toasts = recent
+        except Exception:
+            pass
+
+        def _position_rack() -> None:
+            try:
+                from textual.screen import ModalScreen
+                if not any(isinstance(s, ModalScreen) for s in getattr(self, "screen_stack", [])):
+                    return
+                from textual.widgets._toast import ToastRack
+                rack = self.screen.get_child_by_type(ToastRack)
+                # Same toast look as always, top-right. The rack stays full
+                # width and aligns its children right, so the toast sits in
+                # the true top-right corner instead of drifting left.
+                rack.styles.height = "auto"
+                rack.styles.dock = "top"
+                rack.styles.width = "1fr"
+                rack.styles.align_horizontal = "right"
+                rack.styles.align_vertical = "top"
+                rack.styles.margin = (0, 1, 0, 0)
+            except Exception:
+                pass
+
+        try:
+            if getattr(self, "_thread_id", None) not in (None, threading.get_ident()):
+                self.call_from_thread(_position_rack)
+            else:
+                _position_rack()
+        except Exception:
+            pass
+
         super().notify(
             clean_msg,
             title=clean_title,
@@ -844,6 +932,37 @@ class UIMixin:
             timeout=timeout,
             markup=markup,
         )
+        try:
+            self.call_after_refresh(_position_rack)
+        except Exception:
+            pass
+
+    def _flush_deferred_toasts(self) -> None:
+        """Show toasts that were deferred while a modal screen was open."""
+        deferred = getattr(self, "_deferred_toasts", None)
+        if not deferred:
+            return
+        try:
+            from textual.screen import ModalScreen
+
+            if any(isinstance(s, ModalScreen) for s in getattr(self, "screen_stack", [])):
+                return
+        except Exception:
+            pass
+        pending = list(deferred)
+        deferred.clear()
+        for item in pending:
+            try:
+                App.notify(
+                    self,
+                    item.get("message", ""),
+                    title=item.get("title", ""),
+                    severity=item.get("severity", "information"),
+                    timeout=item.get("timeout", 3.0),
+                    markup=item.get("markup", True),
+                )
+            except Exception:
+                pass
 
 
     def action_cycle_thinking(self) -> None:
@@ -1033,7 +1152,29 @@ class UIMixin:
                 pass
 
 
+    def _chat_scroll_action_target(self):
+        """The top screen's own scroll handler, when it has one.
+
+        The App's scroll keys are priority bindings, so they run before the
+        focused widget and used to drive the hidden #chat-scroll even while a
+        subagent view was open.  A screen that implements ``scroll_chat_action``
+        owns those keys instead.
+        """
+        try:
+            top = self.screen_stack[-1]
+        except Exception:
+            return None
+        if top is self:
+            return None
+        fn = getattr(top, "scroll_chat_action", None)
+        return fn if callable(fn) else None
+
+
     def action_scroll_chat_up(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("up")
+            return
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             self._mark_scrolled_up()
@@ -1048,6 +1189,10 @@ class UIMixin:
 
 
     def action_scroll_chat_down(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("down")
+            return
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             try:
@@ -1063,6 +1208,10 @@ class UIMixin:
 
     def action_scroll_chat_top(self) -> None:
         """Always provide a reliable route back to the first message."""
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("home")
+            return
         self._mark_scrolled_up()
         try:
             self.query_one("#chat-scroll", VerticalScroll).scroll_home(animate=False)
@@ -1071,6 +1220,10 @@ class UIMixin:
 
 
     def action_scroll_chat_bottom(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("end")
+            return
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             try:
@@ -1085,21 +1238,35 @@ class UIMixin:
 
 
     def action_scroll_chat_line_up(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("line_up")
+            return
         self._chat_scroll_by(-2, is_up=True)
 
 
     def action_scroll_chat_line_down(self) -> None:
+        target = self._chat_scroll_action_target()
+        if target is not None:
+            target("line_down")
+            return
         self._chat_scroll_by(2, is_up=False)
 
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         # ChatScroll already handles + stops wheel events over the chat.
         # This is only a fallback for wheel events over the input dock.
+        if len(self.screen_stack) > 1:
+            # A subagent/modal view owns the wheel; never scroll the chat
+            # hidden underneath it.
+            return
         self._chat_scroll_by(-3, is_up=True)
 
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         # Fallback for wheel events outside ChatScroll (e.g. over input).
+        if len(self.screen_stack) > 1:
+            return
         self._chat_scroll_by(3, is_up=False)
 
 
@@ -1117,6 +1284,13 @@ class UIMixin:
 
 
     def action_send_to_background(self) -> None:
+        try:
+            top = self.screen_stack[-1]
+            if top is not self and getattr(top, "is_subagent_view", False):
+                top.action_send_to_background()
+                return
+        except Exception:
+            pass
         prov = str(getattr(self, "current_provider", "") or "").lower()
         is_local = prov in ("local_gguf", "localllmapi")
         target_block = None

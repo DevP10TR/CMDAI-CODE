@@ -76,6 +76,54 @@ def resolve_provider_base_url(provider_id: str, default_url: str = "") -> str:
     return url.rstrip("/")
 
 
+# Endings that already point at a concrete API endpoint rather than a base.
+_API_ENDPOINT_SUFFIXES = (
+    "/chat/completions",
+    "/completions",
+    "/responses",
+    "/messages",
+    "/models",
+    "/embeddings",
+)
+
+
+def build_api_url(base_url: str, endpoint: str) -> str:
+    """Join a configured URL with an API path without appending twice.
+
+    A provider URL may be either a base (``https://host/v1``) or the complete
+    endpoint (``https://host/v1/chat/completions``). Both forms work, and a URL
+    that already names a different endpoint is switched instead of extended.
+    """
+    url = str(base_url or "").strip().rstrip("/")
+    endpoint = "/" + str(endpoint or "").strip().lstrip("/")
+    if not url:
+        return url
+    query = ""
+    if "?" in url:
+        url, query = url.split("?", 1)
+        query = "?" + query
+    low = url.lower()
+    if low.endswith(endpoint.lower()):
+        return f"{url}{query}"
+    for suffix in _API_ENDPOINT_SUFFIXES:
+        if low.endswith(suffix):
+            return f"{url[: -len(suffix)]}{endpoint}{query}"
+    # OpenCode Go exposes its OpenAI-compatible API under /go/v1; the bare
+    # /inference/go path is not an API root.
+    if "opencode.ai/inference/go" in low and low.endswith("/inference/go"):
+        return f"{url}/v1{endpoint}{query}"
+    return f"{url}{endpoint}{query}"
+
+
+def is_opencode_route(provider_id: str, base_url: str = "") -> bool:
+    """True for OpenCode Zen/Go, including user-defined providers on their API."""
+    pid = str(provider_id or "").strip().lower()
+    if pid in ("opencode", "opencode_zen", "opencode_go"):
+        return True
+    low = str(base_url or "").strip().lower()
+    return "opencode.ai/inference" in low or "opencode.ai/zen" in low
+
+
 PROVIDERS_CATALOG: Dict[str, ProviderInfo] = {
     "local_gguf": ProviderInfo(
         id="local_gguf",
@@ -616,7 +664,7 @@ def fetch_remote_models(provider_id: str, api_key: str = "") -> List[Dict[str, A
         return catalog_models(provider_id)
 
     base_url = resolve_provider_base_url(provider_id, info.base_url)
-    url = f"{base_url}{info.models_endpoint}"
+    url = build_api_url(base_url, info.models_endpoint or "/models")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "CMDAI-CODE/1.0",
@@ -627,8 +675,8 @@ def fetch_remote_models(provider_id: str, api_key: str = "") -> List[Dict[str, A
 
     try:
         resp = requests.get(url, headers=headers, timeout=6.0)
-        if resp.status_code == 404 and not base_url.endswith("/v1") and info.models_endpoint == "/models":
-            resp = requests.get(f"{base_url}/v1{info.models_endpoint}", headers=headers, timeout=6.0)
+        if resp.status_code == 404 and "/v1" not in url.lower() and info.models_endpoint == "/models":
+            resp = requests.get(build_api_url(f"{base_url}/v1", "/models"), headers=headers, timeout=6.0)
         if resp.status_code == 200:
             data = resp.json()
 
@@ -669,27 +717,25 @@ def fetch_remote_models(provider_id: str, api_key: str = "") -> List[Dict[str, A
                     if ctx_len <= 0 and getattr(existing_cap, "context_limit", 0) > 0:
                         ctx_len = int(existing_cap.context_limit)
 
-                    # The provider's own answer first. `supported_parameters`
-                    # naming `reasoning` is better than anything we could look
-                    # up. The name keywords that used to close this expression
-                    # are gone: they were a guess dressed as a check, they missed
-                    # `gemini` and `qwen3`, and they were the reason a card and
-                    # the input bar could disagree about the same model.
-                    params = item.get("supported_parameters", [])
-                    reported = (
-                        "reasoning" in params
-                        or "include_reasoning" in params
-                        or bool(item.get("reasoning"))
+                    from .capabilities import (
+                        extract_reasoning_from_payload,
+                        extract_vision_from_payload,
+                        register_model_capability,
                     )
-                    from .capabilities import extract_vision_from_payload, register_model_capability
+                    reported, efforts, toggle = extract_reasoning_from_payload(item)
                     vis_flag = extract_vision_from_payload(item)
-                    if reported or vis_flag is not None or (provider_id == "localllmapi" and ctx_len > 0):
+                    if reported is not None or vis_flag is not None or (provider_id == "localllmapi" and ctx_len > 0):
+                        thinking_val = bool(reported) if reported is not None else bool(existing_cap.thinking)
+                        vision_val = vis_flag if vis_flag is not None else bool(existing_cap.vision)
                         register_model_capability(
                             mid,
                             provider_id=provider_id,
-                            thinking=reported if (reported or provider_id != "localllmapi") else existing_cap.thinking,
-                            param_style=("reasoning_effort" if reported else existing_cap.param_style),
-                            vision=vis_flag,
+                            thinking=thinking_val,
+                            levels=(efforts or None) if thinking_val else None,
+                            param_style=("reasoning_effort" if thinking_val else existing_cap.param_style),
+                            default_level=existing_cap.default_level,
+                            max_budget=existing_cap.max_budget,
+                            vision=vision_val,
                             context_limit=ctx_len,
                         )
                     cap = get_model_capability(mid, provider_id=provider_id)
@@ -785,7 +831,10 @@ def apply_prompt_cache_hints(
 
 _THINK_TAG_PAIRS: Tuple[Tuple[str, str], ...] = (
     ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
     ("<thought>", "</thought>"),
+    ("<|think|>", "</|think|>"),
+    ("<|begin_of_thought|>", "<|end_of_thought|>"),
     ("<|channel>thought", "<channel|>"),
     ("<|channel|>thought", "<|channel|>"),
 )
@@ -1748,17 +1797,20 @@ def stream_chat_completion(
         return err_msg, ""
 
     base_url = resolve_provider_base_url(provider_id, info.base_url)
-    url = f"{base_url}/chat/completions"
+    url = build_api_url(base_url, "/chat/completions")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "CMDAI-CODE/1.0",
     }
-    if provider_id in ("opencode", "opencode_zen"):
-        session_uid = str(uuid.uuid4())
-        headers["User-Agent"] = "opencode/1.1.28"
+    if is_opencode_route(provider_id, base_url):
+        # OpenCode Zen/Go require a session id so requests can be routed and
+        # prompt-cached. Go models reject requests without it (HTTP 400).
+        session_uid = str(params.get("session_id") or "").strip() or str(uuid.uuid4())
         headers["x-opencode-session"] = session_uid
         headers["x-opencode-request"] = str(uuid.uuid4())
-        headers["x-opencode-project"] = "default"
+        headers["x-opencode-project"] = str(params.get("project_id") or "default")
+        if provider_id in ("opencode", "opencode_zen"):
+            headers["User-Agent"] = "opencode/1.1.28"
 
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -1978,7 +2030,23 @@ def stream_chat_completion(
                     elif not raw_usage:
                         continue
 
-                    reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking") or ""
+                    reasoning_delta = (
+                        delta.get("reasoning_content")
+                        or delta.get("reasoning")
+                        or delta.get("reasoning_text")
+                        or delta.get("thinking")
+                        or ""
+                    )
+                    if not reasoning_delta:
+                        # OpenRouter and several gateways stream reasoning as
+                        # an array of {type, text|summary} parts.
+                        details = delta.get("reasoning_details")
+                        if isinstance(details, list):
+                            reasoning_delta = "".join(
+                                str(part.get("text") or part.get("summary") or "")
+                                for part in details
+                                if isinstance(part, dict)
+                            )
                     if reasoning_delta:
                         _mark_reasoning_observed()
                         full_thinking.append(reasoning_delta)

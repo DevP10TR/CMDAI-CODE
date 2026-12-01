@@ -368,6 +368,11 @@ class SessionsMixin:
                                 "tool_count": int(getattr(fc, "subagent_tool_count", 0) or len(getattr(fc, "subagent_events", None) or [])),
                                 "elapsed": float(getattr(fc, "subagent_elapsed", 0.0) or res_d.get("elapsed") or 0.0),
                                 "tokens": int(getattr(fc, "subagent_tokens", 0) or res_d.get("tokens") or 0),
+                                "stream": (
+                                    getattr(fc, "subagent_stream", None).to_list()
+                                    if getattr(getattr(fc, "subagent_stream", None), "to_list", None)
+                                    else []
+                                ),
                                 "is_backgrounded": bool(getattr(fc, "is_backgrounded", False)),
                                 "elapsed_text": str(getattr(fc, "elapsed_text", "") or ""),
                             }
@@ -721,6 +726,19 @@ class SessionsMixin:
                 snap[full_p] = None
 
 
+    def _safe_relpath(self, path: str) -> Optional[str]:
+        """relpath that never raises on Windows across drives.
+
+        `_last_modified_files` can contain an absolute path outside the
+        workspace (a temp file, another drive).  os.path.relpath raises
+        ValueError there; a revert must skip that file, not crash the app.
+        """
+        try:
+            return os.path.relpath(path, self.workdir)
+        except (TypeError, ValueError, OSError):
+            return None
+
+
     def _revert_files(self, file_list: Optional[List[str]] = None, from_turn: int = -1) -> List[str]:
         import subprocess
         reverted: List[str] = []
@@ -747,7 +765,9 @@ class SessionsMixin:
 
             # 1. Restore files that existed in baseline before `from_turn`
             for full_p, orig_bytes in baseline.items():
-                rel = os.path.relpath(full_p, self.workdir)
+                rel = self._safe_relpath(full_p)
+                if rel is None:
+                    continue
                 try:
                     if orig_bytes is None:
                         if os.path.exists(full_p):
@@ -769,7 +789,9 @@ class SessionsMixin:
             # 2. Remove files created during or after `from_turn` (not in baseline)
             for full_p in current_files:
                 if full_p not in baseline and os.path.isfile(full_p):
-                    rel = os.path.relpath(full_p, self.workdir)
+                    rel = self._safe_relpath(full_p)
+                    if rel is None:
+                        continue
                     try:
                         os.remove(full_p)
                         if rel not in reverted:
@@ -800,7 +822,9 @@ class SessionsMixin:
 
         for f in targets:
             full_p = os.path.join(self.workdir, f) if not os.path.isabs(f) else f
-            rel = os.path.relpath(full_p, self.workdir)
+            rel = self._safe_relpath(full_p)
+            if rel is None:
+                continue
             try:
                 check_tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rel], cwd=self.workdir, capture_output=True)
                 if check_tracked.returncode == 0:
@@ -1142,6 +1166,13 @@ class SessionsMixin:
                 block.subagent_goal = str(item.get("goal", ""))
                 block.subagent_system = str(item.get("system", ""))
                 agent = item.get("agent") or {}
+                try:
+                    raw_stream = agent.get("stream") or []
+                    if raw_stream:
+                        from ...agent.subagents.stream import SubagentStream
+                        block.subagent_stream = SubagentStream.from_list(raw_stream, str(item.get("subagent_id") or ""))
+                except Exception:
+                    pass
                 sub_id = str(item.get("subagent_id") or agent.get("subagent_id") or "")
                 if sub_id:
                     block.subagent_id = sub_id

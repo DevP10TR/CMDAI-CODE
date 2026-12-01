@@ -204,6 +204,9 @@ class CMDAIEditorApp(App[None]):
 
         self.buffer_manager = BufferManager()
         self.show_line_nums = True
+        # Files last viewed in Diff mode. Restored when a tab is selected, so
+        # switching to another file and back does not silently drop the diff.
+        self._diff_mode_files: set = set()
 
         self._lint_timer = None
         self.linting_enabled = True
@@ -271,7 +274,12 @@ class CMDAIEditorApp(App[None]):
                 self._refresh_tabs()
                 self._refresh_status()
 
-    def open_file_path(self, filepath: str) -> None:
+    def open_file_path(self, filepath: str, force_edit: bool = False) -> None:
+        abs_p = os.path.abspath(filepath)
+        if not force_edit and abs_p in self._diff_mode_files:
+            self.open_file_diff(abs_p)
+            return
+        self._diff_mode_files.discard(abs_p)
         buf = self.buffer_manager.open_file(filepath)
         ta = self.query_one("#code-area", TextArea)
         diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
@@ -292,6 +300,7 @@ class CMDAIEditorApp(App[None]):
     def open_file_diff(self, filepath: str) -> None:
         """Open a single file directly in the in-editor Diff View."""
         abs_p = os.path.abspath(filepath)
+        self._diff_mode_files.add(abs_p)
         if os.path.isfile(abs_p):
             buf = self.buffer_manager.open_file(abs_p)
             ta = self.query_one("#code-area", TextArea)
@@ -321,11 +330,13 @@ class CMDAIEditorApp(App[None]):
         if diff_pane.has_class("hidden"):
             self.open_file_diff(buf.filepath)
         else:
-            self.open_file_path(buf.filepath)
+            self._diff_mode_files.discard(os.path.abspath(buf.filepath))
+            self.open_file_path(buf.filepath, force_edit=True)
 
     @on(EditorFileDiffPane.SwitchToEdit)
     def _on_diff_switch_to_edit(self, event: EditorFileDiffPane.SwitchToEdit) -> None:
-        self.open_file_path(event.filepath)
+        self._diff_mode_files.discard(os.path.abspath(event.filepath))
+        self.open_file_path(event.filepath, force_edit=True)
 
     @on(EditorFileDiffPane.RevertRequested)
     def _on_diff_revert_requested(self, event: EditorFileDiffPane.RevertRequested) -> None:

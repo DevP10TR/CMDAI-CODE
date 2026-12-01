@@ -161,7 +161,7 @@ def encode_image_data_url(path: str, max_dim: int = 1600) -> Optional[str]:
             raw_bytes = base64.b64decode(b64_payload.strip(), validate=False)
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 w, h = img.size
-                if max(w, h) <= max_dim:
+                if not max_dim or max_dim <= 0 or max(w, h) <= max_dim:
                     return raw
                 scale = max_dim / float(max(w, h))
                 img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
@@ -196,7 +196,7 @@ def encode_image_data_url(path: str, max_dim: int = 1600) -> Optional[str]:
 
         with Image.open(raw) as img:
             w, h = img.size
-            if max(w, h) > max_dim:
+            if max_dim and max_dim > 0 and max(w, h) > max_dim:
                 scale = max_dim / float(max(w, h))
                 img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
             buf = io.BytesIO()

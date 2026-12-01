@@ -1084,6 +1084,32 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
     def action_cursor_down(self) -> None:
         self.query_one("#modal-list", OptionList).action_cursor_down()
 
+    def _flash_edit_hint(self, message: str, seconds: float = 2.5) -> None:
+        """Show a short inline warning in the edit header (no toast overlay)."""
+        try:
+            title = self.query_one("#models-edit-title", Static)
+        except Exception:
+            return
+        base_text = "Edit Configuration" if bool((self._orch_draft or {}).get("id")) else "New Configuration"
+        title.update(f"[#d29922]{message}[/]")
+        seq = getattr(self, "_edit_hint_seq", 0) + 1
+        self._edit_hint_seq = seq
+
+        def _restore() -> None:
+            if seq != getattr(self, "_edit_hint_seq", 0):
+                return
+            if getattr(self, "_view", "") != "orchestrator_edit":
+                return
+            try:
+                title.update(base_text)
+            except Exception:
+                pass
+
+        try:
+            self.set_timer(seconds, _restore)
+        except Exception:
+            pass
+
     def _select_model(self, provider_id: str, model_id: str) -> None:
         if self._pick_role in ("planner", "coder"):
             role = self._pick_role
@@ -1092,7 +1118,6 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
             self._orch_draft[f"{role}_provider"] = provider_id
             self._orch_draft[f"{role}_model"] = model_id
             self._pick_role = None
-            self.notify(f"{role.capitalize()} set: {model_id}", timeout=2.0)
             self._switch_view("orchestrator_edit")
             return
         self.dismiss((provider_id, model_id))
@@ -1150,7 +1175,7 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
             return
         draft = self._orch_draft or {}
         if not (str(draft.get("planner_model") or "").strip() and str(draft.get("coder_model") or "").strip()):
-            self.notify("Select both Planner and Coder models first.", severity="warning", timeout=2.5)
+            self._flash_edit_hint("Select both Planner and Coder models first.")
             return
         saved = self.settings.save_orchestrator_preset(draft)
         self._orch_draft = None

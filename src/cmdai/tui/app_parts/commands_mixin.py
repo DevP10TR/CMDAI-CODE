@@ -420,7 +420,9 @@ class CommandsMixin:
         levels = cycle_order(cap.levels) if (cap and cap.thinking) else []
         if not levels:
             self.notify(
-                f"{self.current_model_id} does not reason", severity="warning", timeout=3.0
+                f"{self._display_model_name(self.current_model_id, self.current_provider)} does not reason",
+                severity="warning",
+                timeout=3.0,
             )
             return
 
@@ -431,7 +433,7 @@ class CommandsMixin:
                     self._cmd_thinking(level)
 
             self.push_screen(
-                ThinkingModal(self.thinking_level, self.current_model_id,
+                ThinkingModal(self.thinking_level, self._display_model_name(self.current_model_id, self.current_provider),
                               self.current_provider, cap=cap),
                 on_picked,
             )
@@ -1187,7 +1189,31 @@ class CommandsMixin:
 
     def show_user_actions(self, turn_id: int) -> None:
         from ..modals.actions import ActionMenuModal
-        self.push_screen(ActionMenuModal(), lambda act: self._on_user_action(act, turn_id))
+        self.push_screen(
+            ActionMenuModal(),
+            lambda act: self._on_user_action_safe(act, turn_id),
+        )
+
+    def _on_user_action_safe(self, action: object, turn_id: int) -> None:
+        """Run a card action without ever taking the whole app down.
+
+        Textual calls the screen result callback synchronously, before the
+        modal is popped.  An exception here used to propagate into the event
+        loop and close the app (the revert path trips over paths outside the
+        workspace).  A failed action now becomes a toast.
+        """
+        try:
+            self._on_user_action(action, turn_id)
+        except Exception as exc:
+            try:
+                self.notify(
+                    f"Action failed: {exc}",
+                    title="Message action",
+                    severity="error",
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
 
 
     def show_assistant_actions(self, turn_id: int) -> None:
@@ -1248,7 +1274,13 @@ class CommandsMixin:
             if action == "revert":
                 user_prompt = ""
                 for m in self.messages:
-                    if m.get("role") == "user" and int(m.get("turn_id") or -1) == int(turn_id):
+                    if not isinstance(m, dict):
+                        continue
+                    try:
+                        m_turn = int(m.get("turn_id") or -1)
+                    except (TypeError, ValueError):
+                        continue
+                    if m.get("role") == "user" and m_turn == int(turn_id):
                         user_prompt = str(m.get("content", "")).strip()
                         break
                 if not user_prompt:
@@ -1266,7 +1298,18 @@ class CommandsMixin:
                     except Exception:
                         pass
 
-                reverted = self._revert_files(from_turn=int(turn_id))
+                try:
+                    reverted = self._revert_files(from_turn=int(turn_id))
+                except Exception as exc:
+                    reverted = []
+                    try:
+                        self.notify(
+                            f"Files could not be reverted: {exc}",
+                            severity="warning",
+                            timeout=4.0,
+                        )
+                    except Exception:
+                        pass
                 self._delete_turn(int(turn_id), keep_user=False, notify=False)
                 if user_prompt:
                     self._restore_prompt_to_input(user_prompt)
@@ -1399,9 +1442,24 @@ class CommandsMixin:
     def _subagent_target(self) -> Tuple[str, str]:
         """Which provider and model a subagent runs on.
 
-        Always uses the same provider and model as the main agent so subagents
-        share the exact active configuration.
+        In Orchestrator mode the active provider is the orchestrator itself,
+        which is not a model backend. Subagents therefore run on the preset's
+        Coder; Planner is the fallback when no Coder is configured.
         """
+        if getattr(self, "current_provider", "") == "orchestrator":
+            try:
+                preset = self.settings.get_orchestrator_preset(self.current_model_id)
+            except Exception:
+                preset = None
+            if preset:
+                prov = str(preset.get("coder_provider") or "").strip()
+                mod = str(preset.get("coder_model") or "").strip()
+                if not (prov and mod):
+                    prov = str(preset.get("planner_provider") or "").strip()
+                    mod = str(preset.get("planner_model") or "").strip()
+                if prov and mod:
+                    return (prov, mod)
+            return ("", "")
         return (self.current_provider, self.current_model_id)
 
 
@@ -1738,6 +1796,24 @@ class CommandsMixin:
                 fnds = list(getattr(b, "subagent_findings", []) or [])
                 hsty = list(getattr(b, "subagent_history", []) or [])
                 summ = str(res_d.get("summary", "") or (b_info.get("result", "") if b_info else "") or "")
+                started = getattr(b, "subagent_started", None)
+                live_elapsed = max(0.0, time.monotonic() - float(started)) if started else 0.0
+                wall_elapsed = 0.0
+                if isinstance(b_info, dict):
+                    started_wall = float(b_info.get("start_time") or 0.0)
+                    if started_wall > 0:
+                        wall_elapsed = max(0.0, time.time() - started_wall)
+                elapsed_val = max(
+                    float(getattr(b, "subagent_elapsed", 0.0) or 0.0),
+                    float(b_info.get("elapsed", 0.0) if b_info else 0.0),
+                    live_elapsed,
+                    wall_elapsed,
+                )
+                # thinking_elapsed is a reasoning-phase duration measured by the
+                # window from stream timestamps; it must not be inflated to the
+                # subagent's total runtime (that made a finished "Thinking" row
+                # keep counting).
+                think_val = float(getattr(b, "subagent_thinking_elapsed", 0.0) or 0.0)
                 if b_info and isinstance(b_info, dict):
                     if b_info.get("events") and len(b_info["events"]) > len(evs):
                         evs = list(b_info["events"])
@@ -1757,18 +1833,42 @@ class CommandsMixin:
                     "notes": nts,
                     "events": evs,
                     "status": getattr(b, "subagent_status", "running" if getattr(b, "tool_running", False) else "completed"),
-                    "elapsed": float(getattr(b, "subagent_elapsed", 0.0) or (b_info.get("elapsed", 0.0) if b_info else 0.0)),
+                    "elapsed": elapsed_val,
+                    "thinking_elapsed": think_val,
                     "tokens": int(getattr(b, "subagent_tokens", 0) or 0),
                     "error": getattr(b, "error_msg", "") if getattr(b, "has_error", False) else "",
                     "thinking": str(getattr(b, "thinking", "") or (b_info.get("thinking") if b_info else "") or ""),
+                    "stream": getattr(b, "subagent_stream", None) or (b_info.get("stream") if b_info else None),
                 })
             running = bool(getattr(block, "tool_running", False))
+            try:
+                from ...agent.tasks import BackgroundTaskManager
+                _bid = str(getattr(block, "subagent_id", "") or "")
+                _binfo = BackgroundTaskManager.get_instance().get_subagent(_bid) if _bid else None
+                if isinstance(_binfo, dict) and str(_binfo.get("status", "")).lower() == "running":
+                    running = True
+                    block.tool_running = True
+                    block.subagent_status = "running"
+            except Exception:
+                pass
+            current_agent = agents[idx - 1] if agents else {}
+            goal_val = (
+                str(getattr(block, "subagent_goal", "") or "").strip()
+                or str(current_agent.get("goal") or "").strip()
+            )
+            if not goal_val:
+                for msg in list(current_agent.get("history") or []):
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        cand = str(msg.get("content") or "").strip()
+                        if cand and not cand.startswith("[tool:"):
+                            goal_val = cand[:500]
+                            break
             self.push_screen(SubagentChatModal(
                 role=getattr(block, "subagent_role", "") or getattr(block, "target", "") or "Subagent",
-                goal=getattr(block, "subagent_goal", "") or "",
+                goal=goal_val,
                 system_prompt=getattr(block, "subagent_system", "") or "",
-                history=list(getattr(block, "subagent_history", []) or []),
-                findings=list(getattr(block, "subagent_findings", []) or []),
+                history=list(getattr(block, "subagent_history", []) or list(current_agent.get("history") or [])),
+                findings=list(getattr(block, "subagent_findings", []) or list(current_agent.get("findings") or [])),
                 agent_index=idx,
                 agent_total=len(agents),
                 agents=agents,

@@ -35,3 +35,4 @@ web/target/
 bin/cloudflared*
 bin/llama-vulkan/
 app/usage_stats.json
+.cmdaicode/

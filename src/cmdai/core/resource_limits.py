@@ -609,7 +609,7 @@ def resolve_context_limit(
     if provider_id == "localllmapi" or is_custom_server:
         try:
             import requests
-            from .providers import PROVIDERS_CATALOG, resolve_provider_base_url
+            from .providers import PROVIDERS_CATALOG, build_api_url, resolve_provider_base_url
 
             pinfo = PROVIDERS_CATALOG.get(provider_id)
             if pinfo:
@@ -623,7 +623,7 @@ def resolve_context_limit(
                 headers = {"Accept": "application/json"}
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"
-                m_url = base_url.rstrip("/") + (pinfo.models_endpoint or "/models")
+                m_url = build_api_url(base_url, pinfo.models_endpoint or "/models")
                 p_resp = requests.get(m_url, headers=headers, timeout=1.5)
                 if p_resp.status_code == 200:
                     p_data = p_resp.json()
@@ -658,7 +658,7 @@ def resolve_context_limit(
     # Try querying the active provider's own `/models` endpoint (including user-added custom_providers)
     try:
         import requests
-        from .providers import PROVIDERS_CATALOG, load_custom_providers, resolve_provider_base_url
+        from .providers import PROVIDERS_CATALOG, build_api_url, load_custom_providers, resolve_provider_base_url
         load_custom_providers()
         pinfo = PROVIDERS_CATALOG.get(provider_id)
         if pinfo and pinfo.base_url and pinfo.supports_remote_fetch and provider_id != "openrouter":
@@ -672,7 +672,7 @@ def resolve_context_limit(
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             base_url = resolve_provider_base_url(provider_id, pinfo.base_url)
-            m_url = base_url.rstrip("/") + (pinfo.models_endpoint or "/models")
+            m_url = build_api_url(base_url, pinfo.models_endpoint or "/models")
             p_resp = requests.get(m_url, headers=headers, timeout=2.5)
             if p_resp.status_code == 200:
                 p_data = p_resp.json()
