@@ -25,6 +25,21 @@ class ActionMenuModal(ModalScreen[str]):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self._closed = False
+
+    def _finish(self, action: str) -> None:
+        """Dismiss exactly once.
+
+        Enter (OptionList selects) and a click / double click can both post
+        OptionSelected; a second dismiss pops the screen underneath the menu.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.dismiss(action)
+        except Exception:
+            pass
 
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog"):
@@ -39,21 +54,24 @@ class ActionMenuModal(ModalScreen[str]):
             )
 
     def action_cancel(self) -> None:
-        self.dismiss("")
+        self._finish("")
 
     def action_pick_1(self) -> None:
-        self.dismiss("copy")
+        self._finish("copy")
 
     def action_pick_2(self) -> None:
-        self.dismiss("revert")
+        self._finish("revert")
 
     def action_pick_3(self) -> None:
-        self.dismiss("delete")
+        self._finish("delete")
 
     def action_select_action(self) -> None:
-        ol = self.query_one("#modal-list", OptionList)
-        if ol.highlighted is not None and ol.highlighted < len(self.ACTIONS):
-            self.dismiss(self.ACTIONS[ol.highlighted][0])
+        try:
+            ol = self.query_one("#modal-list", OptionList)
+            if ol.highlighted is not None and ol.highlighted < len(self.ACTIONS):
+                self._finish(self.ACTIONS[ol.highlighted][0])
+        except Exception:
+            return
 
     @on(OptionList.OptionSelected)
     def on_option_selected(self, event: OptionList.OptionSelected) -> None:

@@ -232,17 +232,18 @@ class WorkerMixin:
         except Exception:
             vcap = None
         if not vcap or not vcap.vision:
-            self.agent_ctx.pending_images.clear()
-            return
-        if self.current_provider == "local_gguf":
-                                                                                
-                                                                               
-            self.agent_ctx.pending_images.clear()
-            for m in reversed(payload_messages):
-                if m.get("role") == "user" and isinstance(m.get("content"), str):
-                    m["content"] += "\n[vision: %d image(s) captured but the local build has no image projector - describe them from paths if needed]" % len(pending)
-                    break
-            return
+            # Never block the user's image. Warn once that the model may not
+            # accept it; the provider's own error will be shown if it fails.
+            try:
+                self.call_from_thread(
+                    self.notify,
+                    "This model may not support vision. Sending the image anyway.",
+                    title="Vision",
+                    severity="warning",
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
         parts: List[Dict[str, Any]] = []
         for entry in pending:
             uri = self._image_to_data_uri(entry.get("path", ""))
@@ -270,8 +271,6 @@ class WorkerMixin:
         try:
             if not path or not os.path.exists(path):
                 return ""
-            if os.path.getsize(path) > 4_000_000:
-                return ""
             import base64
             try:
                 from PIL import Image
@@ -293,6 +292,10 @@ class WorkerMixin:
     def start_generation(self, user_prompt: str, resume_existing: bool = False) -> None:
         self.is_generating = True
         self.abort_requested = False
+        try:
+            self._update_meta_bars()
+        except Exception:
+            pass
         ui_cfg = (self.settings.config.get("ui") or {}) if hasattr(self, "settings") else {}
         self.auto_scroll_enabled = str(ui_cfg.get("scroll_on_send", "jump to latest") or "jump to latest").lower() != "keep position"
         self._last_user_scroll_time = 0.0
@@ -571,6 +574,7 @@ class WorkerMixin:
         api_key = self.settings.get_api_key(worker_provider)
         gen_params = dict(self.settings.config.get("generation", {}) or {})
         gen_params["workdir"] = worker_workdir
+        gen_params["session_id"] = worker_session_id
 
         def _on_tool_start(tool_name: str, target: str) -> None:
             worker_stats["tools_run"] = worker_stats.get("tools_run", 0) + 1
@@ -719,10 +723,29 @@ class WorkerMixin:
         orch_plan_nudged = [False]
         coder_consecutive_errors = [0]
         max_agent_turns = 15 if worker_provider == "local_gguf" else 25
+        # Plan mode is read-only for the whole turn: the Planner presents the
+        # plan and the Coder is never started, even via exit_plan_mode.
+        plan_only = bool(orch_active and worker_agent_mode == "plan")
+        plan_delivered = [False]
 
-        def _handoff_to_coder(plan_body: str, tool_call_ack: bool = False) -> None:
+        def _handoff_to_coder(plan_body: str, tool_call_ack: bool = False) -> bool:
             nonlocal orch_phase, worker_provider, worker_model_id
             p_text = str(plan_body or "").strip() or "Proceed with requested changes."
+            if plan_only:
+                # Publish the plan and stop. Do not switch models and do not
+                # enter the exec phase while the user is in Plan mode.
+                _on_tool_start("orchestrator", "Plan ready")
+                _on_tool_finish("orchestrator", "Plan ready", {"success": True, "content": p_text})
+                if tool_call_ack or p_text:
+                    _call_card("append_text_block", p_text)
+                    _add_message({"role": "assistant", "content": p_text})
+                    _rec_assistant(p_text)
+                _call_card("clear_generating_tool")
+                plan_delivered[0] = True
+                if self.current_session_id == worker_session_id:
+                    self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                self.call_from_thread(self.refresh)
+                return False
             c_prov = str((orch_preset or {}).get("coder_provider") or worker_provider).strip() or worker_provider
             c_mod = str((orch_preset or {}).get("coder_model") or worker_model_id).strip() or worker_model_id
             label = f"Planner → Coder ({c_mod})"
@@ -744,6 +767,7 @@ class WorkerMixin:
             worker_model_id = c_mod
             _call_card("clear_generating_tool")
             self.call_from_thread(self.refresh)
+            return True
 
         def _handoff_to_planner(reason_t: str, summary_t: str = "", auto_trigger: bool = False) -> bool:
             nonlocal orch_phase, orch_handoff_count, worker_provider, worker_model_id
@@ -780,7 +804,11 @@ class WorkerMixin:
             self.call_from_thread(self.refresh)
             return True
 
-        while not is_worker_aborted() and not stop_after_subagent_repeat[0]:
+        while (
+            not is_worker_aborted()
+            and not stop_after_subagent_repeat[0]
+            and not plan_delivered[0]
+        ):
             turn += 1
             if turn > max_agent_turns:
                 break
@@ -790,7 +818,7 @@ class WorkerMixin:
             if self.agent_ctx is not None:
                 self.agent_ctx.mode = (
                     "plan"
-                    if (orch_active and orch_phase == "plan")
+                    if (plan_only or (orch_active and orch_phase == "plan"))
                     else ("auto" if (orch_active and orch_phase == "exec" and worker_agent_mode == "plan") else worker_agent_mode)
                 )
             if worker_provider == "local_gguf" and orch_active:
@@ -1093,7 +1121,18 @@ class WorkerMixin:
 
             payload_messages = [{"role": "system", "content": sys_content}]
             from ...core.images import build_multimodal_content
-            img_max_dim = 1024 if worker_provider in ("localllmapi", "local_gguf") else 1600
+            img_max_dim = 0  # No arbitrary downscale; only the model/provider may limit it.
+            if has_attached_images and not has_vision:
+                try:
+                    self.call_from_thread(
+                        self.notify,
+                        "This model may not support vision. Sending the image anyway.",
+                        title="Vision",
+                        severity="warning",
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
             for wm in worker_messages:
                 if isinstance(wm, dict) and wm.get("role") == "user" and wm.get("images"):
                     mm_msg = dict(wm)
@@ -1107,16 +1146,28 @@ class WorkerMixin:
                     payload_messages.append(wm)
             self._attach_pending_images(payload_messages)
             if orch_active and orch_phase == "plan":
-                payload_messages.append({
-                    "role": "system",
-                    "content": (
-                        "[ORCHESTRATOR — PLANNER PHASE (READ ONLY)] write, edit, multi_edit, and command are DISABLED.\n"
-                        "- For a pure question or explanation that needs no edits, answer directly WITHOUT calling exit_plan_mode.\n"
-                        "- For a trivial single-line tweak, call exit_plan_mode immediately with a short plan.\n"
-                        "- Otherwise explore read-only, write a concrete plan (files, symbols, changes, verification, 'Re-plan if:'), "
-                        "and call exit_plan_mode(plan=\"...\") (or <tool:exit_plan_mode plan=\"...\" />) to hand off to the Coder model."
-                    ),
-                })
+                if plan_only:
+                    payload_messages.append({
+                        "role": "system",
+                        "content": (
+                            "[ORCHESTRATOR — PLANNER PHASE, PLAN MODE (READ ONLY)] write, edit, multi_edit, and command are DISABLED.\n"
+                            "- Execution is disabled in Plan mode: do NOT hand off to the Coder and do not start implementing.\n"
+                            "- Use only read-only tools as needed, then present ONE concrete plan to the user: files, symbols, changes, "
+                            "verification steps, and 'Re-plan if:'.\n"
+                            "- End your reply with the plan text. The user will switch to Code/Auto mode to execute it."
+                        ),
+                    })
+                else:
+                    payload_messages.append({
+                        "role": "system",
+                        "content": (
+                            "[ORCHESTRATOR — PLANNER PHASE (READ ONLY)] write, edit, multi_edit, and command are DISABLED.\n"
+                            "- For a pure question or explanation that needs no edits, answer directly WITHOUT calling exit_plan_mode.\n"
+                            "- For a trivial single-line tweak, call exit_plan_mode immediately with a short plan.\n"
+                            "- Otherwise explore read-only, write a concrete plan (files, symbols, changes, verification, 'Re-plan if:'), "
+                            "and call exit_plan_mode(plan=\"...\") (or <tool:exit_plan_mode plan=\"...\" />) to hand off to the Coder model."
+                        ),
+                    })
             elif orch_active and orch_phase == "exec":
                 payload_messages.append({
                     "role": "system",
@@ -1283,8 +1334,13 @@ class WorkerMixin:
 
             step_text = "".join(step_chunks) or resp or ""
             s_low = step_text.lower().strip()
+            is_vision_err = bool(
+                any(k in s_low for k in ("image", "vision", "multimodal"))
+                and any(k in s_low for k in ("400", "422", "unsupported", "not support", "invalid", "content type"))
+            )
             is_api_err = bool(
-                s_low.startswith("⚠ api error")
+                is_vision_err
+                or s_low.startswith("⚠ api error")
                 or s_low.startswith("api error")
                 or s_low.startswith("⚠ opencode local error")
                 or s_low.startswith("opencode local error")
@@ -1309,6 +1365,20 @@ class WorkerMixin:
                 _clear_live_step_state()
                 _call_card("finish_thinking")
                 _call_card("clear_generating_tool")
+                if is_vision_err:
+                    # Only a notification. The chat keeps the model's previous
+                    # answer instead of printing a localised provider error.
+                    _call_card("finish", 0.0, 0, 0.0)
+                    self.call_from_thread(self._update_meta_bars)
+                    self.call_from_thread(
+                        self.notify,
+                        "This model does not support vision.",
+                        title="Vision",
+                        severity="warning",
+                        timeout=4.0,
+                    )
+                    had_api_err = True
+                    break
                 clean_err = step_text.strip()
                 if not clean_err.startswith("⚠ API Error"):
                     clean_err = f"⚠ API Error: {clean_err}"
@@ -1573,7 +1643,13 @@ class WorkerMixin:
                     and has_action_trigger
                     and not is_worker_aborted()
                 ):
-                    if not orch_plan_nudged[0] and turn < 12:
+                    if plan_only:
+                        # Plan mode: the Planner's plain-text plan is the final
+                        # answer. Never nudge toward, or perform, a Coder handoff.
+                        if c_str:
+                            plan_delivered[0] = True
+                            break
+                    elif not orch_plan_nudged[0] and turn < 12:
                         orch_plan_nudged[0] = True
                         _add_message({
                             "role": "user",
@@ -1754,7 +1830,15 @@ class WorkerMixin:
                         tool_name, args = data
                         if tool_name == "exit_plan_mode" and orch_active and orch_phase == "plan" and orch_preset:
                             plan_text = str(args.get("plan") or args.get("content") or args.get("text") or "").strip() or "Proceed with requested changes."
-                            _add_tool_result_msg("exit_plan_mode", "Plan accepted. Handing off to Coder phase.")
+                            _add_tool_result_msg(
+                                "exit_plan_mode",
+                                (
+                                    "Plan recorded. Plan mode is active — execution stays disabled; "
+                                    "switch to Code or Auto mode to run it."
+                                )
+                                if plan_only else
+                                "Plan accepted. Handing off to Coder phase.",
+                            )
                             _flush_unanswered_native_tcs()
                             _handoff_to_coder(plan_text)
                             break
@@ -1845,20 +1929,43 @@ class WorkerMixin:
                                 t_name = getattr(prog, "current_tool", "") or ""
                                 t_arg = getattr(prog, "tool_arg", "") or ""
                                 p_role = str(getattr(prog, "role", "") or "")
-                                for s_ent in live_state.get("running_subagents") or []:
-                                    if (s_ent.get("role") or "") == p_role and s_ent.get("subagent_id") and t_name:
-                                        bg_mgr.update_subagent_tool(s_ent["subagent_id"], t_name, t_arg)
+                                p_sid = str(getattr(prog, "subagent_id", "") or "")
+
+                                # Match by identity first. Two subagents can share a
+                                # role, and a role-keyed match fed one agent's text
+                                # into the other's chat window. Role is only the
+                                # fallback for a backend that reports no id.
+                                def _is_mine(cand: Any) -> bool:
+                                    cand_sid = str(getattr(cand, "subagent_id", "") or "")
+                                    if p_sid:
+                                        return bool(cand_sid) and cand_sid == p_sid
+                                    return (getattr(cand, "subagent_role", "") or "") == p_role
+
+                                if t_name:
+                                    for s_ent in live_state.get("running_subagents") or []:
+                                        s_sid = str(s_ent.get("subagent_id") or "")
+                                        if not s_sid:
+                                            continue
+                                        if p_sid:
+                                            matched = s_sid == p_sid
+                                        else:
+                                            matched = (s_ent.get("role") or "") == p_role
+                                        if matched:
+                                            bg_mgr.update_subagent_tool(s_sid, t_name, t_arg)
                                 targets = []
-                                for cand in _by_role.get(p_role, []):
+                                for cand in (cand for cands in _by_role.values() for cand in cands):
+                                    if not _is_mine(cand):
+                                        continue
                                     if getattr(cand, "subagent_id", "") and t_name:
                                         bg_mgr.update_subagent_tool(cand.subagent_id, t_name, t_arg)
                                     if getattr(cand, "is_mounted", False) and cand not in targets and getattr(cand, "tool_running", False):
                                         targets.append(cand)
                                 if self.current_session_id == worker_session_id:
                                     for cand in getattr(_card(), "tool_blocks", []) or []:
-                                        if (getattr(cand, "subagent_role", "") or "") == p_role and getattr(cand, "tool_running", False):
-                                            if cand not in targets:
-                                                targets.append(cand)
+                                        if not _is_mine(cand):
+                                            continue
+                                        if getattr(cand, "tool_running", False) and cand not in targets:
+                                            targets.append(cand)
                                 for tgt in targets:
                                     try:
                                         self.call_from_thread(tgt.set_subagent_progress, prog)
@@ -1866,7 +1973,12 @@ class WorkerMixin:
                                         pass
 
                             def _sub_model_call(history: List[Dict[str, Any]], task: Any = None) -> str:
-                                task_sid = (getattr(task, "context", {}) or {}).get("subagent_id", "") if task and isinstance(getattr(task, "context", None), dict) else ""
+                                task_sid = str((getattr(task, "context", {}) or {}).get("subagent_id", "") if task and isinstance(getattr(task, "context", None), dict) else "")
+                                try:
+                                    from ...agent.subagents.stream import stream_from_task
+                                    sub_stream = stream_from_task(task, task_sid)
+                                except Exception:
+                                    sub_stream = None
                                 is_aborted_check = lambda: (
                                     self.abort_requested
                                     or getattr(task, "abort_requested", False)
@@ -1883,34 +1995,71 @@ class WorkerMixin:
                                 sub_params["workdir"] = os.path.abspath(workdir_target)
                                 sub_params["is_subagent"] = True
                                 sub_provider, sub_model = self._subagent_target()
+                                if not sub_provider or not sub_model:
+                                    return (
+                                        "Subagent failed: no Coder model is configured in the "
+                                        "active Orchestrator preset."
+                                    )
                                 role = str(getattr(task, "role", "") or "Subagent") if task else "Subagent"
                                 goal = str(getattr(task, "goal", "") or "") if task else ""
                                 sys_prompt = str(getattr(task, "system_prompt", "") or "") if task else ""
 
                                 sub_chunks: List[str] = []
                                 sub_rendered = [0]
+                                sub_stream_sent = [0]
                                 last_token_time = [0.0]
+                                last_stream_flush = [0.0]
+                                from ...agent.render import StreamingMarkupFilter, strip_internal_markup
+                                sub_text_filter = StreamingMarkupFilter(keep_thinking=True)
 
                                 def _flush_pending_text_as_event() -> None:
                                     if task is None:
                                         return
                                     accumulated_now = "".join(sub_chunks)
-                                    pending = accumulated_now[sub_rendered[0]:]
-                                    if pending:
-                                        from ...agent.runner import _strip_xml_tool_calls_clean
-                                        clean_p = _strip_xml_tool_calls_clean(pending).strip()
-                                        if clean_p:
-                                            existing_evs = getattr(task, "events", None)
-                                            if isinstance(existing_evs, list):
-                                                existing_evs.append({"type": "text", "content": clean_p})
+                                    pending = accumulated_now[sub_stream_sent[0]:]
+                                    sub_stream_sent[0] = len(accumulated_now)
+                                    clean_p = (sub_text_filter.feed(pending) + sub_text_filter.flush()).strip()
+                                    if clean_p:
+                                        existing_evs = getattr(task, "events", None)
+                                        if isinstance(existing_evs, list):
+                                            existing_evs.append({"type": "text", "content": clean_p})
+                                        if sub_stream is not None:
+                                            try:
+                                                sub_stream.append("text_delta", text=clean_p)
+                                            except Exception:
+                                                pass
                                     sub_rendered[0] = len(accumulated_now)
 
                                 sub_thinking_chunks: List[str] = []
+                                sub_thinking_ended = [False]
+
+                                def _mark_thinking_end() -> None:
+                                    """Tell the window this reasoning phase is over.
+
+                                    The mirror of the lead agent's ``finish`` on
+                                    the first content token: without this the
+                                    window can only guess the boundary from the
+                                    next tool/prose event, which arrives after
+                                    the model has finished emitting a tool tag.
+                                    """
+                                    if sub_thinking_ended[0] or not sub_thinking_chunks:
+                                        return
+                                    sub_thinking_ended[0] = True
+                                    if sub_stream is not None:
+                                        try:
+                                            sub_stream.append("thinking_end")
+                                        except Exception:
+                                            pass
 
                                 def _on_sub_thinking(chunk: str) -> None:
                                     if is_aborted_check():
                                         return
                                     sub_thinking_chunks.append(chunk)
+                                    if sub_stream is not None:
+                                        try:
+                                            sub_stream.append("thinking_delta", text=chunk)
+                                        except Exception:
+                                            pass
                                     full_think = "".join(sub_thinking_chunks)
                                     if task is not None:
                                         setattr(task, "thinking", full_think)
@@ -1933,7 +2082,9 @@ class WorkerMixin:
                                                 system_prompt=sys_prompt,
                                                 history=list(history),
                                                 events=list(getattr(task, "events", []) or []),
+                                                stream=sub_stream,
                                                 thought=full_think,
+                                                subagent_id=task_sid,
                                             ))
                                         except Exception:
                                             pass
@@ -1941,27 +2092,66 @@ class WorkerMixin:
                                 def _on_sub_token(chunk: str) -> None:
                                     if is_aborted_check():
                                         return
+                                    # The first content token after reasoning is
+                                    # the reasoning phase's true end.
+                                    _mark_thinking_end()
                                     sub_chunks.append(chunk)
                                     now_t = time.time()
+
+                                    # Prose is pushed to the window at the same
+                                    # cadence the lead agent uses (30 ms). The
+                                    # heavier progress payload below - it copies
+                                    # the history and every event - stays at 5 Hz
+                                    # so the UI thread is not flooded.
+                                    if now_t - last_stream_flush[0] >= 0.03:
+                                        last_stream_flush[0] = now_t
+                                        accumulated_now = "".join(sub_chunks)
+                                        if task is not None:
+                                            fresh = accumulated_now[sub_rendered[0]:]
+                                            setattr(task, "live_text", strip_internal_markup(fresh).strip())
+                                            # Stream only the new characters. The
+                                            # stateful filter holds back a tag
+                                            # split across deltas instead of
+                                            # printing its tail as prose.
+                                            stream_delta = accumulated_now[sub_stream_sent[0]:]
+                                            clean_delta = sub_text_filter.feed(stream_delta)
+                                            if clean_delta and sub_stream is not None:
+                                                try:
+                                                    sub_stream.append("text_delta", text=clean_delta)
+                                                except Exception:
+                                                    pass
+                                            sub_stream_sent[0] = len(accumulated_now)
+                                            # The filter is holding an unfinished
+                                            # tool tag; expose its name/target so
+                                            # the window can show the same live
+                                            # "Reading X" row the lead agent does.
+                                            try:
+                                                p_name, p_arg = sub_text_filter.pending_tool()
+                                            except Exception:
+                                                p_name, p_arg = "", ""
+                                            setattr(task, "_live_xml_tool_name", p_name)
+                                            setattr(task, "_live_xml_tool_arg", p_arg)
+
                                     if now_t - last_token_time[0] >= 0.2:
                                         last_token_time[0] = now_t
-                                        accumulated_now = "".join(sub_chunks)
-                                        fresh = accumulated_now[sub_rendered[0]:]
-                                        if task is not None:
-                                            from ...agent.runner import _strip_xml_tool_calls_clean
-                                            clean_fresh = _strip_xml_tool_calls_clean(fresh).strip()
-                                            setattr(task, "live_text", clean_fresh)
                                         try:
                                             from ...agent.subagents.models import SubagentProgress
+                                            st_tool = getattr(task, "_live_tool_name", "") or ""
+                                            st_arg = getattr(task, "_live_tool_arg", "") or ""
+                                            if not st_tool:
+                                                st_tool = getattr(task, "_live_xml_tool_name", "") or ""
+                                                st_arg = getattr(task, "_live_xml_tool_arg", "") or ""
                                             _on_sub_progress(SubagentProgress(
                                                 role=role, status="running",
-                                                current_tool=getattr(task, "_live_tool_name", "") or "",
-                                                tool_arg=getattr(task, "_live_tool_arg", "") or "",
+                                                current_tool=st_tool,
+                                                tool_arg=st_arg,
                                                 goal=goal,
                                                 system_prompt=sys_prompt,
                                                 history=list(history),
                                                 events=list(getattr(task, "events", []) or []),
-                                                thought=str(getattr(task, "live_text", "") or getattr(task, "thinking", "") or ""),
+                                                stream=sub_stream,
+                                                thought="",
+                                                subagent_id=task_sid,
                                             ))
                                         except Exception:
                                             pass
@@ -2000,6 +2190,16 @@ class WorkerMixin:
                                         setattr(task, "_live_tool_name", name)
                                         setattr(task, "_live_tool_arg", clean_target)
                                         setattr(task, "live_text", "")
+                                        if sub_stream is not None:
+                                            try:
+                                                sub_stream.append(
+                                                    "tool_start",
+                                                    tool_call_id=f"server_{name}_{clean_target}",
+                                                    tool=name,
+                                                    target=clean_target,
+                                                )
+                                            except Exception:
+                                                pass
 
                                     if phase not in ("running", "progress", "generating"):
                                         ok = (phase in ("done", "finished"))
@@ -2023,6 +2223,18 @@ class WorkerMixin:
                                                     existing_evs.append(outcome)
                                         except Exception:
                                             pass
+                                        if sub_stream is not None:
+                                            try:
+                                                sub_stream.append(
+                                                    "tool_result",
+                                                    tool_call_id=f"server_{name}_{clean_target}",
+                                                    tool=name,
+                                                    target=clean_target,
+                                                    result=outcome.get("result"),
+                                                    ok=ok,
+                                                )
+                                            except Exception:
+                                                pass
                                         sub_rendered[0] = len("".join(sub_chunks))
                                         setattr(task, "_live_tool_name", "")
                                         setattr(task, "_live_tool_arg", "")
@@ -2037,7 +2249,9 @@ class WorkerMixin:
                                             system_prompt=sys_prompt,
                                             history=list(history),
                                             events=list(getattr(task, "events", []) or []),
-                                            thought=str(getattr(task, "live_text", "") or ""),
+                                            stream=sub_stream,
+                                            thought="",
+                                            subagent_id=task_sid,
                                         ))
                                     except Exception:
                                         pass
@@ -2383,6 +2597,9 @@ class WorkerMixin:
                             idx += 1
 
                 _flush_unanswered_native_tcs()
+
+                if plan_delivered[0]:
+                    break
 
                 if is_worker_aborted():
                     break

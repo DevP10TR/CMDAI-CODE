@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -1940,7 +1941,7 @@ class AgentRunner:
         on_progress: Optional[Callable[[Any], None]] = None,
         is_local: Optional[bool] = None,
         model_call: Optional[Callable[[List[Dict[str, Any]]], str]] = None,
-        max_turns: int = 25,
+        max_turns: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Run a batch of <tool:subagent ... /> calls.
 
@@ -1969,8 +1970,15 @@ class AgentRunner:
             call_workdir = (raw.get("workdir") or self.workdir)
             wt_path = ""
             wt_branch = ""
+            wt_name = ""
             wt_flag = raw.get("worktree")
-            use_wt = wt_flag is True or str(wt_flag or "").strip().lower() in ("true", "1", "yes")
+            # Like Claude Code's isolation: worktree: every subagent runs in its
+            # own temporary branch by default. A caller can still opt out with
+            # worktree=false (for a non-git workspace or a truly read-only run).
+            if wt_flag is None:
+                use_wt = True
+            else:
+                use_wt = str(wt_flag).strip().lower() not in ("false", "0", "no", "off")
             if use_wt:
                 try:
                     from ..core.worktree import create_worktree
@@ -1979,12 +1987,19 @@ class AgentRunner:
                         call_workdir = str(wt_res["path"])
                         wt_path = call_workdir
                         wt_branch = str(wt_res.get("branch") or "")
+                        wt_name = str(wt_res.get("name") or "")
                 except Exception:
                     pass
             task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", "")}
+            try:
+                from .subagents.stream import SubagentStream
+                task_ctx["stream"] = SubagentStream(str(raw.get("_sid") or ""))
+            except Exception:
+                pass
             if wt_path:
                 task_ctx["worktree_path"] = wt_path
                 task_ctx["worktree_branch"] = wt_branch
+                task_ctx["worktree_name"] = wt_name
             task = SubagentTask(
                 role=role,
                 goal=goal,
@@ -2056,9 +2071,6 @@ class AgentRunner:
             provider = getattr(self, "provider_id", "local_gguf") or "local_gguf"
             is_local = provider in ("local_gguf", "local", "llama_cpp", "ollama")
 
-        if is_local and (max_turns is None or max_turns > 6):
-            max_turns = 6
-
         results = orch.execute_tasks(
             tasks,
             on_progress=on_progress,
@@ -2096,6 +2108,12 @@ class AgentRunner:
                            + str(r.summary or "").strip())
             else:
                 summary = r.summary
+            summary_low = str(summary or "").lower()
+            if any(
+                marker in summary_low
+                for marker in ("subagent failed", "unknown provider", "no coder model", "provider error")
+            ):
+                status = "failed"
             agent_entry: Dict[str, Any] = {
                 "role": r.role,
                 "goal": getattr(task, "goal", "") if task else "",
@@ -2107,7 +2125,16 @@ class AgentRunner:
                 "error": "" if status == "completed" else summary,
                 "history": history,
                 "events": list(r.events or []),
+                "thinking": str(getattr(r, "thinking", "") or ""),
                 "elapsed": float(r.elapsed or 0.0),
+                "stream": (
+                    getattr(
+                        (getattr(task, "context", {}) or {}).get("stream")
+                        if isinstance(getattr(task, "context", None), dict) else None,
+                        "to_list",
+                        lambda: [],
+                    )()
+                ),
                 "tools_all_failed": all_failed,
                 "system_prompt": r.system_prompt,
                 "tokens": int(r.tokens_in or 0) + int(r.tokens_out or 0),
@@ -2117,6 +2144,45 @@ class AgentRunner:
                 agent_entry["worktree_path"] = str(t_ctx["worktree_path"])
                 agent_entry["worktree_branch"] = str(t_ctx.get("worktree_branch") or "")
             agents.append(agent_entry)
+
+        # Claude-style cleanup: a subagent worktree with no changes is removed
+        # at once; one with work stays until the user reviews/merges it.
+        for task in tasks:
+            t_ctx = getattr(task, "context", None)
+            if not isinstance(t_ctx, dict) or not t_ctx.get("worktree_path"):
+                continue
+            wt_path = str(t_ctx.get("worktree_path") or "")
+            wt_name = str(t_ctx.get("worktree_name") or "")
+            try:
+                st = subprocess.run(
+                    ["git", "-C", wt_path, "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                clean = st.returncode == 0 and not (st.stdout or "").strip()
+                if clean:
+                    # A subagent may have committed instead of leaving a dirty
+                    # tree. A commit must keep the branch for review.
+                    base_rev = subprocess.run(
+                        ["git", "-C", self.workdir, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, timeout=10,
+                    ).stdout.strip()
+                    wt_rev = subprocess.run(
+                        ["git", "-C", wt_path, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, timeout=10,
+                    ).stdout.strip()
+                    clean = bool(base_rev and wt_rev and base_rev == wt_rev)
+            except Exception:
+                clean = False
+            if clean:
+                try:
+                    from ..core.worktree import remove_worktree
+                    remove_worktree(self.workdir, wt_name or wt_path, force=True, delete_branch=True)
+                except Exception:
+                    pass
+                for entry in agents:
+                    if entry.get("worktree_path") == wt_path:
+                        entry.pop("worktree_path", None)
+                        entry.pop("worktree_branch", None)
 
         total_tools = sum(a["tool_count"] for a in agents)
         total_notes = sum(len(a["notes"]) for a in agents)

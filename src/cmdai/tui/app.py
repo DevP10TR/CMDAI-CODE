@@ -314,6 +314,10 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
     ASK_TIMEOUT = 180.0
     META_MARKERS = ["⌬", "✻"]
     THINKING_MARKERS = ["⌬", "✻"]
+    # CMDAI's own two-glyph spinner, made visible with a soft colour pulse
+    # instead of replacing it with another client's braille frames.
+    # Blue-only palette: no purple/pink anywhere in the model bar spinner.
+    META_SPIN_COLORS = ["#58a6ff", "#388bfd", "#58a6ff", "#79c0ff"]
     _MENTION_SKIP_DIRS = {
         ".git", ".hg", ".svn", "__pycache__", "node_modules", "venv", ".venv",
         "env", "dist", "build", "target", ".mypy_cache", ".pytest_cache",
@@ -563,7 +567,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._refresh_capabilities()
         self.apply_configured_keybinds()
         self._update_meta_bars()
-        self._meta_spinner_timer = self.set_interval(0.08, self._tick_meta_spinner)
+        self._meta_spinner_timer = self.set_interval(0.16, self._tick_meta_spinner)
         try:
             self.screen_change_signal.subscribe(self, lambda _s: self._sync_modal_visibility())
         except Exception:
@@ -621,6 +625,14 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             pass
 
     def push_screen(self, screen, callback=None, wait_for_dismiss: bool = False, *, mode: Optional[str] = None):
+        if isinstance(screen, ModalScreen):
+            # Textual re-renders every app-wide notification on the new
+            # screen's toast rack. Clear them so no toast paints over the
+            # modal header; fresh notifications are deferred by UIMixin.notify.
+            try:
+                self._notifications.clear()
+            except Exception:
+                pass
         res = super().push_screen(screen, callback=callback, wait_for_dismiss=wait_for_dismiss, mode=mode)
         self._sync_modal_visibility()
         self.call_after_refresh(self._sync_modal_visibility)
@@ -630,6 +642,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         res = super().pop_screen()
         self._sync_modal_visibility()
         self.call_after_refresh(self._sync_modal_visibility)
+        self._flush_deferred_toasts()
+        self._restore_live_view()
         return res
 
 

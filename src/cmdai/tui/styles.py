@@ -349,7 +349,9 @@ Tooltip.-timeline-tooltip {
 .assistant-card {
     background: transparent;
     border: none;
-    padding: 1 3;
+    /* One line of edge spacing, not two: the outer margin already provides
+       the top/bottom gap, and the inner vertical padding doubled it. */
+    padding: 0 3;
     margin: 1 0;
     width: 100%;
     color: #e6edf3;
@@ -447,12 +449,11 @@ Tooltip.-timeline-tooltip {
 }
 
 /* A subagent window has nothing after the footer - the task dock is above it -
-   so the last line of the report sat hard against the bottom edge. One line
-   under it. Scoped to the subagent card on purpose: the lead agent's turns are
-   separated by the next user message, so adding a line there would add a line
-   between every pair of turns. */
+   so the last line of the report sat hard against the bottom edge. The dock's
+   own top padding already supplies that line; an extra margin here made the
+   window show two blank lines at the bottom instead of one. */
 .subagent-card .card-footer {
-    margin-bottom: 1;
+    margin-bottom: 0;
 }
 
 
@@ -1060,6 +1061,19 @@ Input .input--cursor {
     overflow-x: hidden;
     scrollbar-size-vertical: 0;
     scrollbar-size-horizontal: 0;
+}
+
+/* Saved Conversations (/sessions): fixed-height dialog and a list that is a
+   real scroll region, matching /models. The number of visible rows never
+   changes, so moving the highlight can't resize or re-measure anything. */
+#modal-dialog.sessions-dialog.sessions-nav {
+    height: 26;
+    max-height: 84%;
+}
+
+#modal-dialog.sessions-dialog.sessions-nav #modal-list {
+    height: 1fr;
+    max-height: 100%;
 }
 
 /* MCP servers: rows stay one line, prose goes in the line at the bottom. */
