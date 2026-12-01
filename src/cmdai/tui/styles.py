@@ -349,10 +349,11 @@ Tooltip.-timeline-tooltip {
 .assistant-card {
     background: transparent;
     border: none;
-    /* One line of edge spacing, not two: the outer margin already provides
-       the top/bottom gap, and the inner vertical padding doubled it. */
+    /* The first block needs one line above it; every following gap comes from
+       the block above it. Keeping a bottom margin here as well doubled the
+       gap at the end of the turn. */
     padding: 0 3;
-    margin: 1 0;
+    margin: 1 0 0 0;
     width: 100%;
     color: #e6edf3;
     min-height: 0;
@@ -428,7 +429,9 @@ Tooltip.-timeline-tooltip {
     height: auto;
     width: 100%;
     padding: 0;
-    margin: 1 0;
+    /* Bottom-only spacing. Two adjacent blocks each contributing a top and a
+       bottom margin produced the two blank lines seen between sections. */
+    margin: 0 0 1 0;
     background: transparent;
 }
 
@@ -443,17 +446,18 @@ Tooltip.-timeline-tooltip {
 .card-footer {
     height: 1;
     width: 100%;
-    margin-top: 1;
+    /* The block above already contributes one line; a top margin here made
+       the footer sit two lines below the last text. */
+    margin-top: 0;
     padding: 0;
     color: #8b949e;
 }
 
-/* A subagent window has nothing after the footer - the task dock is above it -
-   so the last line of the report sat hard against the bottom edge. The dock's
-   own top padding already supplies that line; an extra margin here made the
-   window show two blank lines at the bottom instead of one. */
+/* The dock no longer supplies a top line; the footer supplies the one line
+   under the report instead, so the bottom spacing is the same whether the
+   footer is visible (finished run) or absent (still streaming). */
 .subagent-card .card-footer {
-    margin-bottom: 0;
+    margin-bottom: 1;
 }
 
 
