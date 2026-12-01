@@ -872,7 +872,11 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             cs.styles.scrollbar_size_vertical = 1 if bool(ui.get("chat_scrollbar", False)) else 0
             density = str(ui.get("chat_density", "comfortable") or "comfortable").lower()
             pad_map = {"compact": (0, 1), "comfortable": (1, 3), "spacious": (2, 5)}
-            cs.styles.padding = pad_map.get(density, (1, 3))
+            v, h = pad_map.get(density, (1, 3))
+            # No top padding: the first row of the chat sits directly under the
+            # session tabs. The card/body supply their own spacing, so an extra
+            # top inset here read as a second margin. The bottom inset stays.
+            cs.styles.padding = (0, h, v, h)
         except Exception:
             pass
 

@@ -1063,6 +1063,9 @@ class UIMixin:
             self.query_one("#jump-to-new", Static).update(
                 "[b #58a6ff]more below[/] [b #58a6ff]↓[/]" if visible else ""
             )
+            # Pull the dock up by one row while the hint is visible, so the
+            # hint occupies the existing gap instead of adding a second line.
+            self.query_one("#bottom-dock").set_class(visible, "jump-visible")
         except Exception:
             pass
 
