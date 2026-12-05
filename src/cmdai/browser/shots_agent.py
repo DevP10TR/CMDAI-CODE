@@ -67,14 +67,27 @@ def run_shots_agent(
 
     settings = get_settings()
     cfg = settings.config or {}
-    provider, model_id, api_key = _resolve_browser_model(settings)
+    provider, model_id, api_key, model_label = _resolve_browser_model(settings)
+    if not provider or not model_id:
+        return {
+            "success": False,
+            "error": (
+                "No usable shots model is configured. Pick a real provider/model "
+                "(or a valid Orchestrator preset) in /models."
+            ),
+        }
     gen_params = dict(cfg.get("generation") or {})
     gen_params["max_tokens"] = min(int(gen_params.get("max_tokens") or 1024), 1024)
 
     allow_vision = False
     try:
+        from ..core.capabilities import refresh_model_capability
         cap = get_model_capability(model_id, provider, api_key=api_key, timeout=0.6)
         allow_vision = bool(cap.vision) and provider != "local_gguf"
+        if not allow_vision and provider not in ("local_gguf", "localllmapi"):
+            fresh = refresh_model_capability(provider, model_id, api_key, timeout=2.0)
+            if fresh is not None:
+                allow_vision = bool(fresh.vision) and provider != "local_gguf"
     except Exception:
         allow_vision = provider != "local_gguf"
 
@@ -341,7 +354,7 @@ def run_shots_agent(
         summary_txt = final_summary or f"Captured {len(captures)} screenshots."
         eng.last_session = {
             "mode": "shots",
-            "model": model_id or provider,
+            "model": f"{model_label} · {model_id}" if model_label else (model_id or provider),
             "url": display_target or url,
             "title": initial_title or display_target or url,
             "favicon": initial_favicon or eng.favicon,

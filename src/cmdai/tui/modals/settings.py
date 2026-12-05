@@ -85,9 +85,11 @@ class _PermModeBar(Horizontal):
             self.styles.background = "#1c2430" if is_selected else surface_hex
         except Exception:
             pass
-        for pm in ("auto", "plan", "code"):
+        for btn in self.children:
+            if not isinstance(btn, _PermModeBtn):
+                continue
+            pm = btn.mode_id
             try:
-                btn = self.query_one(f"#perm-mode-{pm}", _PermModeBtn)
                 is_act = pm == active_mode
                 btn.set_class(is_act, "is-active")
                 if is_act:
@@ -443,6 +445,11 @@ class SettingsModal(ModalScreen[bool]):
         self._status_notice: Tuple[str, str] = ("", "")
         self._visible_items: List[Dict[str, Any]] = []
         self._row_widgets: List[_SettingRow] = []
+        # The permission bar is rebuilt on every search/resize. Fixed widget
+        # IDs would collide with the previous copy while Textual prunes it, so
+        # each rebuild gets a fresh suffix and the buttons are kept by reference.
+        self._rebuild_token: int = 0
+        self._perm_btn_map: Dict[str, _PermModeBtn] = {}
 
         cfg_mode = str(self.settings.config.get("agent", {}).get("mode") or "auto").lower()
         self._perm_mode: str = cfg_mode if cfg_mode in ("auto", "plan", "code") else "auto"
@@ -533,8 +540,7 @@ class SettingsModal(ModalScreen[bool]):
         except Exception:
             pass
         try:
-            for pm in ("auto", "plan", "code"):
-                pbtn = self.query_one(f"#perm-mode-{pm}", _PermModeBtn)
+            for pm, pbtn in self._perm_btn_map.items():
                 pbtn.styles.color = acc if pm == self._perm_mode else "#8b949e"
         except Exception:
             pass
@@ -597,9 +603,8 @@ class SettingsModal(ModalScreen[bool]):
         if mode_id not in ("auto", "plan", "code") or mode_id == self._perm_mode:
             return
         self._perm_mode = mode_id
-        for pm in ("auto", "plan", "code"):
+        for pm, btn in self._perm_btn_map.items():
             try:
-                btn = self.query_one(f"#perm-mode-{pm}", _PermModeBtn)
                 btn.set_class(pm == mode_id, "is-active")
             except Exception:
                 pass
@@ -824,10 +829,20 @@ class SettingsModal(ModalScreen[bool]):
                 "tab": "session",
                 "group": "Agent & Orchestrator",
                 "label": "Orchestrator Max Handoffs",
-                "desc": "Maximum Planner ↔ Coder handoff cycles per orchestrator turn.",
+                "desc": "Maximum Planner ↔ Coder handoff cycles per orchestrator turn. 0 = unlimited.",
                 "kind": "cycle",
-                "get": lambda: str(int(self.settings.config.get("orchestrator", {}).get("max_handoffs", 4) or 4)),
-                "act": lambda step: self._cycle_path("orchestrator", "max_handoffs", [1, 2, 3, 4, 6, 8, 12], 4, step),
+                "get": lambda: (
+                    "unlimited"
+                    if int(self.settings.config.get("orchestrator", {}).get("max_handoffs", 0) or 0) <= 0
+                    else str(int(self.settings.config.get("orchestrator", {}).get("max_handoffs", 0) or 0))
+                ),
+                "act": lambda step: self._cycle_path(
+                    "orchestrator",
+                    "max_handoffs",
+                    [0, 1, 2, 3, 4, 6, 8, 12],
+                    0,
+                    step,
+                ),
             },
         ]
 
@@ -1103,27 +1118,33 @@ class SettingsModal(ModalScreen[bool]):
                 cls = "settings-group-hdr settings-group-hdr-first" if row_idx == 0 else "settings-group-hdr"
                 to_mount.append(Static(self._section_heading(grp_title, avail_w), classes=cls))
                 if it["group"] == "Tool Permissions":
-                    bar = _PermModeBar(
-                        _PermModeBtn(
-                            "auto",
-                            "auto",
-                            id="perm-mode-auto",
-                            classes="perm-mode-btn is-active" if self._perm_mode == "auto" else "perm-mode-btn",
-                        ),
-                        _PermModeBtn(
-                            "plan",
-                            "plan",
-                            id="perm-mode-plan",
-                            classes="perm-mode-btn is-active" if self._perm_mode == "plan" else "perm-mode-btn",
-                        ),
-                        _PermModeBtn(
-                            "code",
-                            "code",
-                            id="perm-mode-code",
-                            classes="perm-mode-btn is-active" if self._perm_mode == "code" else "perm-mode-btn",
-                        ),
-                        id="perm-mode-bar",
+                    self._rebuild_token += 1
+                    tok = self._rebuild_token
+                    btn_auto = _PermModeBtn(
+                        "auto",
+                        "auto",
+                        id=f"perm-mode-auto-{tok}",
+                        classes="perm-mode-btn is-active" if self._perm_mode == "auto" else "perm-mode-btn",
                     )
+                    btn_plan = _PermModeBtn(
+                        "plan",
+                        "plan",
+                        id=f"perm-mode-plan-{tok}",
+                        classes="perm-mode-btn is-active" if self._perm_mode == "plan" else "perm-mode-btn",
+                    )
+                    btn_code = _PermModeBtn(
+                        "code",
+                        "code",
+                        id=f"perm-mode-code-{tok}",
+                        classes="perm-mode-btn is-active" if self._perm_mode == "code" else "perm-mode-btn",
+                    )
+                    bar = _PermModeBar(
+                        btn_auto,
+                        btn_plan,
+                        btn_code,
+                        id=f"perm-mode-bar-{tok}",
+                    )
+                    self._perm_btn_map = {"auto": btn_auto, "plan": btn_plan, "code": btn_code}
                     to_mount.append(bar)
                     self._row_widgets.append(bar)
                     self._visible_items.append({

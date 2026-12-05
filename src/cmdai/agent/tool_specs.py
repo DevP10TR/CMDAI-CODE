@@ -348,8 +348,12 @@ _TINY_CORE_TOOLS = frozenset({
 })
 
 
-def get_native_tool_schemas(mode: str = "auto", profile: str = "full") -> List[Dict[str, Any]]:
-    """Return list of standard JSON Schema tool objects formatted for OpenAI/OpenRouter/Anthropic API calls."""
+def get_native_tool_schemas(mode: str = "auto", profile: str = "full", vision: Optional[bool] = None) -> List[Dict[str, Any]]:
+    """Return list of standard JSON Schema tool objects formatted for OpenAI/OpenRouter/Anthropic API calls.
+
+    ``vision=False`` removes the vision tool from the list: advertising it to a
+    text-only model only makes it call a tool that answers with an error.
+    """
     mode_l = str(mode or "auto").strip().lower()
     prof_l = str(profile or "full").strip().lower()
     is_plan = mode_l in ("plan", "orchestrator_plan")
@@ -363,6 +367,8 @@ def get_native_tool_schemas(mode: str = "auto", profile: str = "full") -> List[D
     for tool in TOOL_DEFINITIONS:
         tname = str(tool.get("name") or "")
         if prof_l == "tiny" and tname not in _TINY_CORE_TOOLS:
+            continue
+        if tname == "vision" and vision is False:
             continue
         if tname == "exit_plan_mode" and mode_l != "orchestrator_plan":
             continue

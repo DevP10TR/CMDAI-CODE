@@ -101,6 +101,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         pinned_files: Dict[str, str] = None,
         max_context: int = 8192,
         provider: str = "",
+        display_name: str = "",
         workdir: str = ".",
         session_stats: Optional[Dict[str, Any]] = None,
         **kwargs
@@ -108,6 +109,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         super().__init__(**kwargs)
         self.model_id = model_id
         self.provider = provider
+        self.display_name = str(display_name or "").strip()
         self.system_prompt = system_prompt or ""
         self.messages = messages or []
         self.pinned_files = dict(pinned_files or {})
@@ -142,8 +144,12 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         if self.session_stats:
             session_tokens = int(self.session_stats.get("tokens_in", 0) or 0) + int(self.session_stats.get("tokens_out", 0) or 0)
 
+        model_label = self.display_name or self.model_id
+        model_detail = self.provider or "active"
+        if self.display_name and self.model_id:
+            model_detail = f"{self.model_id} · {model_detail}"
         lines = [
-            f"[dim]Model:[/]          [bold white]{self.model_id}[/] [dim]({self.provider or 'active'})[/dim]",
+            f"[dim]Model:[/]          [bold white]{model_label}[/] [dim]({model_detail})[/dim]",
             f"[dim]Active Window:[/]  [bold #58a6ff]{total_used:,}[/] [dim]/ {self.max_context:,} tokens ({pct}%)[/dim] [dim](for Summarizing)[/dim]",
             f"{bar}",
             f"[dim]Session Usage:[/]  [bold #bc8cff]{session_tokens:,}[/] [dim]tokens cumulative (API total)[/dim]\n",
@@ -158,7 +164,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         if levels:
             budget = budget_for(
                 self.provider or "", active_reasoning,
-                cap.context_limit if cap else 0,
+                (cap.context_limit if cap and cap.context_limit else self.max_context),
             )
             lines.extend([
                 f"  [b #3fb950]•[/] Status:          [b #3fb950]Detected[/]",
