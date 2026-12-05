@@ -49,6 +49,8 @@ from ...core.notifier import send_desktop_notification
 from ...core.exporter import export_session_to_html
 from ...core.releases import is_newer as _is_newer
 from ...core.custom_extensions import run_session_start_hooks, run_stop_hooks
+from ...core.handoffs import handoff_allowed, resolve_handoff_limit
+from ...core.live_code import canonical_tool_name as _canonical_tool_name
 from ...core.providers import TOOL_COMPLETE_PATTERNS, is_stream_tool_or_turn_complete
 from ..modals.actions import ActionMenuModal
 from ..modals.approval import EditInspectModal
@@ -113,6 +115,24 @@ def _match_agents_to_calls(
     return paired
 
 
+def _cap_live_text(text: str, limit: int = 6000) -> str:
+    """Keep only the tail of a streaming body for the live preview.
+
+    A 1600-line write is ~100 KB. Passing the whole thing to the widget on every
+    update rebuilt a huge renderable and blocked the UI thread (the spinner
+    looked frozen). The tail is what a user watches anyway.
+    """
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    # Prefer a line boundary so the preview does not start mid-token.
+    cut = s[-limit:]
+    nl = cut.find("\n")
+    if 0 <= nl < 200:
+        cut = cut[nl + 1:]
+    return "…\n" + cut
+
+
 class WorkerMixin:
     """Mixin for CMDAICodeTUI."""
 
@@ -123,10 +143,56 @@ class WorkerMixin:
         chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
         block = ToolBlock("summarizing", "")
         block.styles.padding = (0, 3)
+        block.set_expanded(True)
+        block.auto_expanded = True
         chat_scroll.mount(block)
         chat_scroll.scroll_end(animate=False)
 
+        self._compacting = True
         self._summarize_worker(block, auto)
+
+
+    def _summarization_target(self, phase: Optional[str] = None) -> Tuple[str, str]:
+        """The model that owns the current phase (planner in plan, coder in exec)."""
+        from ...core.model_labels import resolve_runtime_model
+
+        ph = str(phase or getattr(self, "_orch_phase", "plan") or "plan").lower()
+        prefer = "coder" if ph == "exec" else "planner"
+        prov, mod, _label = resolve_runtime_model(
+            self.current_provider, self.current_model_id, self.settings, prefer=prefer
+        )
+        return prov or self.current_provider, mod or self.current_model_id
+
+
+    def _summary_state(self) -> Dict[str, Any]:
+        """Plan/checklist/phase data that must survive compaction."""
+        ctx = getattr(self, "agent_ctx", None)
+        todos = list(getattr(ctx, "todo_list", None) or [])
+        phase = str(getattr(self, "_orch_phase", "") or "")
+        plan_text = str(getattr(self, "_active_plan_text", "") or "")
+        next_step = ""
+        for item in todos:
+            if isinstance(item, dict):
+                if item.get("done") or item.get("completed"):
+                    continue
+                next_step = str(item.get("text") or item.get("step") or "").strip()
+            else:
+                next_step = str(item or "").strip()
+            if next_step:
+                break
+        if not next_step and phase == "plan":
+            polish = False
+            try:
+                polish = detect_conversation_language(self.messages) == "pl"
+            except Exception:
+                polish = False
+            next_step = "dokończ plan i wywołaj exit_plan_mode" if polish else "finish the plan and call exit_plan_mode"
+        return {
+            "todo_list": todos,
+            "phase": phase,
+            "plan_text": plan_text,
+            "next_step": next_step,
+        }
 
 
     def _run_summarization_call(
@@ -138,6 +204,10 @@ class WorkerMixin:
     ) -> Tuple[str, str]:
         prov = provider_id or self.current_provider
         mod = model_id or self.current_model_id
+        if str(prov).lower() == "orchestrator" or str(mod).startswith("orch_"):
+            prov, mod = self._summarization_target()
+        if str(prov).lower() == "orchestrator" or not prov or not mod:
+            return "", "No usable planner/coder model is configured for this Orchestrator preset."
         api_key = self.settings.get_api_key(prov)
         try:
             if prov == "local_gguf":
@@ -164,63 +234,90 @@ class WorkerMixin:
 
     @work(thread=True)
     def _summarize_worker(self, tool_block: ToolBlock, auto: bool = False) -> None:
-        ctx_limit = self._dynamic_limit()
-        if self.current_provider == "local_gguf":
-            loaded_n_ctx = int(getattr(self.gguf_loader, "current_n_ctx", 0) or 0)
-            if loaded_n_ctx > 0:
-                ctx_limit = min(ctx_limit, loaded_n_ctx)
-        payload = build_summarization_payload(
-            self.messages,
-            last_modified_files=getattr(self, "_last_modified_files", None),
-            max_budget_tokens=min(2500, max(1200, ctx_limit // 2)),
-        )
+        try:
+            phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+            sum_prov, sum_mod = self._summarization_target(phase)
+            ctx_limit = self._dynamic_limit(prefer=phase)
+            if sum_prov == "local_gguf":
+                loaded_n_ctx = int(getattr(self.gguf_loader, "current_n_ctx", 0) or 0)
+                if loaded_n_ctx > 0:
+                    ctx_limit = min(ctx_limit, loaded_n_ctx)
+            state = self._summary_state()
+            payload = build_summarization_payload(
+                self.messages,
+                last_modified_files=getattr(self, "_last_modified_files", None),
+                max_budget_tokens=min(2500, max(1200, ctx_limit // 2)),
+                todo_list=state["todo_list"],
+                phase=state["phase"],
+                plan_text=state["plan_text"],
+                next_step=state["next_step"],
+            )
 
-        def _on_sum_chunk(chunk: str) -> None:
-            if chunk:
+            def _on_sum_chunk(chunk: str) -> None:
+                if chunk:
+                    try:
+                        self.call_from_thread(tool_block.append_summary_chunk, chunk)
+                    except Exception:
+                        pass
+
+            summary_text, sum_err = self._run_summarization_call(
+                payload,
+                on_chunk=_on_sum_chunk,
+                provider_id=sum_prov,
+                model_id=sum_mod,
+            )
+            is_err = bool(sum_err) or is_summarization_error_text(summary_text)
+            if is_err:
+                err_detail = sum_err or (summary_text.strip()[:120] if summary_text else "Model returned empty summary.")
                 try:
-                    self.call_from_thread(tool_block.append_summary_chunk, chunk)
+                    self.call_from_thread(
+                        self.notify,
+                        f"Summarization fallback used: {err_detail}",
+                        title="Summarize",
+                        severity="warning",
+                        timeout=5.0,
+                    )
                 except Exception:
                     pass
 
-        summary_text, sum_err = self._run_summarization_call(payload, on_chunk=_on_sum_chunk)
-        is_err = bool(sum_err) or is_summarization_error_text(summary_text)
-        if is_err:
-            err_detail = sum_err or (summary_text.strip()[:120] if summary_text else "Model returned empty summary.")
-            try:
-                self.call_from_thread(
-                    self.notify,
-                    f"Summarization fallback used: {err_detail}",
-                    title="Summarize",
-                    severity="warning",
-                    timeout=5.0,
-                )
-            except Exception:
-                pass
+            handoff_content = format_compacted_handoff(
+                summary_text if not is_err else "",
+                last_modified_files=getattr(self, "_last_modified_files", None),
+                lang=detect_conversation_language(self.messages),
+                todo_list=state["todo_list"],
+                phase=state["phase"],
+                plan_text=state["plan_text"],
+                next_step=state["next_step"],
+                reason=sum_err,
+            )
 
-        handoff_content = format_compacted_handoff(
-            summary_text if not is_err else "",
-            last_modified_files=getattr(self, "_last_modified_files", None),
-            lang=detect_conversation_language(self.messages),
-        )
+            init_goal = self.messages[0]["content"][:300] if self.messages else ""
+            self.messages = [
+                {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
+                {"role": "assistant", "content": handoff_content.strip()},
+            ]
 
-        init_goal = self.messages[0]["content"][:300] if self.messages else ""
-        self.messages = [
-            {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
-            {"role": "assistant", "content": handoff_content.strip()},
-        ]
+            def _update_ui():
+                try:
+                    sum_res = {"success": True, "summary": handoff_content.strip()}
+                    tool_block.finish(sum_res)
+                    self._record_tool("summarizing", "", sum_res)
+                    self._save_current_session()
+                    chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
+                    chat_scroll.scroll_end(animate=False)
+                    draft = getattr(self, "_post_summary_prompt", "")
+                    if draft:
+                        self._post_summary_prompt = ""
+                        sel = "#prompt-input" if getattr(self, "in_chat_mode", False) else "#hero-prompt-input"
+                        inp = self.query_one(sel, AutoExpandingInput)
+                        inp.text = draft
+                        inp.focus()
+                except Exception:
+                    pass
 
-        def _update_ui():
-            try:
-                sum_res = {"success": True, "summary": handoff_content.strip()}
-                tool_block.finish(sum_res)
-                self._record_tool("summarizing", "", sum_res)
-                self._save_current_session()
-                chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
-                chat_scroll.scroll_end(animate=False)
-            except Exception:
-                pass
-
-        self.call_from_thread(_update_ui)
+            self.call_from_thread(_update_ui)
+        finally:
+            self._compacting = False
 
 
     def _attach_pending_images(self, payload_messages: List[Dict[str, Any]]) -> None:
@@ -433,7 +530,8 @@ class WorkerMixin:
                 if (not was_aborted or force_send_now) and self._get_prompt_queue(worker_sid):
                     self.call_from_thread(self._drain_prompt_queue, str(worker_sid))
             if self.current_session_id == worker_sid:
-                self.call_from_thread(self._save_current_session)
+                if not live_info.get("session_saved"):
+                    self.call_from_thread(self._save_current_session)
                 if is_still_active_worker:
                     self.call_from_thread(self._maybe_auto_name_session)
             else:
@@ -480,8 +578,18 @@ class WorkerMixin:
             and str(orch_preset.get("coder_model") or "").strip()
         )
         orch_phase = "plan" if orch_active else ""
+        if orch_active:
+            self._orch_phase = orch_phase or "plan"
+        else:
+            self._orch_phase = ""
         orch_handoff_count = 0
-        orch_max_handoffs = int((orch_preset or {}).get("max_handoffs") or orch_cfg.get("max_handoffs", 4) or 4)
+        orch_max_handoffs = resolve_handoff_limit(orch_preset, orch_cfg)
+
+        def _handoff_allowed() -> bool:
+            # 0 / missing means unlimited; a positive value caps the number of
+            # Coder → Planner hand-backs within this turn.
+            return handoff_allowed(orch_handoff_count, orch_max_handoffs)
+
         if orch_active and orch_preset:
             worker_provider = str(orch_preset.get("planner_provider") or worker_provider).strip() or worker_provider
             worker_model_id = str(orch_preset.get("planner_model") or worker_model_id).strip()
@@ -533,7 +641,34 @@ class WorkerMixin:
             live_state["live_tool_gen"] = None
             live_state["running_tool"] = None
 
+        # State for the tool call currently being written by the model. It is
+        # kept across token deltas so the renderer never has to re-scan the
+        # whole (possibly 100 KB) buffer on every token.
+        tool_gen_state: Dict[str, Any] = {
+            "name": "",
+            "target": "",
+            "start": -1,
+            "body_start": -1,
+            "scanned": 0,
+            "last_render": 0.0,
+            "text_len": -1,
+            "is_json": False,
+        }
+
+        def _reset_tool_gen_state() -> None:
+            tool_gen_state.update({
+                "name": "",
+                "target": "",
+                "start": -1,
+                "body_start": -1,
+                "scanned": 0,
+                "last_render": 0.0,
+                "text_len": -1,
+                "is_json": False,
+            })
+
         def _prepare_next_turn() -> None:
+            _reset_tool_gen_state()
             _clear_live_step_state()
             _call_card("prepare_for_next_turn")
 
@@ -596,9 +731,67 @@ class WorkerMixin:
                 "started_at": time.time(),
                 "summary_chunks": [],
             }
-            _call_card("add_tool", tool_name, target)
+            _call_card("add_tool", tool_name, target, started_at=float(live_state.get("step_started_at") or 0.0))
             if self.current_session_id == worker_session_id:
                 self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+
+        def _on_native_tool_progress(tool_name: str, raw_args: str) -> None:
+            """Show a native (JSON) tool call while its arguments are streaming.
+
+            OpenAI-compatible and Anthropic providers send tool arguments as
+            deltas; before this handler the TUI saw nothing until the stream
+            ended, so the card appeared after the fact with a 0.2 s timer.
+            """
+            name = str(tool_name or "").strip()
+            if not name or is_worker_aborted():
+                return
+            name = _canonical_tool_name(name)
+            if self._is_silent_tool_call(name, ""):
+                return
+            live_state["thinking_finished"] = True
+            _call_card("finish_thinking")
+            args = str(raw_args or "")
+
+            target = ""
+            m = re.search(
+                r'"(?:path|file|filePath|filepath|file_path|filename|file_name|dest|destination|target)"\s*:\s*"((?:\\.|[^"\\])*)"?',
+                args,
+                flags=re.IGNORECASE,
+            )
+            if m:
+                target = m.group(1).replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
+                if target and not os.path.isabs(target):
+                    try:
+                        target = os.path.normpath(os.path.join(worker_workdir, target))
+                    except Exception:
+                        pass
+
+            body = ""
+            from ...core.live_code import extract_code_from_tool_args
+
+            extracted = extract_code_from_tool_args(args)
+            if extracted is not None:
+                body = extracted
+            if not body:
+                # Streaming JSON may not have reached the content key yet.
+                # Show a placeholder instead of dumping half a JSON blob; the
+                # live widget swaps it for the code as soon as it arrives.
+                body = "(writing…)" if args.lstrip().startswith(("{", "[")) else args
+            capped = _cap_live_text(body)
+            live_state["live_tool_gen"] = (name, target, capped)
+            _call_card("set_generating_tool", name, target, capped)
+
+        def _on_vision_notice(message: str) -> None:
+            msg = str(message or "").strip()
+            if not msg:
+                return
+            # Show it on the last vision card; if there is none, a toast is
+            # still better than dropping the information.
+            _call_card("note_tool_notice", "vision", msg)
+            try:
+                self.call_from_thread(self._feedback, msg, "Vision", "warning", 6.0)
+            except Exception:
+                pass
 
         self._turn_diff_stats = {"added": 0, "deleted": 0}
 
@@ -662,6 +855,7 @@ class WorkerMixin:
             self.agent_runner.on_shot_captured = _on_shot_captured
             self.agent_runner.ask_handler = self._handle_agent_ask
             self.agent_runner.provider_id = worker_provider
+            self.agent_runner.model_id = worker_model_id
             if hasattr(self.agent_runner, "ctx") and self.agent_runner.ctx is not None:
                 self.agent_runner.ctx.on_before_file_modify = lambda p, _tid=current_turn_id: self._snapshot_file_before_modify(_tid, p)
 
@@ -713,6 +907,7 @@ class WorkerMixin:
         turn_tools_start = int(worker_stats.get("tools_run", 0) or 0)
         turn_msgs_start = len(worker_messages)
         last_tool_failed = [False]
+        compacted_this_turn = [False]
         had_api_err = False
         completed_subagent_roles: Dict[str, str] = {}
         tool_call_counts: Dict[str, int] = {}
@@ -742,6 +937,7 @@ class WorkerMixin:
                     _rec_assistant(p_text)
                 _call_card("clear_generating_tool")
                 plan_delivered[0] = True
+                self._active_plan_text = p_text
                 if self.current_session_id == worker_session_id:
                     self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                 self.call_from_thread(self.refresh)
@@ -762,6 +958,8 @@ class WorkerMixin:
                 "internal": True,
             })
             orch_phase = "exec"
+            self._orch_phase = "exec"
+            self._active_plan_text = p_text
             coder_consecutive_errors[0] = 0
             worker_provider = c_prov
             worker_model_id = c_mod
@@ -771,7 +969,7 @@ class WorkerMixin:
 
         def _handoff_to_planner(reason_t: str, summary_t: str = "", auto_trigger: bool = False) -> bool:
             nonlocal orch_phase, orch_handoff_count, worker_provider, worker_model_id
-            if not (orch_active and orch_preset and orch_handoff_count < orch_max_handoffs):
+            if not (orch_active and orch_preset and _handoff_allowed()):
                 return False
             orch_handoff_count += 1
             coder_consecutive_errors[0] = 0
@@ -797,6 +995,7 @@ class WorkerMixin:
                 "internal": True,
             })
             orch_phase = "plan"
+            self._orch_phase = "plan"
             orch_plan_nudged[0] = False
             worker_provider = p_prov
             worker_model_id = p_mod
@@ -812,9 +1011,11 @@ class WorkerMixin:
             turn += 1
             if turn > max_agent_turns:
                 break
+            _reset_tool_gen_state()
             api_key = self.settings.get_api_key(worker_provider)
             if self.agent_runner:
                 self.agent_runner.provider_id = worker_provider
+                self.agent_runner.model_id = worker_model_id
             if self.agent_ctx is not None:
                 self.agent_ctx.mode = (
                     "plan"
@@ -888,28 +1089,121 @@ class WorkerMixin:
                 if server_tools_ran[0] > 0 and chunk.strip():
                     post_tool_text_seen[0] = True
 
-                if now - last_token_render[0] > 0.03 or step_tool_completed[0]:
-                    fresh = accumulated[step_rendered[0]:]
-                    tl_name, tl_tgt, live_content = self._extract_live_tool_stream(fresh)
-                    if tl_name and (tl_tgt or tl_name not in ("write", "edit", "read")):
-                        live_state["live_tool_gen"] = (tl_name, tl_tgt, live_content)
-                        _call_card("set_generating_tool", tl_name, tl_tgt, live_content)
-                    else:
-                        live_state["live_tool_gen"] = None
-                        _call_card("clear_generating_tool")
+                # Render at ~12 fps. The previous gate compared `now` against
+                # a timestamp that was never updated, so every single token
+                # re-scanned the whole buffer and rebuilt the preview. During a
+                # long write that is quadratic and starves the UI thread: the
+                # spinner stops and the card reports a fake 0.2 s.
+                if (now - last_token_render[0]) >= 0.08 or step_tool_completed[0]:
+                    last_token_render[0] = now
 
-                    clean_preview = self.agent_runner.strip_xml_tool_calls(fresh) if self.agent_runner else fresh
-                    clean_preview = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean_preview, flags=re.IGNORECASE)
-                    clean_preview = re.sub(
-                        r'(?:<(?:tool:|\/tool_call:?|tool_call:?|\|tool_call>call:)[a-zA-Z0-9_-]*.*$|```(?:json)?\s*\[?\s*\{.*$|<[a-zA-Z0-9_:|/-]*$)',
-                        '',
-                        clean_preview,
-                        flags=re.DOTALL | re.IGNORECASE,
-                    )
-                    live_state["live_text"] = clean_preview
-                    _call_card("update_content", clean_preview)
-                    if self.current_session_id == worker_session_id:
-                        self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                    if not tool_gen_state["name"]:
+                        # Look for a new tool tag only in the unscanned tail
+                        # (small overlap so a tag split across chunks is seen).
+                        scan_from = max(0, int(tool_gen_state["scanned"] or 0))
+                        tail = accumulated[scan_from:]
+                        tl_name, tl_tgt, live_content, rel_start = self._extract_live_tool_stream(
+                            tail, want_offset=True
+                        )
+                        if tl_name:
+                            tl_name = _canonical_tool_name(tl_name)
+                            if (not tl_tgt) and tl_name.lower() in ("write", "edit", "read"):
+                                # A bare tag is most likely an inline mention in
+                                # prose, or a header whose path has not arrived
+                                # yet. Arm the generation clock without drawing
+                                # the live card; the real tag follows.
+                                _call_card("set_generating_tool", tl_name, "", "")
+                                tool_gen_state["scanned"] = max(0, len(accumulated) - 8192)
+                            else:
+                                abs_start = scan_from + int(rel_start)
+                                is_xml_tag = abs_start < len(accumulated) and accumulated[abs_start] == "<"
+                                tag_end = accumulated.find(">", abs_start) if is_xml_tag else -1
+                                tool_gen_state.update({
+                                    "name": tl_name,
+                                    "target": tl_tgt,
+                                    "start": abs_start,
+                                    "body_start": (tag_end + 1) if tag_end != -1 else abs_start,
+                                    "is_json": not is_xml_tag,
+                                })
+                                capped = _cap_live_text(live_content)
+                                live_state["live_tool_gen"] = (tl_name, tl_tgt, capped)
+                                _call_card("set_generating_tool", tl_name, tl_tgt, capped)
+                        else:
+                            # Keep a generous overlap: a fast stream can emit
+                            # more than a few hundred characters between two
+                            # renders, and losing a tag header here would start
+                            # the tool card's clock only after the write.
+                            tool_gen_state["scanned"] = max(0, len(accumulated) - 8192)
+
+                    if tool_gen_state["name"]:
+                        name = str(tool_gen_state["name"])
+                        target = str(tool_gen_state["target"] or "")
+                        start_at = int(tool_gen_state["start"])
+                        body_start = int(tool_gen_state["body_start"])
+                        if not target and start_at >= 0:
+                            header = accumulated[start_at:max(start_at, body_start)]
+                            _h_name, h_tgt, _h_body, _h_off = self._extract_live_tool_stream(
+                                header, want_offset=True
+                            )
+                            if h_tgt:
+                                target = h_tgt
+                                tool_gen_state["target"] = h_tgt
+                        # The tag header may have been incomplete when the call
+                        # was first detected. Once its closing '>' arrives, the
+                        # body starts after it (not after the opening '<').
+                        if 0 <= start_at < len(accumulated) and accumulated[start_at] == "<":
+                            _te = accumulated.find(">", start_at)
+                            if _te != -1 and body_start < _te + 1:
+                                body_start = _te + 1
+                                tool_gen_state["body_start"] = body_start
+                        if (now - float(tool_gen_state["last_render"] or 0.0)) >= 0.1 or step_tool_completed[0]:
+                            tool_gen_state["last_render"] = now
+                            body = accumulated[body_start:] if body_start >= 0 else ""
+                            if tool_gen_state.get("is_json"):
+                                _j_name, _j_tgt, j_content, _j_off = self._extract_live_tool_stream(
+                                    body, want_offset=True
+                                )
+                                if j_content:
+                                    body = j_content
+                            capped = _cap_live_text(body)
+                            live_state["live_tool_gen"] = (name, target, capped)
+                            _call_card("set_generating_tool", name, target, capped)
+                        preview = accumulated[:start_at] if start_at > 0 else ""
+                    else:
+                        preview = accumulated
+                        if live_state.get("live_tool_gen") is not None:
+                            live_state["live_tool_gen"] = None
+                            _call_card("clear_generating_tool")
+
+                    if len(preview) != int(tool_gen_state["text_len"]):
+                        tool_gen_state["text_len"] = len(preview)
+                        # The XML/JSON scraper is quadratic on long prose. Only
+                        # run it when the text contains something that could be
+                        # a tool call; plain answers can be shown as they are.
+                        low_preview = preview.lower()
+                        looks_like_tool = (
+                            "<tool" in low_preview
+                            or "|tool_call" in low_preview
+                            or '"tool_name"' in low_preview
+                            or '"tool"' in low_preview
+                            or '"function"' in low_preview
+                        )
+                        clean_preview = (
+                            self.agent_runner.strip_xml_tool_calls(preview)
+                            if (self.agent_runner and looks_like_tool) else preview
+                        )
+                        clean_preview = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean_preview, flags=re.IGNORECASE)
+                        clean_preview = re.sub(
+                            r'(?:<(?:tool:|\/tool_call:?|tool_call:?|\|tool_call>call:)[a-zA-Z0-9_-]*.*$|```(?:json)?\s*\[?\s*\{.*$|<[a-zA-Z0-9_:|/-]*$)',
+                            '',
+                            clean_preview,
+                            flags=re.DOTALL | re.IGNORECASE,
+                        )
+                        live_state["live_text"] = clean_preview
+                        _call_card("update_content", clean_preview)
+                        if self.current_session_id == worker_session_id:
+                            self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                    step_rendered[0] = len(preview) if tool_gen_state["name"] else len(accumulated)
 
             last_thinking_render = [0.0]
             # How much of the turn has already been rendered into the current
@@ -1050,8 +1344,10 @@ class WorkerMixin:
                 if loaded_n_ctx > 0:
                     ctx_limit = min(ctx_limit, loaded_n_ctx)
             current_toks = estimate_token_count([{"role": "system", "content": sys_content}] + worker_messages)
-            if should_summarize(current_toks, ctx_limit) and len(worker_messages) > 2:
+            if (not compacted_this_turn[0]) and should_summarize(current_toks, ctx_limit) and len(worker_messages) > 2:
                 try:
+                    compacted_this_turn[0] = True
+                    state = self._summary_state()
                     live_state["live_tool_gen"] = None
                     live_state["thinking_finished"] = True
                     live_state["running_tool"] = {"tool": "summarizing", "target": "", "started_at": time.time(), "summary_chunks": []}
@@ -1063,6 +1359,10 @@ class WorkerMixin:
                         worker_messages[:-1],
                         last_modified_files=getattr(self, "_last_modified_files", None),
                         max_budget_tokens=min(2500, max(1200, ctx_limit // 2)),
+                        todo_list=state["todo_list"],
+                        phase=state["phase"],
+                        plan_text=state["plan_text"],
+                        next_step=state["next_step"],
                     )
                     def _on_auto_sum_chunk(chunk: str) -> None:
                         if chunk:
@@ -1083,6 +1383,11 @@ class WorkerMixin:
                         c_resp if not is_err else "",
                         last_modified_files=getattr(self, "_last_modified_files", None),
                         lang=detect_conversation_language(worker_messages),
+                        todo_list=state["todo_list"],
+                        phase=state["phase"],
+                        plan_text=state["plan_text"],
+                        next_step=state["next_step"],
+                        reason=_c_err,
                     )
                     init_goal = worker_messages[0]["content"][:300] if worker_messages else ""
                     last_msg = worker_messages[-1]
@@ -1100,12 +1405,17 @@ class WorkerMixin:
                     if self.current_session_id == worker_session_id:
                         self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                 except Exception:
+                    state = self._summary_state()
                     init_goal = worker_messages[0]["content"][:300] if worker_messages else ""
                     last_msg = worker_messages[-1] if worker_messages else {"role": "user", "content": ""}
                     handoff_content = format_compacted_handoff(
                         "",
                         last_modified_files=getattr(self, "_last_modified_files", None),
                         lang=detect_conversation_language(worker_messages),
+                        todo_list=state["todo_list"],
+                        phase=state["phase"],
+                        plan_text=state["plan_text"],
+                        next_step=state["next_step"],
                     )
                     worker_messages[:] = [
                         {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
@@ -1179,7 +1489,7 @@ class WorkerMixin:
                             "(or <tool:enter_plan_mode reason=\"...\">summary</tool:enter_plan_mode>) "
                             "ONLY if a verification fails twice, a plan assumption is false, "
                             "or an unmade architectural choice is required."
-                            if orch_handoff_count < orch_max_handoffs
+                            if _handoff_allowed()
                             else "- Handoff limit reached; complete execution or report exact blockers directly."
                         )
                     ),
@@ -1198,6 +1508,7 @@ class WorkerMixin:
                 break
 
             step_stream_start = time.time()
+            live_state["step_started_at"] = step_stream_start
             try:
                 if worker_provider == "local_gguf":
                     resp, think = self.gguf_loader.stream_chat(
@@ -1212,8 +1523,14 @@ class WorkerMixin:
                     )
                 else:
                     from ...agent.tool_specs import get_native_tool_schemas
+                    try:
+                        # Follow the model actually serving this phase: in
+                        # orchestrator mode the planner and coder can differ.
+                        _vision_ok: Optional[bool] = bool(self._model_supports_vision())
+                    except Exception:
+                        _vision_ok = None
                     native_tools = (
-                        get_native_tool_schemas(mode=effective_mode)
+                        get_native_tool_schemas(mode=effective_mode, vision=_vision_ok)
                         if worker_provider not in ("local_gguf", "localllmapi")
                         else None
                     )
@@ -1231,6 +1548,8 @@ class WorkerMixin:
                         # shipped ones ask the model for a text tag and execute it
                         # themselves, so the hook stays silent for them.
                         on_tool=_on_server_tool,
+                        on_native_tool=_on_native_tool_progress,
+                        on_notice=_on_vision_notice,
                         on_usage=_on_step_usage,
                     )
                     from ...core.providers import is_retryable_api_error_text, parse_fallback_model
@@ -1264,6 +1583,8 @@ class WorkerMixin:
                             on_thinking=on_thinking,
                             is_aborted=is_worker_aborted,
                             on_tool=_on_server_tool,
+                            on_native_tool=_on_native_tool_progress,
+                            on_notice=_on_vision_notice,
                             on_usage=_on_step_usage,
                         )
             except Exception as stream_exc:
@@ -1515,12 +1836,18 @@ class WorkerMixin:
                     break
 
             if any(kw in step_text.lower() for kw in ["exceed context window", "context_length_exceeded", "maximum context length", "too many tokens"]):
+                compacted_this_turn[0] = True
+                state = self._summary_state()
                 init_msg = worker_messages[0] if worker_messages else {"role": "user", "content": ""}
                 last_msg = worker_messages[-1] if len(worker_messages) > 1 else {"role": "user", "content": ""}
                 handoff = format_compacted_handoff(
                     "",
                     last_modified_files=getattr(self, "_last_modified_files", None),
                     lang=detect_conversation_language(worker_messages),
+                    todo_list=state["todo_list"],
+                    phase=state["phase"],
+                    plan_text=state["plan_text"],
+                    next_step=state["next_step"],
                 )
                 worker_messages[:] = [
                     init_msg,
@@ -1540,16 +1867,10 @@ class WorkerMixin:
                 live_state["live_tool_gen"] = None
                 _call_card("clear_generating_tool")
                 clean_step = self.agent_runner.strip_xml_tool_calls(step_text) if self.agent_runner else step_text
-                if step_rendered[0] > 0:
-                    raw_tail = step_text[step_rendered[0]:]
-                    tail_text = (self.agent_runner.strip_xml_tool_calls(raw_tail) if self.agent_runner else raw_tail).strip()
-                    tail_text = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', tail_text, flags=re.IGNORECASE).strip()
-                    if tail_text:
-                        _call_card("update_last_body", tail_text)
-                    elif server_tools_ran[0] == 0 and clean_step.strip():
-                        _call_card("update_last_body", clean_step)
-                else:
-                    _call_card("update_last_body", clean_step)
+                # Always hand the complete step to the card. Passing only the
+                # unrendered tail overwrote the streamed answer with its last
+                # paragraph, which is the "only one line after Done" bug.
+                _call_card("update_last_body", clean_step)
                 if clean_step.strip():
                     _add_message({"role": "assistant", "content": clean_step})
                     _rec_assistant(clean_step)
@@ -1845,7 +2166,7 @@ class WorkerMixin:
                         if tool_name == "enter_plan_mode" and orch_active and orch_phase == "exec" and orch_preset:
                             reason_t = str(args.get("reason") or "Execution needs re-planning.").strip()
                             summary_t = str(args.get("summary") or args.get("content") or args.get("text") or "").strip()
-                            if orch_handoff_count < orch_max_handoffs:
+                            if _handoff_allowed():
                                 _add_tool_result_msg("enter_plan_mode", "Control handed back to Planner phase.")
                                 _flush_unanswered_native_tcs()
                                 _handoff_to_planner(reason_t, summary_t=summary_t, auto_trigger=False)
@@ -2449,7 +2770,7 @@ class WorkerMixin:
                                 last_tool_failed[0] = False
                             else:
                                 sub_res = sub_res_box[0] or {"success": False, "subagents": []}
-                                last_tool_failed[0] = not bool(sub_res.get("success", True))
+                                last_tool_failed[0] = not bool(sub_res.get("success", True)) and not bool(sub_res.get("non_fatal"))
 
                             _add_tool_result_msg(
                                 "subagent",
@@ -2525,7 +2846,7 @@ class WorkerMixin:
                                     with ThreadPoolExecutor(max_workers=min(4, len(ro_batch))) as pool:
                                         ro_results = list(pool.map(_exec_ro, ro_batch))
                                     for _rn, rr, fb in ro_results:
-                                        last_tool_failed[0] = bool(rr.get("error") or rr.get("success") is False)
+                                        last_tool_failed[0] = bool(rr.get("error") or rr.get("success") is False) and not bool(rr.get("non_fatal") or rr.get("skipped"))
                                         _add_tool_result_msg(_rn, fb)
                                     self.call_from_thread(self.refresh)
                                     idx += len(ro_batch)
@@ -2555,8 +2876,16 @@ class WorkerMixin:
                                 idx += 1
                                 continue
                             try:
+                                if tool_name.lower() in ("write", "edit"):
+                                    _code = (
+                                        args.get("content") or args.get("code") or args.get("new")
+                                        or args.get("new_str") or args.get("file_content") or ""
+                                    )
+                                    if _code:
+                                        _path = args.get("path") or args.get("file") or args.get("target") or ""
+                                        _call_card("preload_tool_code", tool_name, _path, str(_code))
                                 res = self.agent_runner.execute_tool(tool_name, args)
-                                last_tool_failed[0] = bool(res.get("error") or res.get("success") is False)
+                                last_tool_failed[0] = bool(res.get("error") or res.get("success") is False) and not bool(res.get("non_fatal") or res.get("skipped"))
                                 tool_feedback = self.agent_runner.format_tool_result_for_llm(tool_name, res)
                             except Exception as tool_exc:
                                 res = {"success": False, "error": f"Tool execution exception: {tool_exc}"}
@@ -2583,7 +2912,7 @@ class WorkerMixin:
                             if orch_active and orch_phase == "exec":
                                 if last_tool_failed[0]:
                                     coder_consecutive_errors[0] += 1
-                                    if coder_consecutive_errors[0] >= 3 and orch_handoff_count < orch_max_handoffs:
+                                    if coder_consecutive_errors[0] >= 3 and _handoff_allowed():
                                         _flush_unanswered_native_tcs()
                                         _handoff_to_planner(
                                             f"3 consecutive tool failures in Coder phase (last tool: {tool_name}).",
@@ -2790,6 +3119,7 @@ class WorkerMixin:
                 )
         except Exception:
             pass
+        live_state["session_saved"] = True
 
         if worker_agent_mode == "code" and self._last_modified_files and self.current_session_id == worker_session_id:
             unique_files = list(dict.fromkeys(self._last_modified_files))
@@ -2815,11 +3145,13 @@ class WorkerMixin:
                 except Exception:
                     pass
             self.call_from_thread(_show_turn_approval)
-        elif self.current_session_id == worker_session_id:
+        elif self.current_session_id == worker_session_id and not is_worker_aborted():
             # No pending approval: the turn is done, so snapshot it now.
             # In code mode with file changes the checkpoint waits for the user
-            # to accept the changes (see on_approval_action_selected).
-            self.call_from_thread(self._create_turn_checkpoint)
+            # to accept the changes (see on_approval_action_selected). The
+            # snapshot runs off the UI thread: it used to freeze the spinner
+            # and delay the next queued prompt by seconds.
+            self._create_turn_checkpoint_async()
 
         # Checklist is maintained in self.agent_ctx.todo_list and synced in session state.
 

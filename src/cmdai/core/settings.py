@@ -25,7 +25,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "subagent_model": "",
     "orchestrator": {
         "presets": [],
-        "max_handoffs": 4,
+        # 0 = unlimited handoffs within one orchestrator turn.
+        "max_handoffs": 0,
     },
     "generation": {
         "temperature": 0.3,
@@ -388,7 +389,7 @@ class SettingsManager:
                     "planner_model": p_mod,
                     "coder_provider": c_prov,
                     "coder_model": c_mod,
-                    "max_handoffs": int(orch.get("max_handoffs", 4) or 4),
+                    "max_handoffs": int(orch.get("max_handoffs", 0) or 0),
                 }
                 presets.append(migrated)
                 self.save_config()
@@ -443,7 +444,7 @@ class SettingsManager:
             "planner_model": p_mod,
             "coder_provider": c_prov,
             "coder_model": c_mod,
-            "max_handoffs": int(preset.get("max_handoffs", orch.get("max_handoffs", 4)) or 4),
+            "max_handoffs": int(preset.get("max_handoffs", orch.get("max_handoffs", 0)) or 0),
         }
         for idx, existing in enumerate(presets):
             if isinstance(existing, dict) and str(existing.get("id") or "") == pid:

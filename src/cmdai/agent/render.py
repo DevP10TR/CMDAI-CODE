@@ -12,6 +12,7 @@ def render_tool_header(
     is_running: bool = False,
     spinner_frame: str = "",
     is_error: bool = False,
+    is_warning: bool = False,
     display_name: str = "",
     elapsed_str: str = "",
     elapsed_s: Optional[float] = None,
@@ -201,6 +202,24 @@ def render_tool_header(
         if summary_line and summary_line.lower() not in ("failed", "execution failed"):
             text.append(f" {summary_line}", style="#ff7b72")
         text.append(" [failed]", style="dim #f85149")
+        return text
+
+    if is_warning:
+        # A non-fatal error: the tool could not run, but the turn continues.
+        # Amber instead of red so it reads as a notice, not a failed run.
+        glyph = "○  " if is_expanded else "●  "
+        text.append(glyph, style="bold #d29922")
+        text.append(f"{t_name}", style="bold #d29922")
+        if is_background:
+            text.append(" · ", style="dim #6e7681")
+            text.append(" background ", style="bold #21262d on #8b949e")
+            if should_show_time:
+                text.append(f" {elapsed_str}", style="dim #d29922")
+        elif should_show_time:
+            text.append(f"  {elapsed_str}", style="dim #d29922")
+        if summary_line and summary_line.lower() not in ("failed", "execution failed"):
+            text.append(f" {summary_line}", style="#e3b341")
+        text.append(" [skipped]", style="dim #d29922")
         return text
 
     is_sum = tl in ("summarizing", "summarize", "compact", "context_compact")

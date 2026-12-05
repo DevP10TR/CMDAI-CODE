@@ -242,6 +242,7 @@ class AgentRunner:
         ask_handler: Optional[Callable[[str, List[str]], str]] = None,
         mcp_client: Any = None,
         vision_capable: Optional[Callable[[], bool]] = None,
+        refresh_vision_capability: Optional[Callable[[], bool]] = None,
     ):
         self.ctx = ctx
         self.workdir = getattr(ctx, "workdir", ".")
@@ -262,6 +263,14 @@ class AgentRunner:
         # Defaults to False so an image from a tool is never silently attached
         # to a text-only model - the caller gets told instead.
         self.vision_capable = vision_capable
+        # Called when a cached "no vision" answer is about to reject a vision
+        # call. It re-reads the provider's metadata and returns the fresh
+        # answer, so a stale cache entry cannot disable the tool forever.
+        self.refresh_vision_capability = refresh_vision_capability
+        # The model actually serving the current turn. The orchestrator swaps
+        # planner/coder models between phases, so the capability callback must
+        # follow this rather than the app's globally selected model.
+        self.model_id = ""
         # Permission gate state per server: "closed" -> "open" -> "write_granted".
         # Replaces a single boolean that either unlocked everything or nothing.
         self._mcp_state: Dict[str, str] = {}
@@ -1845,11 +1854,24 @@ class AgentRunner:
                 return res
 
             elif name == "vision":
-                if not (self.vision_capable and self.vision_capable()):
+                capable = bool(self.vision_capable and self.vision_capable())
+                if not capable and self.refresh_vision_capability is not None:
+                    # A cached "no vision" is sometimes just a stale/unknown
+                    # detection (OpenCode Go publishes capabilities only on its
+                    # own /models). Ask again before rejecting the call.
+                    try:
+                        capable = bool(self.refresh_vision_capability())
+                    except Exception:
+                        capable = False
+                if not capable:
                     err_res = {
                         "success": False,
+                        # Capability error the model cannot fix by retrying.
+                        # It is shown on the card, but must not fail the turn.
+                        "non_fatal": True,
+                        "skipped": True,
                         "error": "The active model does not support vision or image analysis. Vision tool is disabled.",
-                        "note": "Switch to a vision-capable multimodal model (e.g. Gemini, GPT-4o, Claude) to use vision.",
+                        "note": "Continue the task without image analysis (use read/search/command instead of vision). Do not call vision again in this turn.",
                     }
                     if notify and self.on_tool_start:
                         self.on_tool_start("vision", str(args.get("image_path") or args.get("path", "")))
@@ -2328,6 +2350,17 @@ class AgentRunner:
     def _format_tool_result_impl(self, tool_name: str, res: Dict[str, Any]) -> str:
         name = tool_name.lower().strip()
 
+        if res.get("non_fatal"):
+            # A capability/API error the model cannot fix by retrying. Tell it
+            # to move on instead of injecting an "error, retry" nudge later.
+            err = str(res.get("error") or res.get("stderr") or "Tool unavailable")
+            note = str(res.get("note") or "").strip()
+            extra = f" {note}" if note else ""
+            return (
+                f'<tool_response name="{name}">SKIPPED: {err}{extra} '
+                "Continue with the task using the available tools; do not retry this tool.</tool_response>"
+            )
+
         # A subagent batch always goes through the full formatter below, even
         # when it failed: its per-agent block carries the reports, the notes and
         # the reason, and "ERROR: 1 of 1 subagent(s) failed." told the lead
@@ -2793,6 +2826,18 @@ def get_agent_system_prompt(
         directives_block = _FULL_DIRECTIVES_BLOCK
 
     project_rules = load_project_instructions(workdir, active_paths=active_paths)
+    if mode_clean == "plan":
+        # The plan tool list is read-only; the browser is read-only too and is
+        # the only way to inspect a running web app without editing anything.
+        try:
+            from ..core.settings import get_settings
+            if bool((get_settings().config.get("browser") or {}).get("enabled", False)):
+                tools_block += (
+                    "\n10. Browser (read-only): <tool:browser url=\"https://... or src/index.html\" "
+                    "task=\"what to open and inspect\" />\n"
+                )
+        except Exception:
+            pass
     repo_map_section = ""
     try:
         from ..indexer.repo_map import build_repo_map

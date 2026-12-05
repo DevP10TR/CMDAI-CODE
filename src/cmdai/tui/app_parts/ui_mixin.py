@@ -260,14 +260,15 @@ class UIMixin:
 
 
     def _display_model_name(self, model_id: str, provider_id: str = "") -> str:
-        """Resolve user-facing model label (mapping Orchestrator preset IDs to preset names)."""
+        """Resolve user-facing model label (orchestrator presets -> their name)."""
         mid = str(model_id or "").strip()
         pid = str(provider_id or "").strip()
-        if pid == "orchestrator" or mid.startswith("orch_"):
-            preset = self.settings.get_orchestrator_preset(mid)
-            if preset and str(preset.get("name") or "").strip():
-                return str(preset["name"]).strip()
-            return "Orchestrator"
+        if pid.lower() == "orchestrator" or mid.startswith("orch_"):
+            try:
+                from ...core.model_labels import display_model_label
+                return display_model_label(mid, pid, self.settings)
+            except Exception:
+                pass
         return mid
 
     def _get_meta_left_text(self) -> str:
@@ -498,7 +499,8 @@ class UIMixin:
                 self._post_turn_approval_active = False
                 self._last_modified_files.clear()
                 # Code mode: the checkpoint lands only after the user accepts.
-                self._create_turn_checkpoint()
+                # Build it off the UI thread so accepting cannot freeze the app.
+                self._create_turn_checkpoint_async()
                 self.notify("Changes approved.", timeout=2.5)
                 if hasattr(self, "_drain_prompt_queue"):
                     self._drain_prompt_queue()
@@ -791,16 +793,17 @@ class UIMixin:
         cap = getattr(self, "_cap", None)
         if cap is not None and cap.model_id == self.current_model_id:
             return cap
-        if getattr(self, "current_provider", "") == "orchestrator":
+        if getattr(self, "current_provider", "") == "orchestrator" or str(
+            getattr(self, "current_model_id", "")
+        ).startswith("orch_"):
+            # Follow the phase (planner in plan, coder in exec) instead of
+            # always reading the planner's capability.
             try:
-                preset = self.settings.get_orchestrator_preset(self.current_model_id)
+                mod, prov = self._active_cap_model()
+                if mod and prov:
+                    return get_model_capability(mod, prov)
             except Exception:
-                preset = None
-            if preset:
-                plan_mod = str(preset.get("planner_model") or "").strip()
-                plan_prov = str(preset.get("planner_provider") or "").strip()
-                if plan_mod:
-                    return get_model_capability(plan_mod, plan_prov or "orchestrator")
+                pass
         return get_model_capability(self.current_model_id, self.current_provider)
 
 
@@ -1400,7 +1403,10 @@ class UIMixin:
                         self._current_assistant_card.abort()
                     except Exception:
                         self.call_from_thread(self._current_assistant_card.abort)
-                self.notify("Generation cancelled (Ctrl+C)", title="Cancelled", timeout=2.0)
+                if getattr(self, "_queue_send_now_sid", None):
+                    self.notify("Sending queued prompt…", title="Queue", timeout=1.5)
+                else:
+                    self.notify("Generation cancelled (Ctrl+C)", title="Cancelled", timeout=2.0)
                 return
 
             try:
@@ -2341,6 +2347,13 @@ class UIMixin:
                             pass
                 self._prefetched_provider_models = cache
                 self._prefetched_at = stamps
+                # The fetch just registered the providers' real capabilities
+                # (vision included). Re-read the active model on the UI thread
+                # so a stale "no vision" answer from startup is corrected.
+                try:
+                    self.call_from_thread(self._refresh_capabilities)
+                except Exception:
+                    pass
             except Exception:
                 pass
 

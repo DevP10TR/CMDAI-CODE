@@ -657,6 +657,8 @@ def inspect_gguf_chat_template(gguf_path: str) -> Optional[ModelCapability]:
 
 
 _MEM_CACHE: Dict[str, ModelCapability] = {}
+# Models whose provider metadata was already re-fetched in this process.
+_REFRESH_ATTEMPTED: set[str] = set()
 
 # Only these survive to disk. A name guess is worth keeping for the current
 # session and not one moment longer: it was the reason `big-pickle` was stuck
@@ -1161,6 +1163,108 @@ def _capability_from_catalog(model_id: str, provider_id: str) -> Optional[ModelC
         infer_levels=False,
         context_limit=facts.context_limit,
     )
+
+
+def refresh_model_capability(
+    provider_id: str,
+    model_id: str,
+    api_key: str = "",
+    timeout: float = 4.0,
+) -> Optional[ModelCapability]:
+    """Re-read one model's vision/reasoning facts from the provider's /models.
+
+    models.dev usually knows a model, but OpenCode Go (and other relays) ship
+    their own ids and publish the real answer only on their own endpoint. A
+    stale cache entry - for example `vision=False` recorded before the provider
+    was asked - would otherwise keep the vision tool disabled forever, because
+    `observed`/cached answers outrank the later `registered` one.
+    """
+    if not provider_id or not model_id:
+        return None
+    cache_key = f"{provider_id}:{model_id}"
+    if cache_key in _REFRESH_ATTEMPTED:
+        return _MEM_CACHE.get(cache_key)
+    _REFRESH_ATTEMPTED.add(cache_key)
+
+    item = _fetch_provider_model_item(provider_id, model_id, api_key, timeout)
+    if item is None:
+        return None
+
+    vis = extract_vision_from_payload(item)
+    reported, efforts, _toggle = extract_reasoning_from_payload(item)
+    ctx = 0
+    try:
+        from .resource_limits import extract_model_context_length
+        ctx = int(extract_model_context_length(item) or 0)
+    except Exception:
+        ctx = 0
+    if vis is None and reported is None and ctx <= 0:
+        return None
+
+    existing = _MEM_CACHE.get(cache_key) or get_model_capability(model_id, provider_id)
+    return register_model_capability(
+        model_id,
+        provider_id=provider_id,
+        thinking=bool(reported) if reported is not None else bool(existing.thinking),
+        levels=(efforts or None) if reported else (existing.levels or None),
+        param_style=("reasoning_effort" if reported else existing.param_style),
+        default_level=existing.default_level or ("medium" if reported else ""),
+        max_budget=existing.max_budget,
+        thinking_tags=existing.thinking_tags,
+        vision=vis if vis is not None else existing.vision,
+        confidence="high",
+        context_limit=ctx or existing.context_limit,
+    )
+
+
+def _fetch_provider_model_item(
+    provider_id: str,
+    model_id: str,
+    api_key: str,
+    timeout: float,
+) -> Optional[Dict[str, Any]]:
+    """GET the provider's /models and return the entry for this model."""
+    if requests is None:
+        return None
+    try:
+        from .providers import PROVIDERS_CATALOG, build_api_url, resolve_provider_base_url
+    except Exception:
+        return None
+    info = PROVIDERS_CATALOG.get(provider_id)
+    if info is None:
+        return None
+    if not bool(getattr(info, "supports_remote_fetch", False)):
+        return None
+    base = resolve_provider_base_url(provider_id, getattr(info, "base_url", "") or "")
+    endpoint = getattr(info, "models_endpoint", "") or "/models"
+    url = build_api_url(base, endpoint)
+    headers = {"Content-Type": "application/json", "User-Agent": "CMDAI-CODE/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["x-api-key"] = api_key
+    wait = max(0.5, min(6.0, float(timeout or 4.0)))
+    try:
+        resp = requests.get(url, headers=headers, timeout=wait)
+        if resp.status_code == 404 and "/v1" not in url.lower() and endpoint == "/models":
+            resp = requests.get(build_api_url(f"{base}/v1", "/models"), headers=headers, timeout=wait)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    items = data.get("data") if isinstance(data.get("data"), list) else data.get("models")
+    if not isinstance(items, list):
+        return None
+    wanted = str(model_id).strip()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or item.get("name") or "").strip()
+        if mid == wanted or (mid and mid.split("/")[-1] == wanted.split("/")[-1]):
+            return item
+    return None
 
 
 def get_model_capability(

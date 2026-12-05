@@ -188,12 +188,6 @@ class UsageModal(ModalScreen[None]):
         height: auto;
         content-align: center middle;
     }
-    #usage-details-big-subtitle {
-        width: auto;
-        height: 1;
-        color: #6e7681;
-        margin-top: 1;
-    }
     .usage-sec-title {
         width: 100%;
         height: auto;
@@ -304,7 +298,6 @@ class UsageModal(ModalScreen[None]):
                     with Vertical(id="usage-details-inner"):
                         with Vertical(id="usage-details-hero"):
                             yield Static("", id="usage-details-big-tokens")
-                            yield Static("T O K E N S", id="usage-details-big-subtitle")
                         yield Static("Summary", id="sec-title-summary", classes="usage-sec-title")
                         yield Static("", id="usage-summary-body", classes="usage-sec-body")
 

@@ -348,6 +348,12 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self.workdir = os.path.abspath(workdir)
         self._startup_resume_session: str = str(resume_session or "").strip()
         self._queue_send_now_sid: Optional[str] = None
+        # Orchestrator phase drives which side (planner/coder) summarizes, owns
+        # the context window and is resumed. Fresh sessions start in plan.
+        self._orch_phase: str = "plan"
+        self._active_plan_text: str = ""
+        self._compacting: bool = False
+        self._post_summary_prompt: str = ""
         try:
             os.chdir(self.workdir)
         except Exception:
@@ -453,6 +459,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             # Lets the runner attach images returned by MCP tools when the
             # loaded model can actually see them, and say so when it cannot.
             vision_capable=self._model_supports_vision,
+            refresh_vision_capability=self._refresh_vision_capability,
         )
         self._current_assistant_card: Optional[AssistantTurnCard] = None
 
@@ -580,6 +587,10 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             on_todo_updated=self._on_todo_updated,
             ask_handler=self._handle_agent_ask,
             mcp_client=self.mcp_client,
+            # These were dropped when the runner was rebuilt on mount, which
+            # made every vision call report "model does not support images".
+            vision_capable=self._model_supports_vision,
+            refresh_vision_capability=self._refresh_vision_capability,
         )
         try:
             if self.mcp_client is not None:

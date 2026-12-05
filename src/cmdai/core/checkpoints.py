@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional, Tuple
@@ -35,6 +36,12 @@ _IGNORED_DIRS = frozenset({
 
 _MAX_BLOB_BYTES = 10 * 1024 * 1024  # 10 MB per file
 _MAX_SNAPSHOT_FILES = 2500
+
+# Cross-instance digest cache. A new CheckpointManager is created per turn, so
+# an instance cache would never hit; hashing every file in the workspace on
+# every turn is what made "Send" feel like it hung for seconds.
+_DIGEST_CACHE: Dict[str, Tuple[int, int, str]] = {}
+_DIGEST_LOCK = threading.Lock()
 
 
 @dataclass
@@ -155,7 +162,21 @@ class CheckpointManager:
         """Store unique file blobs and return {posix_relpath: sha256}."""
         manifest: Dict[str, str] = {}
         for rel, abs_p in self._walk_workspace_relpaths():
-            digest = self._sha256_file(abs_p)
+            digest = None
+            try:
+                st = os.stat(abs_p)
+                sig = (int(st.st_size), int(st.st_mtime_ns))
+                with _DIGEST_LOCK:
+                    cached = _DIGEST_CACHE.get(abs_p)
+                if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+                    digest = cached[2]
+                else:
+                    digest = self._sha256_file(abs_p)
+                    if digest:
+                        with _DIGEST_LOCK:
+                            _DIGEST_CACHE[abs_p] = (sig[0], sig[1], digest)
+            except Exception:
+                digest = self._sha256_file(abs_p)
             if not digest:
                 continue
             manifest[rel] = digest
@@ -248,41 +269,48 @@ class CheckpointManager:
         added = 0
         removed = 0
 
-        git_ok = False
-        try:
-            res = subprocess.run(
-                ["git", "diff", "HEAD"],
-                cwd=self.workdir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            if res.returncode == 0:
-                git_ok = True
-                diff_text = res.stdout or ""
-            st_res = subprocess.run(
-                ["git", "status", "--porcelain"],
-                cwd=self.workdir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-            )
-            if st_res.returncode == 0:
-                git_ok = True
-                for line in st_res.stdout.splitlines():
-                    if line.strip():
-                        files_changed.append(line[2:].strip().strip('"'))
-        except Exception:
+        prev_manifest = self._load_snapshot_manifest(prev_cps[0].id) if prev_cps else None
+        if prev_manifest is not None and prev_manifest == manifest:
+            # Nothing on disk changed since the last checkpoint. Skip two git
+            # subprocesses entirely: this is the common case for a chat turn,
+            # and they were a large part of the delay before the next queued
+            # prompt could start.
+            git_ok = True
+        else:
             git_ok = False
+            try:
+                res = subprocess.run(
+                    ["git", "diff", "HEAD"],
+                    cwd=self.workdir,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    git_ok = True
+                    diff_text = res.stdout or ""
+                st_res = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=self.workdir,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                )
+                if st_res.returncode == 0:
+                    git_ok = True
+                    for line in st_res.stdout.splitlines():
+                        if line.strip():
+                            files_changed.append(line[2:].strip().strip('"'))
+            except Exception:
+                git_ok = False
 
-        if not git_ok and prev_cps:
-            prev_manifest = self._load_snapshot_manifest(prev_cps[0].id)
-            if prev_manifest is not None:
-                files_changed, diff_text = self._diff_against_manifest(prev_manifest, manifest)
+            if not git_ok and prev_cps:
+                if prev_manifest is not None:
+                    files_changed, diff_text = self._diff_against_manifest(prev_manifest, manifest)
 
         for line in diff_text.splitlines():
             if line.startswith("+") and not line.startswith("+++"):
