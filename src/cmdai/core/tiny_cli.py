@@ -88,7 +88,7 @@ TINY_COMMANDS: List[Tuple[str, str]] = [
     ("/add", "Pin a workspace file to agent context"),
     ("/drop", "Unpin a file or all files from context"),
     ("/cd", "Change current working directory (/cd <path>)"),
-    ("/summarize", "Summarize conversation history to save context"),
+    ("/summarizing", "Summarize conversation history into a context handoff"),
     ("/diff", "Inspect uncommitted workspace changes & diffs"),
     ("/revert", "Revert workspace files to a saved checkpoint"),
     ("/verify", "Run project verification or custom test command"),
@@ -268,13 +268,15 @@ def _build_finished_tool_renderable(
     """Build Opcja B Rich renderable matching CMDAI CODE TUI (render_tool_header + compact/expanded body)."""
     args_dict = _parse_tool_args_dict(args_str)
     ok = bool(res.get("success", res.get("ok", True))) if isinstance(res, dict) else True
+    _soft = bool(isinstance(res, dict) and (res.get("non_fatal") or res.get("skipped")))
     summary = _format_tool_target_summary(name, args_dict, res)
     hdr = render_tool_header(
         name,
         summary,
         is_expanded=is_expanded,
         is_running=False,
-        is_error=not ok,
+        is_error=(not ok) and not _soft,
+        is_warning=_soft,
         elapsed_s=elapsed_s,
     )
     row = Text("  ")
@@ -1425,7 +1427,7 @@ def _handle_slash_command(
             sess.set_notice(msg)
         return "continue"
 
-    if cmd in ("/summarize", "/compact"):
+    if cmd in ("/summarizing", "/summarize"):
         before_c, after_c, used_llm = sess.summarize_history()
         if before_c == after_c:
             sess.set_notice(f"short session ({before_c} msgs)")
@@ -2015,7 +2017,7 @@ def _build_inline_app(
                 if chosen == "/cd":
                     buf.insert_text("/cd ")
                     state["sel"] = 0
-                elif chosen in ("/summarize", "/compact"):
+                elif chosen in ("/summarizing", "/summarize"):
                     _start_summarize_task()
                 else:
                     event.app.exit(result=chosen)
@@ -2038,7 +2040,7 @@ def _build_inline_app(
             if cmd_name == "/clear":
                 _on_ctrl_l(event)
                 return
-            if cmd_name in ("/summarize", "/compact"):
+            if cmd_name in ("/summarizing", "/summarize"):
                 _start_summarize_task()
                 return
             if cmd_name == "/verify" and cmd_arg:

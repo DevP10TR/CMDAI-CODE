@@ -35,7 +35,8 @@ COMMANDS_DOC: Dict[str, str] = {
     "/worktree": "Manage isolated git worktrees (list | create [name] | merge <name> | remove <name>)",
     "/git": "Open the git window in a new terminal",
     "/commit": "Write a commit message and commit staged changes in a modal",
-    "/summarize": "Summarize conversation history into compact context handoff",
+    "/summarizing": "Summarize conversation history into a compact context handoff",
+    "/summarize": "Alias for /summarizing",
     "/ctx": "Inspect context token usage and manage pinned files",
     "/map": "Preview the AST Repo Map sent to the model",
     "/stats": "Session statistics: tokens, response speeds, tool counts",
@@ -212,7 +213,7 @@ def _get_live_shortcuts_doc() -> Dict[str, Dict[str, str]]:
 
 
 HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
-    ("Chat & Sessions", ["/new", "/help", "/sessions", "/summarize", "/stats", "/usage", "/live", "/share", "/tunnel"]),
+    ("Chat & Sessions", ["/new", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
     ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
     ("Model & Reasoning", ["/models", "/hf", "/voicemodel", "/modelinfo", "/params", "/thinking"]),

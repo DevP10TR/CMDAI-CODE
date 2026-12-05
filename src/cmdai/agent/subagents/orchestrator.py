@@ -25,6 +25,7 @@ SUBAGENT_AVAILABLE_TOOLS = [
     "mcps",
     "screenshot",
     "vision",
+    "browser",
     "agent_note",
 ]
 
@@ -126,6 +127,22 @@ class SubagentOrchestrator:
             raw_workdir = os.getcwd()
         workdir = os.path.abspath(raw_workdir)
 
+        try:
+            from ...core.settings import get_settings
+            browser_ok = bool((get_settings().config.get("browser") or {}).get("enabled", False))
+        except Exception:
+            browser_ok = False
+        browser_line = (
+            "- Browser (autonomous): <tool:browser url=\"https://... or src/index.html\" task=\"what to open, click and inspect\" />\n"
+            if browser_ok else ""
+        )
+        browser_rule = (
+            "4. NO EXTERNAL GUI APPS: NEVER launch or automate external GUI applications or a browser through commands (msedge, chrome, firefox, playwright). "
+            "To inspect a web page, use the dedicated <tool:browser ... /> tool; it runs an isolated headless browser and returns a report.\n"
+            if browser_ok else
+            "4. NO GUI APPS OR BROWSERS: NEVER attempt to launch, search for, or automate external GUI applications, web browsers (such as msedge, chrome, firefox), or web servers. You cannot interact with graphical windows.\n"
+        )
+
         system_content = (
             f"You are {task.role}, a specialized autonomous subagent.\n"
             f"{task.system_prompt}\n\n"
@@ -144,11 +161,12 @@ class SubagentOrchestrator:
             "- Run Command: <tool:command cmd=\"command\" />\n"
             "- Scratchpad: <tool:scratch action=\"add\" note=\"...\" />\n"
             "- Note To Lead Agent: <tool:agent_note text=\"...\" />\n\n"
+            f"{browser_line}"
             "CRITICAL INSTRUCTIONS:\n"
             "1. WORK LIKE A REAL AUTONOMOUS AGENT IN A CHAT: Converse and explain your actions just like in a normal chat. Always write explanations, thoughts, and commentary before your tool calls (e.g. what you are going to check, what you just discovered from the previous tool, and what you plan to do next).\n"
             "2. EXECUTE REAL TOOLS FOR EVERY ACTION: Whenever you state that you are going to check, list, read, or search something, you MUST IMMEDIATELY EMIT the corresponding <tool:...> XML tag in that exact turn! NEVER write about checking a file or directory without actually executing the tool. NEVER imagine, assume, or fabricate tool results — wait for the real result.\n"
             "3. DIRECT INSPECTION: You MUST use <tool:read> and <tool:glob> to inspect files directly. Never search disk paths or write PowerShell probe scripts when <tool:read> can read the file.\n"
-            "4. NO GUI APPS OR BROWSERS: NEVER attempt to launch, search for, or automate external GUI applications, web browsers (such as msedge, chrome, firefox), or web servers. You cannot interact with graphical windows.\n"
+            f"{browser_rule}"
             "5. NEVER SPAWN SUBAGENTS OR BACKGROUND TASKS: You CANNOT spawn other subagents or background tasks. NEVER emit <tool:subagent> tags or background commands. Execute your assignment yourself directly.\n"
             "6. Never claim you do not have access to files, filesystem, or tools — use <tool:ls path=\".\"/> or <tool:glob pattern=\"*.*\"/> to inspect the files.\n"
             "7. FINAL REPORT: Once you have gathered sufficient findings, conclude with a thorough, well-structured final report answering the task with concrete recommendations, line numbers, and conclusions.\n"

@@ -134,6 +134,17 @@ class CommandsMixin:
             self._refresh_queue_bar()
             return
 
+        if getattr(self, "_compacting", False):
+            self._hide_hints()
+            self._post_summary_prompt = prompt
+            self.notify(
+                "Summarizing in progress — your message will be put back in the input.",
+                title="Summarize",
+                severity="warning",
+                timeout=3.0,
+            )
+            return
+
         self._hide_hints()
         if from_hero or not self.in_chat_mode:
             self._switch_to_chat()
@@ -229,6 +240,7 @@ class CommandsMixin:
             "/browser": self._cmd_browser,
             "/params": self._cmd_params,
             "/settings": self._cmd_settings,
+            "/summarizing": self._cmd_summarize,
             "/summarize": self._cmd_summarize,
             "/ctx": self._cmd_context,
             "/map": self._cmd_map,
@@ -472,6 +484,8 @@ class CommandsMixin:
             self._save_current_session()
         self.messages = []
         self._transcript = []
+        self._orch_phase = "plan" if self.current_provider == "orchestrator" else ""
+        self._active_plan_text = ""
         self.current_session_id = f"session_{int(time.time())}"
         self.session_title = ""
         self._session_named_by_model = False
@@ -997,6 +1011,9 @@ class CommandsMixin:
 
 
     def _cmd_summarize(self, arg: str = "") -> None:
+        if getattr(self, "_compacting", False):
+            self.notify("Summarizing already in progress.", title="Summarize", severity="warning", timeout=2.5)
+            return
         if self.is_generating:
             self.notify("Generation in progress — stop it first (Esc).", title="Summarize", severity="warning", timeout=3.0)
             return
@@ -1009,21 +1026,20 @@ class CommandsMixin:
 
 
     def _cmd_stats(self, arg: str = "") -> None:
+        from ...core.model_labels import display_model_label, resolve_runtime_model
+
         payload = dict(getattr(self, "stats", None) or {})
         mod_id = str(getattr(self, "current_model_id", "") or "")
         prov_id = str(getattr(self, "current_provider", "") or "")
         msgs = list(getattr(self, "messages", None) or [])
         eff_mod, eff_prov = mod_id, prov_id
-        if prov_id == "orchestrator":
-            preset = self.settings.get_orchestrator_preset(mod_id)
-            if preset:
-                p_name = str(preset.get("name") or "Orchestrator")
-                disp_name = p_name if p_name.lower().startswith("orchestrator") else f"Orchestrator · {p_name}"
-            else:
-                disp_name = "Orchestrator"
-            if preset:
-                eff_mod = str(preset.get("planner_model") or mod_id)
-                eff_prov = str(preset.get("planner_provider") or prov_id)
+        if prov_id == "orchestrator" or mod_id.startswith("orch_"):
+            phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+            prefer = "coder" if phase == "exec" else "planner"
+            eff_prov, eff_mod, _label = resolve_runtime_model(
+                prov_id, mod_id, self.settings, prefer=prefer
+            )
+            disp_name = display_model_label(mod_id, prov_id, self.settings)
         else:
             disp_name = clean_model_name(mod_id) if mod_id else "—"
         try:
@@ -1400,10 +1416,63 @@ class CommandsMixin:
         )
 
 
+    def _active_cap_model(self) -> Tuple[str, str]:
+        """The model actually serving the current turn and its provider.
+
+        In orchestrator mode `current_provider` stays ``orchestrator`` while the
+        worker swaps in the planner/coder model. Capability checks must follow
+        the swapped model; at idle they follow the last phase (planner on a
+        fresh session).
+        """
+        runner = getattr(self, "agent_runner", None)
+        prov = str(getattr(runner, "provider_id", "") or "")
+        mod = str(getattr(runner, "model_id", "") or "")
+        if getattr(self, "is_generating", False) and prov and mod and prov.lower() != "orchestrator":
+            return mod, prov
+
+        from ...core.model_labels import resolve_runtime_model
+
+        phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+        prefer = "coder" if phase == "exec" else "planner"
+        p, m, _label = resolve_runtime_model(
+            self.current_provider, self.current_model_id, self.settings, prefer=prefer
+        )
+        return m, p
+
+
+    def _refresh_vision_capability(self) -> bool:
+        """Re-read the active provider's metadata before rejecting a vision call."""
+        try:
+            from ...core.capabilities import (
+                get_model_capability,
+                refresh_model_capability,
+            )
+            mod, prov = self._active_cap_model()
+            if not mod or not prov:
+                return False
+            cap = None
+            if prov not in ("orchestrator", "local_gguf", "localllmapi"):
+                cap = refresh_model_capability(
+                    prov, mod, self.settings.get_api_key(prov)
+                )
+            if cap is None:
+                cap = get_model_capability(mod, prov)
+            if cap is not None:
+                self._cap = cap
+            return bool(cap and cap.vision)
+        except Exception:
+            return False
+
+
     def _model_supports_vision(self) -> bool:
         """Whether the model currently loaded can accept images."""
         try:
-            return bool(getattr(self._capability(), "vision", False))
+            mod, prov = self._active_cap_model()
+            if (mod, prov) == (self.current_model_id, self.current_provider):
+                return bool(getattr(self._capability(), "vision", False))
+            from ...core.capabilities import get_model_capability
+            cap = get_model_capability(mod, prov)
+            return bool(cap and cap.vision)
         except Exception:
             return False
 
@@ -1491,19 +1560,44 @@ class CommandsMixin:
             return ""
 
 
-    def _resolve_context_limit(self) -> Tuple[int, bool, str]:
+    def _resolve_context_limit(self, prefer: Optional[str] = None) -> Tuple[int, bool, str]:
+        """Resolve the window for the active phase (or an explicit phase).
+
+        During a turn the runner already points at the phase model (planner in
+        plan, coder in exec), so that answer is used. At idle, or when a phase
+        is requested explicitly, the orchestrator preset is resolved first —
+        otherwise ``provider="orchestrator"`` fell through to the 32k fallback.
+        """
         try:
+            from ...core.model_labels import resolve_runtime_model
             from ...core.resource_limits import resolve_context_limit
-            m_dir = getattr(getattr(self, "gguf_loader", None), "models_dir", "models")
+
+            runner = getattr(self, "agent_runner", None)
+            r_prov = str(getattr(runner, "provider_id", "") or "")
+            r_mod = str(getattr(runner, "model_id", "") or "")
+            if (
+                prefer is None
+                and getattr(self, "is_generating", False)
+                and r_prov and r_mod and r_prov.lower() != "orchestrator"
+            ):
+                prov, mod = r_prov, r_mod
+            else:
+                phase = str(prefer or getattr(self, "_orch_phase", "plan") or "plan")
+                pref = "coder" if phase == "exec" else "planner"
+                prov, mod, _label = resolve_runtime_model(
+                    self.current_provider, self.current_model_id, self.settings, prefer=pref
+                )
+
             api_key = ""
             try:
-                api_key = self.settings.get_api_key(self.current_provider)
+                api_key = self.settings.get_api_key(prov) if prov else ""
             except Exception:
                 api_key = ""
+            m_dir = getattr(getattr(self, "gguf_loader", None), "models_dir", "models")
             return resolve_context_limit(
-                self.current_model_id,
-                self.current_provider,
-                model_path=self._find_model_file(self.current_model_id) or None,
+                mod,
+                prov,
+                model_path=self._find_model_file(mod) or None,
                 api_key=api_key,
                 models_dir=m_dir,
                 workdir=getattr(self, "workdir", ""),
@@ -1512,8 +1606,8 @@ class CommandsMixin:
             return 8192, False, "fallback"
 
 
-    def _dynamic_limit(self) -> int:
-        limit, _, _ = self._resolve_context_limit()
+    def _dynamic_limit(self, prefer: Optional[str] = None) -> int:
+        limit, _, _ = self._resolve_context_limit(prefer=prefer)
         return limit
 
 
@@ -1551,7 +1645,7 @@ class CommandsMixin:
         )
 
         lines = [
-            f"[dim]name[/]         [b white]{self.current_model_id}[/]",
+            f"[dim]name[/]         [b white]{self._display_model_name(self.current_model_id, self.current_provider)}[/]",
             f"[dim]provider[/]     {self.current_provider}",
             f"[dim]loader[/]       {self.settings.config.get('active_loader', 'cpu')}",
             f"[dim]code agent[/]   {'[b #3fb950]ON[/]' if self.settings.config.get('agent', {}).get('enabled', True) else '[dim]OFF[/]'}",
@@ -1642,7 +1736,7 @@ class CommandsMixin:
         cap = self._capability()
         lines = [
             f"[dim]Workspace:[/]    [b white]{self.workdir}[/]",
-            f"[dim]Active Model:[/] [b #58a6ff]{self.current_model_id}[/]",
+            f"[dim]Active Model:[/] [b #58a6ff]{self._display_model_name(self.current_model_id, self.current_provider)}[/]",
             f"[dim]Provider:[/]     {self.current_provider}",
             f"[dim]Loader:[/]       {self.settings.config.get('active_loader', 'cpu')}",
             f"[dim]Code Agent:[/]   {'[b #3fb950]ENABLED[/]' if agent_on else '[dim]DISABLED[/]'}",
@@ -2158,7 +2252,15 @@ class CommandsMixin:
 
 
     def _cmd_context(self, arg: str = "") -> None:
-        max_ctx = self._dynamic_limit()
+        from ...core.model_labels import resolve_runtime_model
+
+        phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+        prefer = "coder" if phase == "exec" else "planner"
+        prov, mod, label = resolve_runtime_model(
+            self.current_provider, self.current_model_id, self.settings, prefer=prefer
+        )
+        max_ctx = self._dynamic_limit(prefer=phase)
+
         def _on_context_close(updated_pinned: Optional[Dict[str, str]] = None) -> None:
             if updated_pinned is not None:
                 self.pinned_files = updated_pinned
@@ -2166,12 +2268,13 @@ class CommandsMixin:
                 self.notify(f"Context updated ({cnt} file{'s' if cnt != 1 else ''} pinned)", timeout=2.5)
         self.push_screen(
             ContextInspectorModal(
-                model_id=self.current_model_id,
+                model_id=mod,
                 system_prompt=self.system_prompt,
                 messages=self.messages,
                 pinned_files=dict(self.pinned_files),
                 max_context=max_ctx,
-                provider=self.current_provider,
+                provider=prov,
+                display_name=label,
                 workdir=self.workdir,
                 session_stats=dict(self.stats or {}),
             ),
@@ -2378,6 +2481,16 @@ class CommandsMixin:
             self.settings.config["default_provider"] = self.current_provider
             self.settings.config["default_model"] = self.current_model_id
             self.settings.save_config()
+            # A new model starts a new context: orchestrator begins in the
+            # planner phase, and a stored coder plan must not leak across.
+            self._orch_phase = "plan" if self.current_provider == "orchestrator" else ""
+            self._active_plan_text = ""
+            try:
+                if getattr(self, "agent_runner", None) is not None:
+                    self.agent_runner.provider_id = self.current_provider
+                    self.agent_runner.model_id = self.current_model_id
+            except Exception:
+                pass
             try:
                 from ...core.model_directory import record_recent_model
                 record_recent_model(self.current_provider, self.current_model_id)

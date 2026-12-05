@@ -25,6 +25,7 @@ from ...agent.render import (
     strip_internal_markup,
 )
 from ...core.capabilities import clean_model_name
+from ...core.live_code import canonical_tool_name as _canonical_tool_name
 
 from .helpers import get_lexer_for_path, is_api_error_message, copy_text_to_clipboard, subprocess_run_copy
 
@@ -180,6 +181,7 @@ class LiveToolIndicator(Vertical):
         self.target: str = ""
         self.live_text: str = ""
         self.is_expanded: bool = False
+        self._user_toggled: bool = False
         self._spinner_idx: int = 0
         self.header_widget = Static("", classes="tool-header")
         self.details_widget = Static("", classes="live-tool-details")
@@ -193,12 +195,14 @@ class LiveToolIndicator(Vertical):
         yield self.details_widget
 
     def _extract_code(self, raw: str) -> str:
-        code_to_show = raw.strip()
-        if code_to_show.startswith(("{", "[")) and any(k.lower() in code_to_show.lower() for k in ('"content"', '"code"', '"new"', '"new_content"', '"codecontent"', '"replacementcontent"')):
-            import re
-            m = re.search(r'"(?:CodeContent|code_content|content|code|new|new_content|replacementContent|replacement_content)"\s*:\s*"((?:\\.|[^"\\])*)"?', code_to_show)
-            if m:
-                code_to_show = m.group(1).replace('\\n', '\n').replace('\\t', '    ').replace('\\"', '"').replace('\\\\', '\\')
+        text = str(raw or "")
+        code_to_show = text.strip()
+        if code_to_show.startswith(("{", "[")):
+            from ...core.live_code import extract_code_from_tool_args
+
+            extracted = extract_code_from_tool_args(text)
+            if extracted is not None:
+                code_to_show = extracted
         return code_to_show
 
     def _typewriter_tick(self) -> None:
@@ -226,6 +230,10 @@ class LiveToolIndicator(Vertical):
                 self._typewriter_timer = None
 
     def update_state(self, tool_name: str, target: str = "", live_text: str = "", spinner_idx: int = 0) -> None:
+        tool_name = _canonical_tool_name(tool_name)
+        if self.tool_name and self.tool_name.lower() != tool_name.lower():
+            self._user_toggled = False
+            self._displayed_code = ""
         if self.start_time is None:
             self.start_time = time.time()
         self.tool_name = tool_name
@@ -262,28 +270,20 @@ class LiveToolIndicator(Vertical):
         self.target = target
         if live_text:
             self.live_text = live_text
-            self._target_code = self._extract_code(live_text)
-            if not self._displayed_code:
-                self._displayed_code = ""
-            if self._typewriter_timer is None and self.is_expanded:
-                try:
-                    self._typewriter_timer = self.set_interval(0.025, self._typewriter_tick)
-                except Exception:
-                    pass
+            new_code = self._extract_code(live_text)
+            self._target_code = new_code
+            self._displayed_code = new_code
         self._spinner_idx = spinner_idx
 
-        # Auto-expand expandable tools (write, edit) while generating; terminal stays collapsed
-        if tool_name.lower() in ("write", "edit"):
-            self.is_expanded = True
-            self.details_widget.styles.display = "block"
-            if self._typewriter_timer is None and self.live_text:
-                try:
-                    self._typewriter_timer = self.set_interval(0.025, self._typewriter_tick)
-                except Exception:
-                    pass
-        else:
-            self.is_expanded = False
-            self.details_widget.styles.display = "none"
+        # Auto-expand Write while generating unless the user manually toggled it;
+        # Edit, Terminal, and other tools stay collapsed by default.
+        if not self._user_toggled:
+            if tool_name.lower() == "write":
+                self.is_expanded = True
+                self.details_widget.styles.display = "block"
+            else:
+                self.is_expanded = False
+                self.details_widget.styles.display = "none"
 
         self._update_display(update_details=True)
 
@@ -292,7 +292,10 @@ class LiveToolIndicator(Vertical):
         self._update_display(update_details=False)
 
     def _update_display(self, update_details: bool = True) -> None:
-        if not self.tool_name or (self.tool_name.lower() in ("write", "edit", "read") and not self.target):
+        tl_lower = self.tool_name.lower() if self.tool_name else ""
+        code_preview = (self._displayed_code or self._target_code or "").strip()
+        has_real_code = bool(code_preview) and not code_preview.lower().startswith(("(writing", "(streaming"))
+        if not self.tool_name or (tl_lower in ("edit", "read") and not self.target) or (tl_lower == "write" and not self.target and not has_real_code):
             self.styles.display = "none"
             return
         self.styles.display = "block"
@@ -328,29 +331,24 @@ class LiveToolIndicator(Vertical):
                 pass
             return
 
-        lexer = get_lexer_for_path(self.target)
+        # Streaming preview: never run syntax highlighting over the whole file
+        # on every tick. A 1600-line write re-rendered at 40 fps used to block
+        # the UI thread (and with it the spinner). Render only the tail as
+        # plain text; the finished ToolBlock does the full Syntax render once.
+        lines = str(code_to_show).splitlines()
+        max_lines = 160
+        start = max(0, len(lines) - max_lines)
+        txt = Text(no_wrap=True)
+        if start > 0:
+            txt.append(f"  … {start} earlier line{'s' if start != 1 else ''} …\n", style="dim #6e7681")
+        for idx, line in enumerate(lines[start:], start + 1):
+            clean_l = str(line).replace("\t", "    ")
+            txt.append(f"  {idx:>4}    ", style="#484f58")
+            txt.append(f"{clean_l}\n", style="#e6edf3")
         try:
-            from rich.syntax import Syntax
-            syntax = Syntax(
-                code_to_show,
-                lexer,
-                theme="github-dark",
-                line_numbers=True,
-                word_wrap=False,
-                indent_guides=True,
-            )
-            self.details_widget.update(syntax)
+            self.details_widget.update(txt)
         except Exception:
-            lines = code_to_show.splitlines()
-            txt = Text(no_wrap=True)
-            for idx, line in enumerate(lines, 1):
-                clean_l = str(line).replace("\t", "    ")
-                txt.append(f"  {idx:>4}    ", style="#484f58")
-                txt.append(f"{clean_l}\n", style="#e6edf3")
-            try:
-                self.details_widget.update(txt)
-            except Exception:
-                pass
+            pass
 
     def on_click(self, event: events.Click) -> None:
         # A subagent still being announced has no block yet: open the newest
@@ -369,13 +367,9 @@ class LiveToolIndicator(Vertical):
             except Exception:
                 pass
             return
+        self._user_toggled = True
         self.is_expanded = not self.is_expanded
         self.details_widget.styles.display = "block" if self.is_expanded else "none"
-        if self.is_expanded and self._typewriter_timer is None and self._displayed_code != self._target_code:
-            try:
-                self._typewriter_timer = self.set_interval(0.025, self._typewriter_tick)
-            except Exception:
-                pass
         self._update_display(update_details=True)
 
     def clear(self) -> None:
@@ -391,6 +385,7 @@ class LiveToolIndicator(Vertical):
         self._target_code = ""
         self._displayed_code = ""
         self.is_expanded = False
+        self._user_toggled = False
         self.start_time = None
         try:
             self.styles.display = "none"
@@ -472,6 +467,10 @@ class AssistantTurnCard(Vertical):
         self.generating_tool_target: str = ""
         self.current_live_tool_text: str = ""
         self.tool_blocks: List[ToolBlock] = []
+        # Live code captured per (tool, target) so the final Write/Edit card can
+        # still show what the model was writing after the worker hides the live
+        # indicator before executing the call.
+        self._live_tool_codes: Dict[Tuple[str, str], str] = {}
         self._pending_mounts: List[Any] = []
         self._last_finalized_text: str = ""
         self._keep_generating_on_mount: bool = False
@@ -543,6 +542,7 @@ class AssistantTurnCard(Vertical):
             self._spinner_timer = None
 
     def set_generating_tool(self, tool_name: str, target: str = "", live_text: str = "") -> None:
+        tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
@@ -577,14 +577,108 @@ class AssistantTurnCard(Vertical):
         self.generating_tool_target = target
         if hasattr(self.live_tool_widget, "update_state"):
             self.live_tool_widget.update_state(tool_name, target, live_text, self._spinner_idx)
+        if tool_name.lower() in ("write", "edit"):
+            code = getattr(self.live_tool_widget, "_target_code", "") or live_text
+            self._store_live_code(tool_name, target, code)
         self._update_live_tool_widget()
 
     def clear_generating_tool(self) -> None:
         self.generating_tool_name = ""
         self.generating_tool_target = ""
         self.current_live_tool_text = ""
+        # Keep _tool_generation_start: the worker hides the live indicator
+        # before it executes the call, and add_tool() still needs the moment the
+        # model began writing so the finished card does not show only execution
+        # time ("0.2s for 354 lines"). add_tool() consumes and clears it.
         if hasattr(self.live_tool_widget, "clear"):
             self.live_tool_widget.clear()
+
+    @staticmethod
+    def _live_code_key(tool_name: str, target: str = "") -> Tuple[str, str]:
+        return (
+            str(tool_name or "").lower().strip(),
+            str(target or "").strip().lower(),
+        )
+
+    def _store_live_code(self, tool_name: str, target: str, code: str) -> None:
+        text = str(code or "")
+        if not text:
+            return
+        # Never cache the placeholder; it must not beat the real body when the
+        # final card is built.
+        if text.strip().lower().startswith(("(writing", "(streaming")):
+            return
+        try:
+            self._live_tool_codes[self._live_code_key(tool_name, target)] = text
+            if not str(target or "").strip():
+                self._live_tool_codes[(str(tool_name or "").lower().strip(), "")] = text
+        except Exception:
+            pass
+
+    def preload_tool_code(self, tool_name: str, target: str = "", code: str = "") -> None:
+        """Store the parsed write/edit body before the tool card is created.
+
+        Native providers often deliver the whole tool call only at the end, so
+        the live indicator never receives the code. The worker calls this right
+        before execute_tool(), and add_tool() then seeds the final card. If the
+        card already exists (dedup or a provider event), update it in place.
+        """
+        name = _canonical_tool_name(str(tool_name or "").strip()).lower()
+        if name not in ("write", "edit"):
+            return
+        if target and not os.path.isabs(str(target)):
+            try:
+                app = getattr(self, "app", None)
+                wdir = getattr(app, "workdir", "") if app else ""
+                if wdir:
+                    target = os.path.normpath(os.path.join(wdir, str(target)))
+            except Exception:
+                pass
+        text = str(code or "")
+        if not text:
+            return
+        self._store_live_code(name, str(target or ""), text)
+
+        # If add_tool() already created the card, fill it now instead of
+        # leaving an expanded row with no code.
+        try:
+            target_norm = str(target or "").split(" (")[0].strip().lower()
+            for block in list(self.flow_container.query(ToolBlock)) or list(self.tool_blocks):
+                if not getattr(block, "tool_running", False):
+                    continue
+                if (getattr(block, "tool_name", "") or "").lower().strip() != name:
+                    continue
+                block_tgt = str(getattr(block, "target", "") or "").split(" (")[0].strip().lower()
+                if target_norm and block_tgt and block_tgt != target_norm:
+                    continue
+                block.seed_details(text)
+                if name == "write":
+                    block.set_expanded(True)
+                    block.auto_expanded = True
+        except Exception:
+            pass
+
+        if (getattr(self, "generating_tool_name", "") or "").lower().strip() == name:
+            try:
+                self.live_tool_widget.update_state(name, target, text, self._spinner_idx)
+            except Exception:
+                pass
+
+    def _take_live_code(self, tool_name: str, target: str = "") -> str:
+        """Take the code captured for this tool/target, falling back by tool."""
+        key = self._live_code_key(tool_name, target)
+        try:
+            code = self._live_tool_codes.pop(key, "")
+            if not code:
+                code = self._live_tool_codes.pop((key[0], ""), "")
+            if not code:
+                for cand in list(self._live_tool_codes.keys()):
+                    if cand[0] == key[0]:
+                        code = self._live_tool_codes.pop(cand)
+                        break
+            return code
+        except Exception:
+            return ""
 
     def _update_live_tool_widget(self) -> None:
         if not getattr(self, "generating_tool_name", ""):
@@ -635,6 +729,12 @@ class AssistantTurnCard(Vertical):
             target_container = self.flow_container if use_flow else self.thinking_container
             target_container.styles.display = "block"
             blk = self.thinking_block
+            # Live thinking is expanded so the reasoning is visible token by
+            # token; finish() collapses it again unless the user toggled it.
+            try:
+                blk.set_expanded(True)
+            except Exception:
+                pass
             if self.is_mounted and target_container.is_mounted:
                 target_container.mount(blk)
             else:
@@ -668,29 +768,49 @@ class AssistantTurnCard(Vertical):
                 self.thinking_block._update_body()
 
     def finish_thinking(self) -> None:
-        if self.thinking_block:
-            if not self.thinking_block.thinking_text.strip():
+        block = self.thinking_block
+        if block:
+            try:
+                elapsed = max(0.0, time.time() - float(getattr(block, "start_time", 0.0) or 0.0))
+            except Exception:
+                elapsed = 0.0
+            elapsed = max(elapsed, float(getattr(block, "elapsed", 0.0) or 0.0))
+            if not block.thinking_text.strip() and elapsed < 0.2:
+                # A block that never rendered anything is noise.
                 try:
-                    self.thinking_block.remove()
+                    block.remove()
                 except Exception:
                     pass
             else:
-                self.thinking_block.finish()
+                # Keep the visible Thinking header even when the provider did
+                # not expose the reasoning text. Removing it here made it look
+                # like the Write tool deleted the block above it.
+                block.finish()
             self.thinking_block = None
 
 
-    def add_tool(self, tool_name: str, target: str) -> ToolBlock:
+    def add_tool(self, tool_name: str, target: str, started_at: Optional[float] = None) -> ToolBlock:
+        tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
         self.flow_container.styles.display = "block"
         was_live_expanded = bool(getattr(self.live_tool_widget, "is_expanded", False))
+        was_live_user_toggled = bool(getattr(self.live_tool_widget, "_user_toggled", False))
         live_code = (
             getattr(self.live_tool_widget, "_displayed_code", "")
             or getattr(self.live_tool_widget, "_target_code", "")
             or getattr(self.live_tool_widget, "live_text", "")
         )
         gen_start = getattr(self, "_tool_generation_start", None)
+        # Native tool calls may arrive without incremental progress, and the
+        # worker hides the live indicator before executing them. In that case
+        # the start of the model step is the closest truthful generation time.
+        if gen_start is None and started_at:
+            try:
+                gen_start = float(started_at)
+            except Exception:
+                gen_start = None
         if not target and getattr(self, "generating_tool_target", "") and not self.generating_tool_target.startswith("("):
             target = self.generating_tool_target
         if target and target.startswith("(in "):
@@ -729,7 +849,17 @@ class AssistantTurnCard(Vertical):
                 last_tgt = str(getattr(last_b, "target", "")).split(" (")[0].strip()
                 clean_tgt = str(target).split(" (")[0].strip()
                 if last_tgt and last_tgt == clean_tgt:
-                    # Update existing block rather than creating duplicate row
+                    # Update existing block rather than creating duplicate row.
+                    # Preloaded code from the parsed arguments is authoritative
+                    # (full body), so prefer it over the possibly capped live tail.
+                    code = self._take_live_code(last_b.tool_name, last_b.target) or live_code
+                    block_name_l = (getattr(last_b, "tool_name", "") or "").lower().strip()
+                    if code:
+                        last_b.seed_details(code)
+                    if block_name_l == "write":
+                        last_b.auto_expanded = True
+                        if not getattr(last_b, "_user_toggled", False):
+                            last_b.set_expanded(True)
                     if gen_start is not None and getattr(last_b, "start_time", None):
                         last_b.start_time = min(last_b.start_time, gen_start)
                     return last_b
@@ -752,11 +882,38 @@ class AssistantTurnCard(Vertical):
         block = ToolBlock(tool_name, clean_initial_target)
         if gen_start is not None:
             block.start_time = gen_start
-        if block.tool_name.lower() in ("write", "edit"):
-            block.set_expanded(True)
+        block_name = block.tool_name.lower()
+        if block_name in ("write", "edit"):
+            # Preloaded code from the parsed arguments wins over the live tail:
+            # providers that send the whole call at the end never streamed the
+            # body, and the cached value is the complete file.
+            cached_code = self._take_live_code(block_name, block.target)
+            if cached_code:
+                live_code = cached_code
+        if block_name == "write":
+            block.auto_expanded = True
+            if was_live_user_toggled and not was_live_expanded:
+                block._user_toggled = True
+                block.set_expanded(False)
+            else:
+                block.set_expanded(True)
             if live_code:
                 block.seed_details(live_code)
-        elif was_live_expanded and block.tool_name.lower() not in ("terminal", "command", "bash", "cmd", "sh", "run_command"):
+            else:
+                block.seed_details("(writing…)")
+        elif block_name == "edit":
+            # Edit is not a live-view tool: stay collapsed, but keep the code
+            # available if the user clicks it open.
+            block.set_expanded(False)
+            block.auto_expanded = False
+            if live_code:
+                block.seed_details(live_code)
+        elif block_name in block.AUTO_EXPAND_TOOLS:
+            block.set_expanded(True)
+            block.auto_expanded = True
+            if live_code:
+                block.seed_details(live_code)
+        elif was_live_expanded and block_name not in ("terminal", "command", "bash", "cmd", "sh", "run_command"):
             block.set_expanded(True)
         else:
             block.set_expanded(False)
@@ -1183,6 +1340,32 @@ class AssistantTurnCard(Vertical):
         except Exception:
             pass
 
+    def note_tool_notice(self, tool_name: str, message: str, target: str = "") -> bool:
+        """Repaint the last matching tool card as a non-fatal notice.
+
+        Used when an API error arrives after the tool already closed (for
+        example an image the provider rejected). The error stays visible on the
+        tool row, but the turn keeps going.
+        """
+        name = str(tool_name or "").lower().strip()
+        blocks = [
+            b for b in (list(self.flow_container.query(ToolBlock)) or self.tool_blocks)
+            if (getattr(b, "tool_name", "") or "").lower().strip() == name
+        ]
+        if not blocks:
+            return False
+        blk = blocks[-1]
+        if target:
+            blk.target = str(target)
+        blk.finish({
+            "success": False,
+            "non_fatal": True,
+            "skipped": True,
+            "error": str(message or "Tool unavailable."),
+            "note": "Continuing without this tool.",
+        })
+        return True
+
     def finish_running_tools(self, default_result: Optional[Dict[str, Any]] = None) -> None:
         """Closes any orphaned or lingering tool blocks."""
         blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
@@ -1238,24 +1421,13 @@ class AssistantTurnCard(Vertical):
     def update_last_body(self, text: str) -> None:
         import re
         text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
-        last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final:
-            clean_text = text.strip()
-            if clean_text == last_final:
-                return
-            if clean_text.startswith(last_final):
-                text = text[len(last_final):].lstrip("\r\n")
-                if not text.strip():
-                    return
         if not text.strip():
-            if self.current_body_widget is not None:
-                try:
-                    self.current_body_widget.styles.display = "none"
-                    self.current_body_widget.update("")
-                except Exception:
-                    pass
-            self.raw_text = ""
+            # Empty final text must not wipe a body that still holds streamed
+            # content; that was another way an answer disappeared after Done.
             return
+        # Render the complete final text. Stripping a prefix believed to be
+        # already finalized left only the last paragraph when the model repeated
+        # earlier text (common in orchestrator turns).
         self.update_content(text)
 
     def append_text_block(self, text: str) -> None:
@@ -1269,14 +1441,8 @@ class AssistantTurnCard(Vertical):
         if not text:
             return
         last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final:
-            clean_text = text.strip()
-            if clean_text == last_final:
-                return
-            if clean_text.startswith(last_final):
-                text = text[len(last_final):].lstrip("\r\n")
-                if not text.strip():
-                    return
+        if last_final and text.strip() == last_final:
+            return
         self.flow_container.styles.display = "block"
         new_body = Static("", classes="card-body")
         self.current_body_widget = new_body
@@ -1351,8 +1517,13 @@ class AssistantTurnCard(Vertical):
                 self.footer_widget.update("")
             except Exception:
                 pass
-        if getattr(self, "raw_text", "").strip():
-            self._last_finalized_text = getattr(self, "raw_text", "").strip()
+        # Do not carry the previous turn's text into the next one. The old
+        # prefix-stripping used this value and could delete the next answer when
+        # the model repeated a sentence from the previous turn.
+        self._last_finalized_text = ""
+        self._pre_tool_body_widget = None
+        self._tool_generation_start = None
+        self._live_tool_codes = {}
         self.current_body_widget = None
         self.raw_text = ""
 
@@ -1363,28 +1534,6 @@ class AssistantTurnCard(Vertical):
             if self.current_body_widget is not None:
                 self.current_body_widget.update("")
             return
-
-        last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final:
-            clean_text = text.strip()
-            if clean_text == last_final:
-                if self.current_body_widget is not None:
-                    try:
-                        self.current_body_widget.styles.display = "none"
-                        self.current_body_widget.update("")
-                    except Exception:
-                        pass
-                return
-            if clean_text.startswith(last_final):
-                text = text[len(last_final):].lstrip("\r\n")
-                if not text.strip():
-                    if self.current_body_widget is not None:
-                        try:
-                            self.current_body_widget.styles.display = "none"
-                            self.current_body_widget.update("")
-                        except Exception:
-                            pass
-                    return
 
         self.flow_container.styles.display = "block"
 
@@ -1623,6 +1772,7 @@ class ThinkingBlock(Vertical):
         self.elapsed: float = 0.0
         self.is_finished: bool = False
         self.is_expanded: bool = False
+        self._user_toggled: bool = False
         self._timer = None
 
         self.header_widget = Static("", classes="thinking-header")
@@ -1675,7 +1825,15 @@ class ThinkingBlock(Vertical):
             self._timer.stop()
             self._timer = None
         if not self.thinking_text.strip():
-            self.styles.display = "none"
+            # The header/time was already on screen while the model reasoned;
+            # a tool starting must not erase it. Only a block that never got a
+            # visible run is hidden.
+            if getattr(self, "elapsed", 0.0) > 0.2:
+                self.update_header(live=False)
+                if not self._user_toggled:
+                    self.set_expanded(False)
+            else:
+                self.styles.display = "none"
             return
         if elapsed is not None and elapsed > 0:
             self.elapsed = elapsed
@@ -1683,9 +1841,11 @@ class ThinkingBlock(Vertical):
             self.elapsed = max(0.001, time.time() - self.start_time)
         self.update_header(live=False)
         self._update_body()
+        if not self._user_toggled:
+            self.set_expanded(False)
 
     def update_header(self, live: bool = False) -> None:
-        if not live and not self.thinking_text.strip():
+        if not live and not self.thinking_text.strip() and self.elapsed <= 0.0:
             try:
                 self.header_widget.update("")
             except Exception:
@@ -1723,6 +1883,7 @@ class ThinkingBlock(Vertical):
         # the block was unfinished, which is the whole time anyone would want to
         # read it - the reasoning is arriving exactly then, and waiting for the
         # finish meant waiting for the answer to arrive before reading why.
+        self._user_toggled = True
         self.set_expanded(not self.is_expanded)
 
 
@@ -1802,6 +1963,13 @@ class ToolBlock(Vertical):
     """
 
     SPINNERS = ["●", "●", "○", "○"]
+    # Tools that expand while they work so the user can watch them write, then
+    # collapse to a single line when finished. Deliberately only these three
+    # families; read/search/command keep their normal behaviour.
+    AUTO_EXPAND_TOOLS = {
+        "write",
+        "summarizing", "summarize", "compact", "context_compact",
+    }
     NON_EXPANDABLE_TOOLS = {
         "read", "scratch", "glob", "search", "grep",
         "web", "webfetch", "fetch", "search_web", "web_search", "websearch", "searchweb",
@@ -1822,23 +1990,26 @@ class ToolBlock(Vertical):
         return True
 
     def update_live_code(self, code: str) -> None:
-        """Format and update live code display with line numbers and syntax highlighting."""
+        """Update the live code preview while a write/edit call is streaming.
+
+        Only the tail is rendered: highlighting the whole 100 KB buffer on every
+        progress event stalls the UI thread and freezes the running spinner.
+        The finished block still gets the full syntax-highlighted view.
+        """
         if not code:
             return
-        lexer = get_lexer_for_path(self.target)
-        try:
-            from rich.syntax import Syntax
-            syntax = Syntax(code, lexer, theme="github-dark", line_numbers=True, word_wrap=False)
-            self._safe_update_details(syntax)
-        except Exception:
-            lines = code.splitlines()
-            txt = Text(no_wrap=True)
-            for idx, line in enumerate(lines, 1):
-                num_str = f"  {idx:>4}    "
-                clean_l = str(line).replace("\t", "    ")
-                txt.append(num_str, style="#484f58")
-                txt.append(f"{clean_l}\n", style="#e6edf3")
-            self._safe_update_details(txt)
+        lines = str(code).splitlines()
+        max_lines = 240
+        start = max(0, len(lines) - max_lines)
+        txt = Text(no_wrap=True)
+        if start > 0:
+            txt.append(f"  … {start} earlier line{'s' if start != 1 else ''} …\n", style="dim #6e7681")
+        for idx, line in enumerate(lines[start:], start + 1):
+            num_str = f"  {idx:>4}    "
+            clean_l = str(line).replace("\t", "    ")
+            txt.append(num_str, style="#484f58")
+            txt.append(f"{clean_l}\n", style="#e6edf3")
+        self._safe_update_details(txt)
         if self.is_expanded:
             self.details_widget.styles.display = "block"
 
@@ -1892,6 +2063,14 @@ class ToolBlock(Vertical):
         self._spinner_idx = 0
         self._spinner_timer = None
         self.start_time: float = time.time()
+        # When the block is mounted the tool itself starts executing. If
+        # start_time was backdated to the moment the call began streaming, the
+        # difference is the generation time, which is what a write card needs
+        # to show instead of "0.2s for 1600 lines".
+        self.created_at: float = self.start_time
+        self.has_warning: bool = False
+        self.auto_expanded: bool = False
+        self._user_toggled: bool = False
         self.elapsed_text: str = ""
         self.is_backgrounded: bool = False
         self.bg_task_id: str = ""
@@ -2274,8 +2453,16 @@ class ToolBlock(Vertical):
             is_running=self.tool_running,
             spinner_frame=frame,
             is_error=self.has_error,
+            is_warning=bool(getattr(self, "has_warning", False)),
             display_name=display_name,
-            elapsed_str=self.elapsed_text,
+            elapsed_str=(
+                (
+                    f"{self.elapsed_text} (gen {self.gen_elapsed:.1f}s · exec {self.exec_elapsed:.1f}s)"
+                    if not self.tool_running and self.is_expanded
+                    and getattr(self, "gen_elapsed", 0.0) >= 0.5
+                    else self.elapsed_text
+                )
+            ),
             is_background=bool(getattr(self, "is_backgrounded", False)),
             bg_task_id=str(getattr(self, "bg_task_id", "") or ""),
         )
@@ -2540,8 +2727,15 @@ class ToolBlock(Vertical):
                 self.screenshot_path = str(result.get("path"))
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
-        elapsed = time.time() - self.start_time
+        now = time.time()
+        elapsed = now - self.start_time
         self.elapsed_text = f"{elapsed:.1f}s"
+        # Split for the expanded view. `created_at` is when the tool actually
+        # started executing; the gap before it is generation time. Cards used
+        # to show only the tiny execution slice ("0.2s for 1600 lines").
+        self.gen_elapsed = max(0.0, float(getattr(self, "created_at", now) or now) - float(self.start_time or now))
+        self.exec_elapsed = max(0.0, now - float(getattr(self, "created_at", now) or now))
+        is_soft = bool(result.get("non_fatal") or result.get("skipped"))
         if self.tool_name.lower() in ("execute", "eval", "evaluate") or str(self.target).strip().startswith('{"code":'):
             raw_t = str(self.target)
             url_m = re.search(r"https?://[^\s'\"`\\]+", raw_t)
@@ -2564,7 +2758,12 @@ class ToolBlock(Vertical):
             or (getattr(self, "has_error", False) and result.get("success") is not True and self.tool_name not in ("terminal", "command", "webfetch"))
             or self.tool_name in ("script", "execute")
         )
+        if is_soft:
+            # A capability/API error the model cannot fix by retrying. Keep the
+            # error visible on the card, but do not paint the turn as failed.
+            is_err = False
         self.has_error = is_err
+        self.has_warning = is_soft
         self.update_header()
 
         if self.tool_name == "agent_note" and not is_err:
@@ -2581,6 +2780,26 @@ class ToolBlock(Vertical):
             else:
                 txt.append("  (empty note)\n", style="dim #8b949e")
             self._safe_update_details(txt)
+            return
+
+        if is_soft:
+            err_msg = str(result.get("error") or result.get("stderr") or "Tool unavailable.")
+            txt = Text(no_wrap=False)
+            txt.append("  [!] Tool unavailable:\n", style="bold #d29922")
+            if self.target:
+                txt.append(f"    Target:  {self.target}\n", style="bold #e6edf3")
+            txt.append(f"    Reason:  {err_msg}\n", style="#e3b341")
+            for line in str(result.get("note") or "").splitlines():
+                if line.strip():
+                    txt.append(f"    {line.strip()}\n", style="#8b949e")
+            txt.append("    Continuing without this tool.\n", style="#8b949e")
+            self._safe_update_details(txt)
+            try:
+                self.refresh(layout=True)
+                if self.app:
+                    self.app.refresh()
+            except Exception:
+                pass
             return
 
         if is_err:
@@ -2610,7 +2829,7 @@ class ToolBlock(Vertical):
                 pass
             return
 
-        if self.tool_name in ("edit", "write"):
+        if (self.tool_name or "").lower() in ("edit", "write"):
             import os
             if not self.target or self.target.startswith("(in "):
                 p = result.get("path") or result.get("file") or result.get("target") or result.get("dest")
@@ -2647,6 +2866,16 @@ class ToolBlock(Vertical):
                 diff_entries = result.get("diff_entries", [])
                 if diff_entries:
                     self._safe_update_details(render_edit_diff_opencode(diff_entries, target_file=self.target))
+                elif (
+                    not result.get("path")
+                    and not result.get("content")
+                    and str(result.get("result") or "").strip().lower() in ("completed", "done", "ok")
+                    and getattr(self, "_original_details", None) is not None
+                ):
+                    # add_tool() may eagerly close a previous write with a
+                    # placeholder result. Keep the live code preview instead of
+                    # replacing it with "(Code applied successfully)".
+                    pass
                 else:
                     self._safe_update_details(Text(f"  {self.target}\n  (Code applied successfully)\n", style="#3fb950"))
         elif self.tool_name.lower() in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"):
@@ -3005,12 +3234,17 @@ class ToolBlock(Vertical):
         is_sum_done = self.tool_name.lower() in ("summarizing", "summarize", "compact", "context_compact")
         if is_sum_done:
             self.update_header()
-            if self.is_expanded:
+            if self.auto_expanded and not self._user_toggled:
+                self.set_expanded(False)
+            elif self.is_expanded:
                 self.details_widget.styles.display = "block"
         elif self.tool_name in ("scratch", "todo", "tasks") and self.is_tool_expandable():
             self.set_expanded(True)
         elif self.is_tool_expandable():
-            self.set_expanded(False)
+            # Write collapses after a successful run (unless the user chose to
+            # keep it open). Other tools keep their previous behaviour.
+            if not (self.auto_expanded and self._user_toggled):
+                self.set_expanded(False)
 
         try:
             self.refresh(layout=True)
@@ -3022,6 +3256,17 @@ class ToolBlock(Vertical):
     def set_expanded(self, expanded: bool) -> None:
         if not self.is_tool_expandable():
             return
+        # Write is the live tool: while it is running the user must be able to
+        # watch the code. Other code paths still call set_expanded(False), so
+        # refuse to shrink it until the tool actually finishes.
+        if (
+            not expanded
+            and getattr(self, "tool_running", False)
+            and (self.tool_name or "").lower().strip() == "write"
+            and getattr(self, "auto_expanded", False)
+            and not getattr(self, "_user_toggled", False)
+        ):
+            expanded = True
         self.is_expanded = expanded
         if not expanded:
             self.h_offset = 0
@@ -3109,6 +3354,7 @@ class ToolBlock(Vertical):
                 return
         if not self.is_tool_expandable():
             return
+        self._user_toggled = True
         if tl in ("summarizing", "summarize", "compact", "context_compact") or self.tool_running:
             self.set_expanded(not self.is_expanded)
             return

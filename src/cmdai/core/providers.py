@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1170,6 +1171,103 @@ def _prepare_openai_messages(
     return out
 
 
+def _emit_native_tool_progress(
+    callback: Optional[Callable[[str, str], None]],
+    state: Dict[int, Tuple[float, int]],
+    idx: int,
+    name: str,
+    arguments: str,
+) -> None:
+    """Throttled progress for a tool call that is still streaming as JSON.
+
+    Without this the UI only learned about a native tool call after the whole
+    stream ended, so a 1600-line write appeared instantly and the block's timer
+    started at mount time ("0.2s for 1600 lines").
+    """
+    if callback is None or not name:
+        return
+    now = time.time()
+    last_t, last_len = state.get(idx, (0.0, -1))
+    if (now - last_t) < 0.08 and (len(arguments) - last_len) < 512:
+        return
+    state[idx] = (now, len(arguments))
+    try:
+        callback(str(name), str(arguments))
+    except Exception:
+        pass
+
+
+def _strip_image_parts(messages: Any) -> List[Dict[str, Any]]:
+    """Return messages with image parts removed and a text marker inserted."""
+    out: List[Dict[str, Any]] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            keep: List[Any] = []
+            dropped = 0
+            for part in content:
+                if isinstance(part, dict) and str(part.get("type") or "").lower() in (
+                    "image_url", "image", "input_image",
+                ):
+                    dropped += 1
+                    continue
+                keep.append(part)
+            if dropped:
+                keep.append({
+                    "type": "text",
+                    "text": f"[{dropped} image(s) omitted: the provider rejected image input]",
+                })
+            m = dict(m)
+            m["content"] = keep
+        out.append(m)
+    return out
+
+
+def _has_image_parts(messages: Any) -> bool:
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and str(part.get("type") or "").lower() in (
+                    "image_url", "image", "input_image",
+                ):
+                    return True
+    return False
+
+
+def _watch_stream_abort(resp: Any, is_aborted: Optional[Callable[[], bool]]) -> Optional[threading.Event]:
+    """Close a streaming response as soon as the user aborts.
+
+    The read loop can only notice the abort flag when the next line arrives. A
+    reasoning model that goes quiet would otherwise leave "Send in queue"
+    waiting for seconds. Closing the response unblocks the reader immediately.
+    """
+    if resp is None or is_aborted is None:
+        return None
+    stop = threading.Event()
+
+    def _run() -> None:
+        while not stop.is_set():
+            try:
+                if is_aborted():
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                return
+            time.sleep(0.05)
+
+    threading.Thread(target=_run, daemon=True, name="cmdai-stream-abort").start()
+    return stop
+
+
 def _finalize_accumulated_tool_calls(
     accumulated_tool_calls: Dict[int, Dict[str, str]],
     full_text: List[str],
@@ -1466,12 +1564,15 @@ def _stream_anthropic_messages(
     is_aborted: Optional[Callable[[], bool]] = None,
     on_usage: Optional[Callable[[Dict[str, Any]], None]] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
+    on_native_tool: Optional[Callable[[str, str], None]] = None,
+    on_notice: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     """Stream one turn against Anthropic's native /v1/messages endpoint."""
     full_text: List[str] = []
     full_thinking: List[str] = []
     think_parser = _InlineThinkingParser()
     accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
+    native_emit_state: Dict[int, Tuple[float, int]] = {}
     captured_usage: Dict[str, Any] = {}
     observed_reasoning = [False]
 
@@ -1514,6 +1615,23 @@ def _stream_anthropic_messages(
         if resp is None:
             return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
 
+        _vision_err_keys = ("image", "vision", "multimodal", "attachment", "media", "content type", "unsupported content")
+        _a_err_l = (resp.text or "").lower()
+        if (
+            resp.status_code in (400, 422)
+            and _has_image_parts(payload.get("messages"))
+            and any(k in _a_err_l for k in _vision_err_keys)
+        ):
+            payload["messages"] = _strip_image_parts(payload.get("messages"))
+            if on_notice:
+                try:
+                    on_notice("Vision unavailable on this model/provider — the image was dropped and the request retried without it.")
+                except Exception:
+                    pass
+            resp = _post_stream_with_retry(url, headers, payload, (15.0, 300.0), is_aborted=is_aborted)
+            if resp is None:
+                return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
+
         if resp.status_code in (400, 422) and any(k in payload for k in ("thinking", "tools")):
             err_l = (resp.text or "").lower()
             changed = False
@@ -1553,11 +1671,6 @@ def _stream_anthropic_messages(
             except Exception:
                 clean_err = err_text
             detail = clean_err or err_text
-            if provider_id == "localllmapi" and resp.status_code == 500 and detail.strip().lower() == "internal server error":
-                detail = (
-                    f"LocalLLMAPI failed to load '{model_id}' "
-                    f"(unsupported GGUF architecture in llama-cpp-python or insufficient VRAM — switch model via /models)"
-                )
             err_msg = f"⚠ API Error [{resp.status_code}]: {detail}"
             if on_token:
                 on_token(err_msg)
@@ -1566,6 +1679,7 @@ def _stream_anthropic_messages(
         text_complete_drain = False
         anthropic_final_usage_seen = False
         drain_lines = 0
+        abort_watch = _watch_stream_abort(resp, is_aborted)
         try:
             for line in resp.iter_lines(chunk_size=1):
                 if is_aborted and is_aborted():
@@ -1624,6 +1738,10 @@ def _stream_anthropic_messages(
                                 "name": str(cb.get("name") or ""),
                                 "arguments": init_str,
                             }
+                            _emit_native_tool_progress(
+                                on_native_tool, native_emit_state, idx,
+                                str(cb.get("name") or ""), init_str,
+                            )
                     elif ev_type == "content_block_delta":
                         idx = int(ev.get("index", 0) or 0)
                         delta = ev.get("delta") or {}
@@ -1655,6 +1773,10 @@ def _stream_anthropic_messages(
                             if p_json:
                                 entry = accumulated_tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                                 entry["arguments"] += p_json
+                                _emit_native_tool_progress(
+                                    on_native_tool, native_emit_state, idx,
+                                    str(entry.get("name") or ""), str(entry.get("arguments") or ""),
+                                )
 
                     if text_complete_drain:
                         drain_lines += 1
@@ -1663,6 +1785,8 @@ def _stream_anthropic_messages(
                 except Exception:
                     continue
         finally:
+            if abort_watch is not None:
+                abort_watch.set()
             try:
                 if hasattr(resp, "close"):
                     resp.close()
@@ -1690,6 +1814,9 @@ def _stream_anthropic_messages(
                 pass
 
     except Exception as e:
+        if is_aborted and is_aborted():
+            # The abort watcher closed the response; this is not a real error.
+            return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
         err_msg = f"Connection error: {e}"
         if on_token:
             on_token(err_msg)
@@ -1710,6 +1837,8 @@ def stream_chat_completion(
     on_tool: Optional[Callable[[str, str, str], None]] = None,
     on_usage: Optional[Callable[[Dict[str, Any]], None]] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
+    on_native_tool: Optional[Callable[[str, str], None]] = None,
+    on_notice: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     """One turn against one provider.
 
@@ -1770,12 +1899,15 @@ def stream_chat_completion(
             is_aborted=is_aborted,
             on_usage=on_usage,
             tools=tools,
+            on_native_tool=on_native_tool,
+            on_notice=on_notice,
         )
 
     full_text = []
     full_thinking = []
     think_parser = _InlineThinkingParser()
     accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
+    native_emit_state: Dict[int, Tuple[float, int]] = {}
     # Detection by doing, not by guessing from the name. A model that streams
     # a reasoning channel has just proved it reasons, which is the one fact no
     # heuristic can supply - and it repairs a cached "no reasoning" verdict.
@@ -1907,6 +2039,32 @@ def stream_chat_completion(
         is_backend_crash = resp.status_code == 500 and (
             raw_err_low == "internal server error" or "failed to load model" in raw_err_low
         )
+        _vision_err_keys = ("image", "vision", "multimodal", "attachment", "media", "content type", "unsupported content")
+        if (
+            resp.status_code in (400, 422)
+            and _has_image_parts(payload.get("messages"))
+            and any(k in raw_err_low for k in _vision_err_keys)
+        ):
+            # A model that claimed vision (or was sent an image anyway) rejected
+            # the image. Drop it and retry once, so the turn continues instead
+            # of dying with an API error.
+            payload["messages"] = _strip_image_parts(payload.get("messages"))
+            payload.pop("stream_options", None)
+            if on_notice:
+                try:
+                    on_notice("Vision unavailable on this model/provider — the image was dropped and the request retried without it.")
+                except Exception:
+                    pass
+            resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
+            if resp is None:
+                return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
+            _capture_ctx_headers(resp)
+            err_body_initial = (resp.text or "") if resp.status_code != 200 else ""
+            raw_err_low = err_body_initial.strip().lower()
+            is_ctx_err = resp.status_code == 400 and "context_length_exceeded" in err_body_initial
+            is_backend_crash = resp.status_code == 500 and (
+                raw_err_low == "internal server error" or "failed to load model" in raw_err_low
+            )
         if not is_ctx_err and not is_backend_crash and (
             resp.status_code in (400, 422) or (provider_id == "localllmapi" and resp.status_code == 500)
         ) and any(
@@ -1962,6 +2120,7 @@ def stream_chat_completion(
 
         text_complete_drain = False
         drain_lines = 0
+        abort_watch = _watch_stream_abort(resp, is_aborted)
         try:
             for line in resp.iter_lines(chunk_size=1):
                 if is_aborted and is_aborted():
@@ -2071,6 +2230,10 @@ def stream_chat_completion(
                                 fn_args = fn.get("arguments")
                                 if fn_args:
                                     entry["arguments"] += str(fn_args)
+                            _emit_native_tool_progress(
+                                on_native_tool, native_emit_state, tc_idx,
+                                str(entry.get("name") or ""), str(entry.get("arguments") or ""),
+                            )
 
                     content_delta = delta.get("content", "") or delta.get("text", "") or ""
                     if not content_delta:
@@ -2094,6 +2257,8 @@ def stream_chat_completion(
                 except Exception:
                     continue
         finally:
+            if abort_watch is not None:
+                abort_watch.set()
             try:
                 if hasattr(resp, "close"):
                     resp.close()
@@ -2121,6 +2286,9 @@ def stream_chat_completion(
                 pass
 
     except Exception as e:
+        if is_aborted and is_aborted():
+            # The abort watcher closed the response; this is not a real error.
+            return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
         err_msg = f"Connection error: {e}"
         if on_token:
             on_token(err_msg)
