@@ -435,7 +435,7 @@ Tooltip.-timeline-tooltip {
 }
 
 .live-tool-indicator {
-    height: 1;
+    height: auto;
     width: 100%;
     margin: 0 0 1 0;
     padding: 0;

@@ -103,18 +103,62 @@ def _build_vision_user_msg(text_body: str, jpeg_bytes: bytes, allow_vision: bool
     return {"role": "user", "content": text_body}
 
 
-def _resolve_browser_model(settings: Any) -> Tuple[str, str, str]:
+def _resolve_browser_model(settings: Any) -> Tuple[str, str, str, str]:
+    """Resolve a real provider/model for the browser/shots subagent.
+
+    The selected model can be an orchestrator preset ("orchestrator",
+    "orch_<id>"). Passing that to ``stream_chat_completion`` produced
+    ``Unknown provider: orchestrator`` and an empty browser report. In
+    orchestrator mode the coder owns browser work, so that side is preferred.
+    Returns ``(provider, model, api_key, label)``.
+    """
     cfg = settings.config or {}
-    default_prov = str(cfg.get("default_provider") or "openrouter")
-    default_mod = str(cfg.get("default_model") or "")
-    sub_raw = str(cfg.get("subagent_model") or "").strip()
-    if sub_raw:
-        if ":" in sub_raw:
-            p, m = sub_raw.split(":", 1)
-            if p.strip() and m.strip():
-                return p.strip(), m.strip(), (settings.get_api_key(p.strip()) or "")
-        return default_prov, sub_raw, (settings.get_api_key(default_prov) or "")
-    return default_prov, default_mod, (settings.get_api_key(default_prov) or "")
+    candidates: List[Tuple[str, str]] = []
+
+    sub_prov = str(cfg.get("subagent_provider") or "").strip()
+    sub_mod = str(cfg.get("subagent_model") or "").strip()
+    if sub_mod:
+        if ":" in sub_mod and not sub_prov:
+            p, m = sub_mod.split(":", 1)
+            candidates.append((p.strip(), m.strip()))
+        else:
+            candidates.append((sub_prov or str(cfg.get("default_provider") or ""), sub_mod))
+
+    candidates.append((
+        str(cfg.get("default_provider") or ""),
+        str(cfg.get("default_model") or ""),
+    ))
+
+    from ..core.model_labels import resolve_runtime_model
+
+    for raw_prov, raw_mod in candidates:
+        prov, mod, label = resolve_runtime_model(
+            raw_prov, raw_mod, settings, prefer="coder"
+        )
+        if prov and mod and prov.lower() != "orchestrator":
+            try:
+                api_key = settings.get_api_key(prov) or ""
+            except Exception:
+                api_key = ""
+            return prov, mod, api_key, label
+
+    # Last resort: any configured orchestrator preset, coder first.
+    try:
+        presets = settings.get_orchestrator_presets()
+    except Exception:
+        presets = []
+    for preset in presets:
+        for key in ("coder", "planner"):
+            prov = str(preset.get(f"{key}_provider") or "").strip()
+            mod = str(preset.get(f"{key}_model") or "").strip()
+            if prov and mod and prov.lower() != "orchestrator":
+                try:
+                    api_key = settings.get_api_key(prov) or ""
+                except Exception:
+                    api_key = ""
+                return prov, mod, api_key, str(preset.get("name") or "")
+
+    return "", "", "", ""
 
 
 def run_browser_agent(
@@ -134,14 +178,27 @@ def run_browser_agent(
     eng = get_browser_engine()
     settings = get_settings()
     cfg = settings.config or {}
-    provider, model_id, api_key = _resolve_browser_model(settings)
+    provider, model_id, api_key, model_label = _resolve_browser_model(settings)
+    if not provider or not model_id:
+        return {
+            "success": False,
+            "error": (
+                "No usable browser model is configured. Pick a real provider/model "
+                "(or a valid Orchestrator preset) in /models."
+            ),
+        }
     gen_params = dict(cfg.get("generation") or {})
     gen_params["max_tokens"] = min(int(gen_params.get("max_tokens") or 1024), 1024)
 
     allow_vision = False
     try:
+        from ..core.capabilities import refresh_model_capability
         cap = get_model_capability(model_id, provider, api_key=api_key, timeout=0.6)
         allow_vision = bool(cap.vision) and provider != "local_gguf"
+        if not allow_vision and provider not in ("local_gguf", "localllmapi"):
+            fresh = refresh_model_capability(provider, model_id, api_key, timeout=2.0)
+            if fresh is not None:
+                allow_vision = bool(fresh.vision) and provider != "local_gguf"
     except Exception:
         allow_vision = provider != "local_gguf"
 
@@ -348,7 +405,7 @@ def run_browser_agent(
         console_errs = [c for c in eng.console_logs if c.get("level") in ("error", "exception")]
         elapsed_sec = round(time.monotonic() - t0, 1)
         eng.last_session = {
-            "model": model_id or provider,
+            "model": f"{model_label} · {model_id}" if model_label else (model_id or provider),
             "url": eng.url,
             "title": eng.title,
             "favicon": eng.favicon,

@@ -91,17 +91,14 @@ CODE_PARTS = _CODE_PARTS
 get_hero_logo = _get_hero_logo
 LOGO_HERO = _LOGO_HERO
 
+_CHECKPOINT_BUILD_LOCK = threading.Lock()
 
 
 class SessionsMixin:
     """Mixin for CMDAICodeTUI."""
 
-    def _create_turn_checkpoint(self) -> None:
-        """Snapshot the working tree as a checkpoint labelled with the prompt.
-
-        Called when a turn finishes (chat / auto mode) and when the user
-        accepts the changes of a code-mode turn.
-        """
+    def _build_turn_checkpoint(self):
+        """Build the checkpoint object (blocking; thread-safe)."""
         try:
             from ...core.checkpoints import CheckpointManager
             prompt = ""
@@ -115,10 +112,40 @@ class SessionsMixin:
             prompt = re.sub(r"<[^>]+>", "", prompt)
             prompt = " ".join(prompt.split())[:80] or "Turn complete"
             mgr = CheckpointManager(self.workdir)
-            cp = mgr.create_checkpoint(prompt)
-            self._refresh_checkpoints_cache(cp)
+            # Checkpoints are written from background threads now; serialize
+            # them so two quick turns cannot interleave checkpoints.json.
+            with _CHECKPOINT_BUILD_LOCK:
+                return mgr.create_checkpoint(prompt)
         except Exception:
-            pass
+            return None
+
+    def _create_turn_checkpoint(self) -> None:
+        """Snapshot the working tree as a checkpoint labelled with the prompt.
+
+        Called when a turn finishes (chat / auto mode) and when the user
+        accepts the changes of a code-mode turn.
+        """
+        cp = self._build_turn_checkpoint()
+        if cp is not None:
+            self._refresh_checkpoints_cache(cp)
+
+    def _create_turn_checkpoint_async(self) -> None:
+        """Create the checkpoint off the UI thread.
+
+        The snapshot walks the workspace, hashes files and shells out to git.
+        Doing that on the UI thread froze the spinner and delayed the next
+        queued prompt by seconds.
+        """
+        def _run() -> None:
+            cp = self._build_turn_checkpoint()
+            if cp is None:
+                return
+            try:
+                self.call_from_thread(self._refresh_checkpoints_cache, cp)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True, name="cmdai-checkpoint").start()
 
 
     def _refresh_checkpoints_cache(self, cp: Any) -> None:
@@ -202,10 +229,16 @@ class SessionsMixin:
         })
 
 
-    def _extract_live_tool_stream(self, fresh: str) -> Tuple[str, str, str]:
-        """Extract active tool name, exact target (e.g. file path), and streaming code body from fresh text."""
+    def _extract_live_tool_stream(self, fresh: str, want_offset: bool = False):
+        """Extract active tool name, exact target (e.g. file path), and streaming code body from fresh text.
+
+        With ``want_offset`` a fourth value is returned: the index in ``fresh``
+        where the detected tool tag/JSON object starts. The renderer uses it to
+        remember the active call instead of re-scanning the whole buffer on
+        every token.
+        """
         if not fresh:
-            return "", "", ""
+            return ("", "", "", -1) if want_offset else ("", "", "")
 
         _NORM = {
             "create_file": "write", "write_file": "write", "write_to_file": "write", "save_file": "write",
@@ -264,7 +297,10 @@ class SessionsMixin:
                 except Exception:
                     pass
 
-            return tl_name, tl_tgt, live_content or tl_args
+            return (
+                (tl_name, tl_tgt, live_content or tl_args, xml_m.start())
+                if want_offset else (tl_name, tl_tgt, live_content or tl_args)
+            )
 
         # 2. JSON tool streaming: single object or array (supports escaped and unescaped quotes)
         all_json = list(re.finditer(
@@ -307,9 +343,12 @@ class SessionsMixin:
                 except Exception:
                     pass
 
-            return tl_name, tl_tgt, live_content
+            return (
+                (tl_name, tl_tgt, live_content, json_m.start())
+                if want_offset else (tl_name, tl_tgt, live_content)
+            )
 
-        return "", "", ""
+        return ("", "", "", -1) if want_offset else ("", "", "")
 
 
     def _sync_transcript_from_ui(self) -> None:
@@ -671,7 +710,14 @@ class SessionsMixin:
 
 
     def _capture_workspace_snapshot(self, turn_id: int) -> None:
-        """Capture pre-turn file contents in workdir so reverting Turn N restores Turn N-1 state."""
+        """Capture pre-turn file contents in workdir so reverting Turn N restores Turn N-1 state.
+
+        The walk is done in a background thread. It used to run before the
+        first model request and read up to 500 files, which added seconds to
+        every send (and was especially visible for queued prompts). Files that
+        are actually modified are still snapshotted synchronously by
+        ``_snapshot_file_before_modify`` before the write happens.
+        """
         if turn_id <= 0:
             return
         try:
@@ -682,29 +728,47 @@ class SessionsMixin:
             pass
         if not hasattr(self, "_turn_snapshots"):
             self._turn_snapshots: Dict[int, Dict[str, Optional[bytes]]] = {}
-        snap: Dict[str, Optional[bytes]] = {}
-        ignored_dirs = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".gemini"}
-        count = 0
-        try:
-            for root, dirs, files in os.walk(self.workdir):
-                dirs[:] = [d for d in dirs if d not in ignored_dirs]
-                for fname in files:
-                    full_p = os.path.normpath(os.path.join(root, fname))
-                    try:
-                        st = os.stat(full_p)
-                        if st.st_size <= 1_500_000:
-                            with open(full_p, "rb") as f:
-                                snap[full_p] = f.read()
-                            count += 1
-                    except Exception:
-                        pass
+        if not hasattr(self, "_snapshot_lock"):
+            self._snapshot_lock = threading.Lock()
+        self._turn_snapshots.setdefault(int(turn_id), {})
+        workdir = self.workdir
+
+        def _run() -> None:
+            snap: Dict[str, Optional[bytes]] = {}
+            ignored_dirs = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".gemini", ".cmdaicode", ".cmdai"}
+            count = 0
+            try:
+                for root, dirs, files in os.walk(workdir):
+                    dirs[:] = [d for d in dirs if d not in ignored_dirs]
+                    for fname in files:
+                        full_p = os.path.normpath(os.path.join(root, fname))
+                        try:
+                            st = os.stat(full_p)
+                            if st.st_size <= 1_500_000:
+                                with open(full_p, "rb") as f:
+                                    snap[full_p] = f.read()
+                                count += 1
+                        except Exception:
+                            pass
+                        if count >= 500:
+                            break
                     if count >= 500:
                         break
-                if count >= 500:
-                    break
-        except Exception:
-            pass
-        self._turn_snapshots[int(turn_id)] = snap
+            except Exception:
+                pass
+            try:
+                with self._snapshot_lock:
+                    existing = self._turn_snapshots.setdefault(int(turn_id), {})
+                    # Never overwrite a file captured right before a write:
+                    # that value is the true pre-turn state of the file.
+                    for k, v in snap.items():
+                        existing.setdefault(k, v)
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_run, daemon=True, name=f"cmdai-snapshot-{int(turn_id)}"
+        ).start()
 
 
     def _snapshot_file_before_modify(self, turn_id: int, path: str) -> None:
@@ -713,9 +777,13 @@ class SessionsMixin:
             return
         if not hasattr(self, "_turn_snapshots"):
             self._turn_snapshots = {}
-        snap = self._turn_snapshots.setdefault(int(turn_id), {})
+        if not hasattr(self, "_snapshot_lock"):
+            self._snapshot_lock = threading.Lock()
         full_p = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.workdir, path))
-        if full_p not in snap:
+        with self._snapshot_lock:
+            snap = self._turn_snapshots.setdefault(int(turn_id), {})
+            if full_p in snap:
+                return
             try:
                 if os.path.isfile(full_p):
                     with open(full_p, "rb") as f:
@@ -1604,6 +1672,17 @@ class SessionsMixin:
             # the old one, and the next launch silently reverted.
             self.settings.config["default_model"] = self.current_model_id
             self.settings.save_config()
+
+        # A loaded session starts fresh in the planner phase; the previous
+        # session's approved plan must not leak into manual summarizing.
+        self._orch_phase = "plan" if self.current_provider == "orchestrator" else ""
+        self._active_plan_text = ""
+        try:
+            if getattr(self, "agent_runner", None) is not None:
+                self.agent_runner.provider_id = self.current_provider
+                self.agent_runner.model_id = self.current_model_id
+        except Exception:
+            pass
 
         # Switch to chat view or hero view based on whether messages exist
         if self.messages or self._transcript or is_active_gen:
