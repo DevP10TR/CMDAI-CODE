@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
@@ -34,9 +34,20 @@ class EditInspectModal(ModalScreen[str]):
         width: 76;
         max-width: 95%;
         height: auto;
+        max-height: 70%;
         background: #0d1117;
         border: none;
         padding: 1 2;
+    }
+    #inspect-preview {
+        width: 100%;
+        height: auto;
+        max-height: 12;
+        overflow-y: auto;
+        background: #161b22;
+        padding: 0 1;
+        margin: 1 0;
+        color: #8b949e;
     }
     #inspect-header {
         height: 1;
@@ -133,6 +144,9 @@ class EditInspectModal(ModalScreen[str]):
                 f"  [dim]({self.diff_info or 'no changes'})[/dim]",
                 id="inspect-banner",
             )
+
+            with VerticalScroll(id="inspect-preview"):
+                yield Static(self.diff_text or "(Preview unavailable)", id="inspect-preview-text")
 
             with Horizontal(id="inspect-action-bar"):
                 with Horizontal(id="inspect-action-right"):

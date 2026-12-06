@@ -226,6 +226,7 @@ class CommandsMixin:
             "/installmodels": self._cmd_install_models,
             "/pull": self._cmd_install_models,
             "/hf": self._cmd_install_models,
+            "/voice": self._cmd_voicemodel,
             "/voicemodel": self._cmd_voicemodel,
             "/modelinfo": self._cmd_modelinfo,
             "/tools": self._cmd_tools,
@@ -580,7 +581,8 @@ class CommandsMixin:
                     timeout=3.0,
                 )
 
-        self.push_screen(VoiceModelModal(), _on_voice_selected)
+        tab = "settings" if str(arg or "").strip().lower() in ("settings", "config", "deps") else "models"
+        self.push_screen(VoiceModelModal(initial_tab=tab), _on_voice_selected)
 
 
     def _cmd_sessions(self, arg: str = "") -> None:

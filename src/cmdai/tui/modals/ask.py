@@ -3,7 +3,7 @@ from rich.text import Text
 from textual import on, events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -35,17 +35,25 @@ class AskModal(ModalScreen[Any]):
            the chat cards (2 cell margin + 3 cell padding). */
         padding: 1 3;
     }
+    #ask-modal-dialog #ask-question-scroll {
+        width: 100%;
+        height: auto;
+        max-height: 8;
+        overflow-y: auto;
+        margin: 0 0 1 0;
+    }
     #ask-modal-dialog #ask-question {
         color: #e6edf3;
         text-style: bold;
-        margin: 0 0 1 0;
+        margin: 0;
     }
     #ask-options {
         background: transparent;
         border: none !important;
         width: 100%;
         height: auto;
-        max-height: 8;
+        max-height: 10;
+        overflow-y: auto;
         padding: 0;
         margin: 0 0 1 0;
     }
@@ -214,7 +222,8 @@ class AskModal(ModalScreen[Any]):
                 yield Static(self._render_tabs_text(), id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
 
-            yield Static(f"[bold #ffffff]{self.current_question_text}[/]", id="ask-question")
+            with VerticalScroll(id="ask-question-scroll"):
+                yield Static(f"[bold #ffffff]{self.current_question_text}[/]", id="ask-question")
 
             yield Static("", id="ask-summary-content")
 

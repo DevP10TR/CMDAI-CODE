@@ -777,7 +777,7 @@ class WorkerMixin:
                 # Show a placeholder instead of dumping half a JSON blob; the
                 # live widget swaps it for the code as soon as it arrives.
                 body = "(writing…)" if args.lstrip().startswith(("{", "[")) else args
-            capped = _cap_live_text(body)
+            capped = body if name.lower() == "write" else _cap_live_text(body)
             live_state["live_tool_gen"] = (name, target, capped)
             _call_card("set_generating_tool", name, target, capped)
 
@@ -1125,7 +1125,7 @@ class WorkerMixin:
                                     "body_start": (tag_end + 1) if tag_end != -1 else abs_start,
                                     "is_json": not is_xml_tag,
                                 })
-                                capped = _cap_live_text(live_content)
+                                capped = live_content if tl_name.lower() == "write" else _cap_live_text(live_content)
                                 live_state["live_tool_gen"] = (tl_name, tl_tgt, capped)
                                 _call_card("set_generating_tool", tl_name, tl_tgt, capped)
                         else:
@@ -1165,7 +1165,7 @@ class WorkerMixin:
                                 )
                                 if j_content:
                                     body = j_content
-                            capped = _cap_live_text(body)
+                            capped = body if name.lower() == "write" else _cap_live_text(body)
                             live_state["live_tool_gen"] = (name, target, capped)
                             _call_card("set_generating_tool", name, target, capped)
                         preview = accumulated[:start_at] if start_at > 0 else ""
