@@ -1,11 +1,15 @@
+import importlib.util
+import subprocess
+import sys
 import threading
 from typing import Dict, List, Optional
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -61,17 +65,63 @@ class VoiceLanguageModal(ModalScreen[Optional[str]]):
         self.dismiss(val or "auto")
 
 
+class _VoiceTabButton(Static):
+    """Clickable tab button in VoiceModelModal header."""
+
+    class Selected(Message):
+        def __init__(self, tab_id: str) -> None:
+            super().__init__()
+            self.tab_id = tab_id
+
+    def __init__(self, tab_id: str, label: str, **kwargs):
+        super().__init__(label, classes="voice-tab-btn", **kwargs)
+        self.tab_id = tab_id
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Selected(self.tab_id))
+
+
 class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
-    """Modal for selecting and installing local or API speech-to-text models (/voicemodel)."""
+    """Tabbed modal for selecting voice models & voice settings (/voice, /voicemodel)."""
+
+    TABS = [
+        ("models", "Models"),
+        ("settings", "Settings"),
+    ]
 
     BINDINGS = [
         Binding("escape", "cancel", "Close"),
         Binding("enter", "select_item", "Select"),
+        Binding("left", "prev_tab", "Prev Tab", show=False),
+        Binding("right", "next_tab", "Next Tab", show=False),
         Binding("ctrl+d", "configure_key", "Set API Key"),
         Binding("ctrl+l", "cycle_language", "Language"),
     ]
 
     DEFAULT_CSS = """
+    VoiceModelModal #voice-tabs {
+        width: 100%;
+        height: 1;
+        margin: 0 0 1 0;
+    }
+    VoiceModelModal .voice-tab-btn {
+        width: 1fr;
+        height: 1;
+        content-align: center middle;
+        padding: 0 1;
+        margin-right: 1;
+        color: #8b949e;
+        background: #161b22;
+    }
+    VoiceModelModal #voice-tab-settings {
+        margin-right: 0;
+    }
+    VoiceModelModal .voice-tab-btn.active {
+        color: #ffffff;
+        background: #253449;
+        text-style: bold;
+    }
     VoiceModelModal #voice-install-status {
         color: #8b949e;
         height: auto;
@@ -80,24 +130,58 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
     }
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, initial_tab: str = "models", **kwargs):
         super().__init__(**kwargs)
         self.settings = get_settings()
+        self.active_tab: str = initial_tab if initial_tab in ("models", "settings") else "models"
         self._row_entries: List[Dict[str, str]] = []
         self._installing = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("Voice Model (Speech-to-Text)", id="modal-title")
+                yield Static("Voice & Speech-to-Text (/voice)", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
+
+            with Horizontal(id="voice-tabs"):
+                for tid, label in self.TABS:
+                    btn = _VoiceTabButton(tid, label, id=f"voice-tab-{tid}")
+                    if tid == self.active_tab:
+                        btn.add_class("active")
+                    yield btn
 
             yield Static("", id="voice-install-status", markup=True)
             yield OptionList(id="modal-list")
 
             with Horizontal(id="modal-footer"):
-                yield Static("[#8b949e]Ctrl+L[/] [#6e7681]Cycle Lang[/]   [#8b949e]Ctrl+D[/] [#6e7681]API Key[/]")
+                yield Static("[#8b949e]←/→[/] [#6e7681]Tab[/]   [#8b949e]Ctrl+L[/] [#6e7681]Cycle Lang[/]   [#8b949e]Ctrl+D[/] [#6e7681]API Key[/]")
                 yield Static("", id="modal-footer-right")
+
+    @staticmethod
+    def _pkg_installed(mod_name: str) -> bool:
+        return importlib.util.find_spec(mod_name) is not None
+
+    def _switch_tab(self, tab_id: str) -> None:
+        if tab_id not in ("models", "settings") or tab_id == self.active_tab:
+            return
+        self.active_tab = tab_id
+        for tid, _ in self.TABS:
+            try:
+                btn = self.query_one(f"#voice-tab-{tid}", _VoiceTabButton)
+                btn.set_class(tid == self.active_tab, "active")
+            except Exception:
+                pass
+        self.rebuild()
+
+    @on(_VoiceTabButton.Selected)
+    def _on_tab_selected(self, msg: _VoiceTabButton.Selected) -> None:
+        self._switch_tab(msg.tab_id)
+
+    def action_prev_tab(self) -> None:
+        self._switch_tab("models" if self.active_tab == "settings" else "settings")
+
+    def action_next_tab(self) -> None:
+        self._switch_tab("settings" if self.active_tab == "models" else "models")
 
     def on_mount(self) -> None:
         self.rebuild()
@@ -120,12 +204,42 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
         cur_prov = str(vcfg.get("provider", "local") or "local").lower()
         cur_mod = str(vcfg.get("model", "small") or "small")
         cur_lang = str(vcfg.get("language", "auto") or "auto")
+        cur_mode = str(vcfg.get("mode", "auto-stop") or "auto-stop")
 
-        lang_row = Text(no_wrap=True, overflow="ellipsis")
-        lang_row.append("  Language: ", style="dim")
-        lang_row.append(cur_lang, style="bold #58a6ff")
-        ol.add_option(Option(lang_row, id="voice_lang"))
-        self._row_entries.append({"kind": "language"})
+        if self.active_tab == "settings":
+            lang_row = Text(no_wrap=True, overflow="ellipsis")
+            lang_row.append("  Language:              ", style="dim")
+            lang_row.append(cur_lang, style="bold #58a6ff")
+            ol.add_option(Option(lang_row, id="voice_set_lang"))
+            self._row_entries.append({"kind": "language"})
+
+            mode_row = Text(no_wrap=True, overflow="ellipsis")
+            mode_row.append("  Dictation Mode:        ", style="dim")
+            mode_row.append(cur_mode, style="bold #e6edf3")
+            ol.add_option(Option(mode_row, id="voice_set_mode"))
+            self._row_entries.append({"kind": "mode"})
+
+            has_fw = self._pkg_installed("faster_whisper")
+            has_sd = self._pkg_installed("sounddevice")
+            deps_ok = has_fw and has_sd
+            dep_row = Text(no_wrap=True, overflow="ellipsis")
+            dep_row.append("  Optional Voice Deps:   ", style="dim")
+            if deps_ok:
+                dep_row.append("✓ installed (faster-whisper + sounddevice)", style="#3fb950")
+            else:
+                missing = [n for n, ok in (("faster-whisper", has_fw), ("sounddevice", has_sd)) if not ok]
+                dep_row.append(f"↓ install missing ({', '.join(missing)})", style="#d29922")
+            ol.add_option(Option(dep_row, id="voice_set_deps"))
+            self._row_entries.append({"kind": "install_deps"})
+
+            active_row = Text(no_wrap=True, overflow="ellipsis")
+            active_row.append("  Active Model:          ", style="dim")
+            active_row.append(f"{cur_prov}:{cur_mod}", style="#8b949e")
+            ol.add_option(Option(active_row, id="voice_set_active"))
+            self._row_entries.append({"kind": "info"})
+
+            ol.highlighted = min(prev, len(self._row_entries) - 1) if (prev is not None and 0 <= prev < len(self._row_entries)) else 0
+            return
 
         for item in VOICE_MODEL_CATALOG:
             prov = item["provider"]
@@ -136,7 +250,7 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
             compact_note = note.split("·")[-1].strip() if "·" in note else note
 
             row = Text(no_wrap=True, overflow="ellipsis")
-            row.append("* " if is_active else "  ", style="bold #58a6ff" if is_active else "")
+            row.append("⌬  " if is_active else "   ", style="bold #58a6ff" if is_active else "")
             row.append(f"{name:<32}", style="bold white" if is_active else "white")
             row.append(f"  {compact_note:<14}", style="dim")
 
@@ -209,6 +323,45 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
 
         self.app.push_screen(ApiKeyModal(prov), _on_saved)
 
+    def _install_voice_packages(self) -> None:
+        if self._installing:
+            return
+        if self._pkg_installed("faster_whisper") and self._pkg_installed("sounddevice"):
+            self.app.notify("Optional voice packages are already installed.", title="Voice", timeout=2.5)
+            return
+        self._installing = True
+        st = self.query_one("#voice-install-status", Static)
+        st.styles.display = "block"
+        st.update("[b #58a6ff]Installing[/] optional voice packages (faster-whisper, sounddevice)...")
+
+        def _worker() -> None:
+            err = ""
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "faster-whisper", "sounddevice"],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"pip exited with {proc.returncode}").strip().splitlines()[-1]
+            except Exception as exc:
+                err = str(exc)
+            self.app.call_from_thread(self._finish_pkg_install, err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_pkg_install(self, err: str) -> None:
+        self._installing = False
+        st = self.query_one("#voice-install-status", Static)
+        if err:
+            st.update(f"[#f85149]Package install failed: {err}[/]")
+            self.app.notify(err, title="Voice Install Failed", severity="error", timeout=5.0)
+            return
+        st.update("[b #3fb950]Installed[/] faster-whisper and sounddevice.")
+        self.app.notify("Voice packages installed!", title="Voice", timeout=3.0)
+        self.rebuild()
+
     def _install_and_select_local(self, mid: str) -> None:
         self._installing = True
         st = self.query_one("#voice-install-status", Static)
@@ -252,8 +405,22 @@ class VoiceModelModal(ModalScreen[Optional[Dict[str, str]]]):
         if idx is None or not (0 <= idx < len(self._row_entries)):
             return
         entry = self._row_entries[idx]
-        if entry.get("kind") == "language":
+        kind = entry.get("kind")
+        if kind == "language":
             self._edit_language()
+            return
+        if kind == "mode":
+            vcfg = self._voice_cfg()
+            cur_mode = str(vcfg.get("mode", "auto-stop") or "auto-stop")
+            vcfg["mode"] = "push-to-talk" if cur_mode == "auto-stop" else "auto-stop"
+            self.settings.save_config()
+            self.rebuild()
+            return
+        if kind == "install_deps":
+            self._install_voice_packages()
+            return
+        if kind == "info":
+            self._switch_tab("models")
             return
 
         prov = entry["provider"]

@@ -466,6 +466,7 @@ Tooltip.-timeline-tooltip {
 #bottom-dock {
     dock: bottom;
     height: auto;
+    max-height: 50%;
     width: 100%;
     background: #000000;
     /* Left inset 2, right 0. The input runs to the window edge while the
@@ -473,6 +474,14 @@ Tooltip.-timeline-tooltip {
        into is measurably the widest thing on screen and lines up with the user
        card. Measured at 100 columns: input L=2 R=0, user card L=2 R=0. */
     padding: 0 0 0 2;
+    margin: 0;
+}
+
+#bottom-status-bar {
+    width: 100%;
+    height: 1;
+    background: #000000;
+    padding: 0 3 0 3;
     margin: 0;
 }
 
@@ -487,7 +496,7 @@ Tooltip.-timeline-tooltip {
 #todo-preview-bar {
     width: 100%;
     height: auto;
-    max-height: 6;
+    max-height: 4;
     background: #161b22;
     border: none;
     border-bottom: solid #21262d;
@@ -505,6 +514,8 @@ Tooltip.-timeline-tooltip {
 #approval-bar {
     width: 100%;
     height: auto;
+    max-height: 10;
+    overflow-y: auto;
     background: #161b22;
     border: none;
     border-bottom: solid #21262d;
@@ -567,8 +578,9 @@ Tooltip.-timeline-tooltip {
 #approval-diff-preview {
     width: 100%;
     height: auto;
-    max-height: 12;
+    max-height: 10;
     min-height: 2;
+    overflow-y: auto;
     background: #0d1117;
     border: none;
     border-top: solid #21262d;

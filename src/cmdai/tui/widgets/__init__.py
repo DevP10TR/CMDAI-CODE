@@ -25,6 +25,7 @@ from .input_box import (
     QueueBar,
 )
 from .status_bars import (
+    BottomStatusBar,
     SessionNewTabBtn,
     SessionTabCloseBtn,
     SessionTabItem,
@@ -39,6 +40,7 @@ __all__ = [
     "ApprovalDiffPreview",
     "AssistantTurnCard",
     "AutoExpandingInput",
+    "BottomStatusBar",
     "ClickableMessage",
     "HintRow",
     "LiveToolIndicator",

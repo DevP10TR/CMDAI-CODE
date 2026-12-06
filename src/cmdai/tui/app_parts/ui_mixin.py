@@ -333,18 +333,28 @@ class UIMixin:
                 think_w.styles.display = "none"
                 think_w.update("")
             cancel_w = self.query_one("#input-meta-right", Static)
+            try:
+                cancel_sep = self.query_one("#input-meta-right-sep", Static)
+            except Exception:
+                cancel_sep = None
             curr_sid = str(getattr(self, "current_session_id", "") or "")
             from ...agent.tasks import BackgroundTaskManager
             has_bg = BackgroundTaskManager.get_instance().has_active_background(session_id=curr_sid)
             if self.is_generating or has_bg:
-                cancel_w.styles.display = "block"
+                if cancel_sep is not None and cancel_sep.styles.display != "block":
+                    cancel_sep.styles.display = "block"
+                if cancel_w.styles.display != "block":
+                    cancel_w.styles.display = "block"
                 cancel_w.update("[dim]esc: cancel[/dim]")
             else:
-                rel_work = os.path.basename(self.workdir) or self.workdir
-                cancel_w.styles.display = "block"
-                cancel_w.update(f"[dim]{rel_work}[/dim]")
+                if cancel_sep is not None and cancel_sep.styles.display != "none":
+                    cancel_sep.styles.display = "none"
+                if cancel_w.styles.display != "none":
+                    cancel_w.styles.display = "none"
+                cancel_w.update("")
         except Exception:
             pass
+        self._update_bottom_token_bar()
 
         try:
             rel_work = os.path.basename(self.workdir) or self.workdir
@@ -1600,10 +1610,134 @@ class UIMixin:
             pass
 
 
+    def _sync_dock_bar_visibility(self) -> None:
+        """Hide TODO/Queue bars while #approval-bar or #cmd-hints is open so the dock stays compact."""
+        try:
+            approval_vis = False
+            hints_vis = False
+            try:
+                approval_vis = self.query_one("#approval-bar").styles.display == "block"
+            except Exception:
+                pass
+            try:
+                hints_vis = self.query_one("#cmd-hints").styles.display == "block"
+            except Exception:
+                pass
+            suppress = approval_vis or hints_vis
+
+            try:
+                todo_bar = self.query_one("#todo-preview-bar", TodoPreviewBar)
+                want_todo = "none" if suppress else ("block" if getattr(todo_bar, "steps", None) else "none")
+                if todo_bar.styles.display != want_todo:
+                    todo_bar.styles.display = want_todo
+            except Exception:
+                pass
+
+            try:
+                queue_bar = self.query_one("#queue-bar", QueueBar)
+                q = self._get_prompt_queue() if (not suppress and hasattr(self, "_get_prompt_queue")) else []
+                want_queue = "none" if suppress else ("block" if q else "none")
+                if queue_bar.styles.display != want_queue:
+                    queue_bar.styles.display = want_queue
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _update_bottom_token_bar(self, extra_draft_text: str = "", force: bool = False) -> None:
+        """Update the 1-row BottomStatusBar token counter & workdir without layout thrashing."""
+        if not force and not extra_draft_text:
+            now = time.time()
+            if now - float(getattr(self, "_last_tok_bar_call_ts", 0.0) or 0.0) < 0.2:
+                return
+            self._last_tok_bar_call_ts = now
+        try:
+            from ..widgets.status_bars import BottomStatusBar
+            bar = self.query_one("#bottom-status-bar", BottomStatusBar)
+        except Exception:
+            return
+        try:
+            ui_cfg = (self.settings.config.get("ui") or {}) if getattr(self, "settings", None) else {}
+            sess_cfg = (self.settings.config.get("session") or {}) if getattr(self, "settings", None) else {}
+            want_disp = "block" if bool(ui_cfg.get("show_bottom_token_bar", True)) else "none"
+            if bar.styles.display != want_disp:
+                bar.styles.display = want_disp
+            if want_disp == "none":
+                return
+
+            dock_max_h = str(ui_cfg.get("bottom_dock_max_height", "40%") or "40%")
+            if getattr(self, "_last_dock_max_h", None) != dock_max_h:
+                self._last_dock_max_h = dock_max_h
+                try:
+                    self.query_one("#bottom-dock").styles.max_height = dock_max_h
+                except Exception:
+                    pass
+
+            sys_str = str(getattr(self, "system_prompt", "") or "")
+            pinned = getattr(self, "pinned_files", {}) or {}
+            msgs = getattr(self, "messages", []) or []
+            last_msg_len = len(str(msgs[-1].get("content", "") or "")) if msgs else 0
+            cache_key = (len(msgs), last_msg_len, len(pinned), len(sys_str))
+            if getattr(self, "_tok_base_cache_key", None) != cache_key:
+                sys_t = max(0, len(sys_str) // 4)
+                pin_t = sum(max(0, len(str(v or "")) // 4) for v in pinned.values())
+                msg_t = sum(max(0, len(str(m.get("content", "") or "")) // 4) for m in msgs)
+                self._tok_base_cache_key = cache_key
+                self._tok_base_tokens = sys_t + pin_t + msg_t
+
+            draft_t = max(0, len(str(extra_draft_text or "")) // 4)
+            live_stream_t = 0
+            card = getattr(self, "_current_assistant_card", None)
+            if card is not None and getattr(self, "is_generating", False):
+                live_chars = len(str(getattr(card, "raw_text", "") or ""))
+                tb = getattr(card, "thinking_block", None)
+                if tb is not None and not getattr(tb, "is_finished", True):
+                    live_chars += len(str(getattr(tb, "thinking_text", "") or ""))
+                ltw = getattr(card, "live_tool_widget", None)
+                if ltw is not None and getattr(card, "generating_tool_name", ""):
+                    lt_txt = str(getattr(ltw, "live_text", "") or getattr(ltw, "_target_code", "") or "")
+                    live_chars += len(lt_txt)
+                live_stream_t = max(0, live_chars // 4)
+            total_t = int(getattr(self, "_tok_base_tokens", 0)) + draft_t + live_stream_t
+
+            phase = str(getattr(self, "_orch_phase", "plan") or "plan")
+            lim_key = (
+                str(getattr(self, "current_provider", "") or ""),
+                str(getattr(self, "current_model_id", "") or ""),
+                phase,
+            )
+            lim_cache = getattr(self, "_tok_max_ctx_cache", None)
+            if lim_cache is None or lim_cache[0] != lim_key:
+                max_ctx = 128000
+                if hasattr(self, "_dynamic_limit"):
+                    try:
+                        max_ctx = max(1, int(self._dynamic_limit(prefer=phase)))
+                    except Exception:
+                        pass
+                self._tok_max_ctx_cache = (lim_key, max_ctx)
+            else:
+                max_ctx = lim_cache[1]
+            thresh = int(sess_cfg.get("auto_compact_threshold", 97) or 97)
+            fmt_mode = str(ui_cfg.get("token_bar_format", "short") or "short")
+            st = getattr(self, "stats", {}) or {}
+            bar.set_workdir(getattr(self, "workdir", ""))
+            bar.set_tokens(
+                total_t,
+                max_context=max_ctx,
+                threshold_pct=thresh,
+                fmt_mode=fmt_mode,
+                session_in=int(st.get("tokens_in", 0) or 0),
+                session_out=int(st.get("tokens_out", 0) or 0),
+                animate=True,
+            )
+        except Exception:
+            pass
+
     def _on_todo_updated(self, steps: List[str]) -> None:
         try:
             todo_bar = self.query_one("#todo-preview-bar", TodoPreviewBar)
             todo_bar.update_steps(steps)
+            self._sync_dock_bar_visibility()
         except Exception:
             pass
 
@@ -1716,6 +1850,8 @@ class UIMixin:
             # an existing file. Context is now attached explicitly with
             # @mention, completed by the hint dropdown.
             self._refresh_command_hints(event.text_area)
+            if event.text_area.id == "prompt-input":
+                self._update_bottom_token_bar(event.text_area.text)
 
 
     def _refresh_command_hints(self, inp: AutoExpandingInput) -> None:
@@ -1784,6 +1920,7 @@ class UIMixin:
                 pass
         if lines:
             self._apply_hint_selection()
+        self._sync_dock_bar_visibility()
 
 
     def _apply_hint_selection(self) -> None:
@@ -1827,6 +1964,7 @@ class UIMixin:
                 self.query_one(hid, VerticalScroll).styles.display = "none"
             except Exception:
                 pass
+        self._sync_dock_bar_visibility()
 
 
     def _hint_move(self, delta: int) -> None:

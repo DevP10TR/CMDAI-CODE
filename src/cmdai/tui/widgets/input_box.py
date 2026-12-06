@@ -617,10 +617,16 @@ class ApprovalBar(Horizontal):
         except Exception:
             pass
         self.styles.display = "block"
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "_sync_dock_bar_visibility"):
+            app._sync_dock_bar_visibility()
 
     def hide_request(self) -> None:
         self.pending_details = None
         self.styles.display = "none"
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "_sync_dock_bar_visibility"):
+            app._sync_dock_bar_visibility()
 
     @on(events.Click, "#approval-btn-approve")
     def on_approve_click(self) -> None:

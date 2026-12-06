@@ -74,6 +74,7 @@ from .widgets import (
     ApprovalDiffPreview,
     AssistantTurnCard,
     AutoExpandingInput,
+    BottomStatusBar,
     ClickableMessage,
     HintRow,
     QueueBar,
@@ -196,6 +197,7 @@ class ChatScroll(VerticalScroll):
         event.stop()
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        target: Optional[float] = None
         try:
             target = min(float(self.max_scroll_y), self._scroll_target_y() + 3)
             self.scroll_to(y=target, animate=False, immediate=True)
@@ -208,7 +210,7 @@ class ChatScroll(VerticalScroll):
         if app is not None:
             app._timeline_nav_target_idx = None
             try:
-                if self._is_at_bottom():
+                if self._is_at_bottom(target):
                     app.auto_scroll_enabled = True
                     app._last_user_scroll_time = 0.0
                     try:
@@ -529,9 +531,9 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                         yield Static("", id="input-meta-thinking", classes="meta-clickable")
                         yield Static("", id="input-meta-spacer")
                         yield Static("[#8b949e]● voice[/]", id="input-meta-mic", classes="meta-clickable")
-                        yield Static(" [dim #6e7681]·[/] ", classes="meta-sep")
-                        rel_work_chat = os.path.basename(self.workdir) or self.workdir
-                        yield Static(f"[dim]{rel_work_chat}[/dim]", id="input-meta-right")
+                        yield Static(" [dim #6e7681]·[/] ", id="input-meta-right-sep", classes="meta-sep")
+                        yield Static("", id="input-meta-right")
+                yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
 
 
     def on_mount(self) -> None:
@@ -719,6 +721,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         try:
             bar = self.query_one("#queue-bar", QueueBar)
             bar.update_queue(self._get_prompt_queue())
+            if hasattr(self, "_sync_dock_bar_visibility"):
+                self._sync_dock_bar_visibility()
         except Exception:
             pass
 
