@@ -103,6 +103,7 @@ class AssistantTurnCard(Vertical):
         self.live_tool_widget = LiveToolIndicator()
         self.generating_tool_name: str = ""
         self.generating_tool_target: str = ""
+        self.generating_tool_call_idx: Optional[Any] = None
         self.current_live_tool_text: str = ""
         self.tool_blocks: List[ToolBlock] = []
         # Live code captured per (tool, target) so the final Write/Edit card can
@@ -179,7 +180,13 @@ class AssistantTurnCard(Vertical):
             self._spinner_timer.stop()
             self._spinner_timer = None
 
-    def set_generating_tool(self, tool_name: str, target: str = "", live_text: str = "") -> None:
+    def set_generating_tool(
+        self,
+        tool_name: str,
+        target: str = "",
+        live_text: str = "",
+        call_idx: Optional[Any] = None,
+    ) -> None:
         tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
@@ -209,10 +216,54 @@ class AssistantTurnCard(Vertical):
                     target = os.path.normpath(os.path.join(wdir, target))
             except Exception:
                 pass
+
+        if call_idx is not None:
+            for existing_b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
+                if (
+                    getattr(existing_b, "tool_running", False)
+                    and getattr(existing_b, "_stream_call_idx", None) == call_idx
+                ):
+                    if target and target != getattr(existing_b, "target", ""):
+                        existing_b.target = target
+                        try:
+                            existing_b.update_header()
+                        except Exception:
+                            pass
+                    return
+
+        prev_name = str(getattr(self, "generating_tool_name", "") or "").strip()
+        prev_target = str(getattr(self, "generating_tool_target", "") or "").strip()
+        prev_call_idx = getattr(self, "generating_tool_call_idx", None)
+
+        if call_idx is not None and prev_call_idx is not None:
+            is_new_call = (call_idx != prev_call_idx)
+        else:
+            same_prefix = bool(
+                prev_target
+                and target
+                and (
+                    target.lower().startswith(prev_target.lower())
+                    or prev_target.lower().startswith(target.lower())
+                )
+            )
+            is_new_call = bool(
+                prev_name
+                and (
+                    prev_name.lower() != tool_name.lower()
+                    or (prev_target and target and not same_prefix and prev_target.lower() != target.lower())
+                )
+            )
+
+        if is_new_call and prev_name and prev_target and not prev_target.startswith("("):
+            mat_blk = self.add_tool(prev_name, prev_target, allow_concurrent=True)
+            if prev_call_idx is not None:
+                mat_blk._stream_call_idx = prev_call_idx
+
         if getattr(self, "_tool_generation_start", None) is None:
             self._tool_generation_start = time.time()
         self.generating_tool_name = tool_name
         self.generating_tool_target = target
+        self.generating_tool_call_idx = call_idx
         if hasattr(self.live_tool_widget, "update_state"):
             self.live_tool_widget.update_state(tool_name, target, live_text, self._spinner_idx)
         if tool_name.lower() in ("write", "edit"):
@@ -223,6 +274,7 @@ class AssistantTurnCard(Vertical):
     def clear_generating_tool(self) -> None:
         self.generating_tool_name = ""
         self.generating_tool_target = ""
+        self.generating_tool_call_idx = None
         self.current_live_tool_text = ""
         # Keep _tool_generation_start: the worker hides the live indicator
         # before it executes the call, and add_tool() still needs the moment the
@@ -427,7 +479,13 @@ class AssistantTurnCard(Vertical):
             self.thinking_block = None
 
 
-    def add_tool(self, tool_name: str, target: str, started_at: Optional[float] = None) -> ToolBlock:
+    def add_tool(
+        self,
+        tool_name: str,
+        target: str,
+        started_at: Optional[float] = None,
+        allow_concurrent: bool = False,
+    ) -> ToolBlock:
         tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
@@ -466,41 +524,57 @@ class AssistantTurnCard(Vertical):
         self._tool_generation_start = None
 
         # Finish any previous lingering read/write/inspect tools so they don't spin forever
-        for b in (self.flow_container.query(ToolBlock) or self.tool_blocks):
-            if getattr(b, "tool_running", False):
-                b_name = (getattr(b, "tool_name", "") or "").lower()
-                if getattr(b, "is_backgrounded", False) or "background" in str(getattr(b, "target", "")).lower():
-                    continue
-                if getattr(b, "subagent_role", "") or b_name in ("subagent", "task"):
-                    continue
-                if b_name in ("read", "file_read", "web", "fetch", "webfetch", "ls", "grep", "search", "glob") or b_name == tool_name.lower():
-                    b.finish({"result": "completed"})
+        if not allow_concurrent:
+            for b in (self.flow_container.query(ToolBlock) or self.tool_blocks):
+                if getattr(b, "tool_running", False):
+                    b_name = (getattr(b, "tool_name", "") or "").lower()
+                    if getattr(b, "is_backgrounded", False) or "background" in str(getattr(b, "target", "")).lower():
+                        continue
+                    if getattr(b, "subagent_role", "") or b_name in ("subagent", "task"):
+                        continue
+                    # Don't close a different target (or the exact matching target we are about to deduplicate)
+                    b_tgt = str(getattr(b, "target", "")).split(" (")[0].strip().lower()
+                    cur_tgt = str(target or "").split(" (")[0].strip().lower()
+                    if b_name == tool_name.lower() and b_tgt and cur_tgt:
+                        continue
+                    if b_name in ("read", "file_read", "web", "fetch", "webfetch", "ls", "grep", "search", "glob") or b_name == tool_name.lower():
+                        b.finish({"result": "completed"})
 
-        # Deduplicate consecutive identical tool blocks for the same target while still running
+        # Deduplicate matching running tool blocks for the same target (or strict prefix)
         all_blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
         if all_blocks and target:
-            last_b = all_blocks[-1]
-            if (
-                (getattr(last_b, "tool_name", "") or "").lower() == tool_name.lower()
-                and getattr(last_b, "tool_running", False)
-            ):
-                last_tgt = str(getattr(last_b, "target", "")).split(" (")[0].strip()
-                clean_tgt = str(target).split(" (")[0].strip()
-                if last_tgt and last_tgt == clean_tgt:
-                    # Update existing block rather than creating duplicate row.
-                    # Preloaded code from the parsed arguments is authoritative
-                    # (full body), so prefer it over the possibly capped live tail.
-                    code = self._take_live_code(last_b.tool_name, last_b.target) or live_code
-                    block_name_l = (getattr(last_b, "tool_name", "") or "").lower().strip()
-                    if code:
-                        last_b.seed_details(code)
-                    if block_name_l == "write":
-                        last_b.auto_expanded = True
-                        if not getattr(last_b, "_user_toggled", False):
-                            last_b.set_expanded(True)
-                    if gen_start is not None and getattr(last_b, "start_time", None):
-                        last_b.start_time = min(last_b.start_time, gen_start)
-                    return last_b
+            clean_tgt = str(target).split(" (")[0].strip()
+            clean_low = clean_tgt.lower()
+            for last_b in reversed(all_blocks[-8:]):
+                if (
+                    (getattr(last_b, "tool_name", "") or "").lower() == tool_name.lower()
+                    and getattr(last_b, "tool_running", False)
+                ):
+                    last_tgt = str(getattr(last_b, "target", "")).split(" (")[0].strip()
+                    last_low = last_tgt.lower()
+                    is_exact = bool(last_low and last_low == clean_low)
+                    is_prefix = bool(last_low and clean_low and clean_low.startswith(last_low))
+                    if is_exact or is_prefix:
+                        if is_prefix and not is_exact:
+                            last_b.target = target
+                            try:
+                                last_b.update_header()
+                            except Exception:
+                                pass
+                        # Update existing block rather than creating duplicate row.
+                        # Preloaded code from the parsed arguments is authoritative
+                        # (full body), so prefer it over the possibly capped live tail.
+                        code = self._take_live_code(last_b.tool_name, last_b.target) or live_code
+                        block_name_l = (getattr(last_b, "tool_name", "") or "").lower().strip()
+                        if code:
+                            last_b.seed_details(code)
+                        if block_name_l == "write":
+                            last_b.auto_expanded = True
+                            if not getattr(last_b, "_user_toggled", False):
+                                last_b.set_expanded(True)
+                        if gen_start is not None and getattr(last_b, "start_time", None):
+                            last_b.start_time = min(last_b.start_time, gen_start)
+                        return last_b
 
         # Clean up any dummy placeholder blocks of the same tool (e.g. premature or duplicate)
         for b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
@@ -571,7 +645,8 @@ class AssistantTurnCard(Vertical):
 
         if getattr(self, "raw_text", "").strip():
             self._last_finalized_text = getattr(self, "raw_text", "").strip()
-        self._pre_tool_body_widget = self.current_body_widget
+            if self.current_body_widget is not None:
+                self._pre_tool_body_widget = self.current_body_widget
         self.current_body_widget = None
         self.raw_text = ""
 
@@ -629,7 +704,7 @@ class AssistantTurnCard(Vertical):
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
 
-        name = str(tool_name or "tool")
+        name = _canonical_tool_name(str(tool_name or "tool"))
         if name.lower() in ("shell", "bash", "terminal", "sh", "cmd", "run_command", "exec", "powershell", "pwsh", "execute_command", "run_shell_command", "shell_command"):
             name = "command"
         phase = str(phase or "running")
@@ -732,7 +807,7 @@ class AssistantTurnCard(Vertical):
             return
 
         blocks = [b for b in self.flow_container.query(ToolBlock) or self.tool_blocks
-                  if getattr(b, "tool_name", None) == name]
+                  if (getattr(b, "tool_name", "") or "").lower() == name.lower()]
         block = None
         first_line_d = detail.splitlines()[0].strip().lower() if detail.strip() else ""
         if first_line_d:
@@ -751,13 +826,17 @@ class AssistantTurnCard(Vertical):
             if running_candidates:
                 block = running_candidates[-1]
         if block is None:
+            gen_tgt = str(getattr(self, "generating_tool_target", "") or "").strip()
             self.clear_generating_tool()
             first_l = detail.splitlines()[0].strip() if detail.strip() else ""
-            if not first_l or first_l.lower() in ("done", "ok", "placeholder"):
+            fallback_tgt = (
+                first_l
+                if (first_l and first_l.lower() not in ("done", "ok", "placeholder"))
+                else gen_tgt
+            )
+            if not fallback_tgt and phase == "done" and name.lower() not in ("write", "edit", "command", "read", "delete"):
                 return
-            # An outcome with no start: still worth showing, or a failure would
-            # be the only thing anyone ever sees.
-            block = self.add_tool(name, first_l)
+            block = self.add_tool(name, fallback_tgt or name)
 
         try:
             if phase == "done" and not is_execute:
@@ -943,32 +1022,107 @@ class AssistantTurnCard(Vertical):
                 b.add_live_capture(cap)
                 break
 
-    def finish_tool(self, result: Dict[str, Any]) -> None:
+    def finish_tool(self, result: Dict[str, Any], tool_name: str = "", target: str = "") -> None:
         self.clear_generating_tool()
         blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
+        if isinstance(result, dict) and result.get("background"):
+            task_id = str(result.get("task_id") or "")
+            cmd_names = ("command", "terminal", "shell", "bash", "cmd", "run_command", "sh", "exec")
+            matched_bg = None
+            for b in reversed(blocks):
+                b_name = (getattr(b, "tool_name", "") or "").lower().strip()
+                if (getattr(b, "tool_running", False) or getattr(b, "is_backgrounded", False)) and b_name in cmd_names:
+                    matched_bg = b
+                    break
+            if matched_bg is None:
+                for b in reversed(blocks):
+                    if getattr(b, "tool_running", False) or getattr(b, "is_backgrounded", False):
+                        matched_bg = b
+                        break
+            if matched_bg is not None:
+                matched_bg.mark_backgrounded(task_id)
+            elif tool_name:
+                blk = self.add_tool(tool_name, target)
+                blk.mark_backgrounded(task_id)
+            try:
+                self.flow_container.refresh(layout=True)
+                self.refresh(layout=True)
+                if self.app:
+                    self.app.refresh()
+            except Exception:
+                pass
+            return
+
         want_sum = (
             isinstance(result, dict)
             and "summary" in result
             and not any(k in result for k in ("captures", "steps", "steps_count", "path", "url"))
         )
-        for b in reversed(blocks):
-            if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False):
-                if want_sum and (getattr(b, "tool_name", "") or "").lower() not in ("summarizing", "summarize", "compact", "context_compact"):
-                    continue
-                b.finish(result)
-                break
-        else:
-            if want_sum:
+        req_name = _canonical_tool_name(tool_name).lower().strip() if tool_name else ""
+        req_tgt = str(target or "").split(" (")[0].strip().lower()
+        running_blocks = [
+            b for b in reversed(blocks)
+            if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False)
+        ]
+        if want_sum:
+            matched_block = next(
+                (
+                    b for b in running_blocks
+                    if (getattr(b, "tool_name", "") or "").lower() in ("summarizing", "summarize", "compact", "context_compact")
+                ),
+                None,
+            )
+            if matched_block is not None:
+                matched_block.finish(result)
+            else:
                 sum_blocks = [
                     b for b in blocks
                     if (getattr(b, "tool_name", "") or "").lower() in ("summarizing", "summarize", "compact", "context_compact")
                 ]
                 if sum_blocks:
                     sum_blocks[-1].finish(result)
-            else:
-                non_bg = [b for b in blocks if not getattr(b, "is_backgrounded", False)]
-                if non_bg and getattr(non_bg[-1], "tool_running", False):
-                    non_bg[-1].finish(result)
+        else:
+            matched_block = None
+            if req_name:
+                if req_tgt:
+                    matched_block = next(
+                        (
+                            b for b in running_blocks
+                            if _canonical_tool_name(getattr(b, "tool_name", "") or "").lower() == req_name
+                            and str(getattr(b, "target", "") or "").split(" (")[0].strip().lower() == req_tgt
+                        ),
+                        None,
+                    )
+                    if matched_block is None:
+                        matched_block = next(
+                            (
+                                b for b in running_blocks
+                                if _canonical_tool_name(getattr(b, "tool_name", "") or "").lower() == req_name
+                                and (
+                                    not str(getattr(b, "target", "") or "").strip()
+                                    or req_tgt.startswith(str(getattr(b, "target", "") or "").split(" (")[0].strip().lower())
+                                )
+                            ),
+                            None,
+                        )
+                if matched_block is None:
+                    matched_block = next(
+                        (
+                            b for b in running_blocks
+                            if _canonical_tool_name(getattr(b, "tool_name", "") or "").lower() == req_name
+                        ),
+                        None,
+                    )
+            elif running_blocks:
+                matched_block = running_blocks[0]
+
+            if matched_block is not None:
+                if target and not str(getattr(matched_block, "target", "") or "").strip():
+                    matched_block.target = target
+                matched_block.finish(result)
+            elif tool_name:
+                blk = self.add_tool(tool_name, target)
+                blk.finish(result)
 
         try:
             self.flow_container.refresh(layout=True)
@@ -1043,6 +1197,16 @@ class AssistantTurnCard(Vertical):
                 app._update_bottom_token_bar()
 
     def update_content(self, text: str) -> None:
+        if self.current_body_widget is None and getattr(self, "_pre_tool_body_widget", None) is not None:
+            clean = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
+            last_final = str(getattr(self, "_last_finalized_text", "") or "").strip()
+            if clean and last_final and (
+                clean == last_final
+                or clean.startswith(last_final)
+                or last_final.startswith(clean)
+            ):
+                self.update_pre_tool_content(clean)
+                return
         self.raw_text = text
         self._render_body(text)
 
@@ -1069,6 +1233,9 @@ class AssistantTurnCard(Vertical):
             # Empty final text must not wipe a body that still holds streamed
             # content; that was another way an answer disappeared after Done.
             return
+        if self.current_body_widget is None and getattr(self, "_pre_tool_body_widget", None) is not None:
+            self.update_pre_tool_content(text)
+            return
         # Render the complete final text. Stripping a prefix believed to be
         # already finalized left only the last paragraph when the model repeated
         # earlier text (common in orchestrator turns).
@@ -1085,8 +1252,12 @@ class AssistantTurnCard(Vertical):
         if not text:
             return
         last_final = getattr(self, "_last_finalized_text", "").strip()
-        if last_final and text.strip() == last_final:
-            return
+        if last_final:
+            if text == last_final or last_final.startswith(text):
+                return
+            if text.startswith(last_final) and getattr(self, "_pre_tool_body_widget", None) is not None:
+                self.update_pre_tool_content(text)
+                return
         self.flow_container.styles.display = "block"
         new_body = Static("", classes="card-body")
         self.current_body_widget = new_body
@@ -1167,6 +1338,7 @@ class AssistantTurnCard(Vertical):
         self._last_finalized_text = ""
         self._pre_tool_body_widget = None
         self._tool_generation_start = None
+        self.generating_tool_call_idx = None
         self._live_tool_codes = {}
         self.current_body_widget = None
         self.raw_text = ""
@@ -1526,6 +1698,7 @@ class ToolBlock(Vertical):
         self.has_error = has_initial_err
         self.result_data: Optional[Dict[str, Any]] = None
         self.details_text: str = ""
+        self._token_chars: int = len(str(target or ""))
         self.h_offset: int = 0
         self._original_details: Optional[Text] = None
         self._is_mouse_hovered: bool = False
@@ -1839,6 +2012,7 @@ class ToolBlock(Vertical):
             return
         self._original_details = Text(text, no_wrap=True)
         self.details_text = text
+        self._token_chars = max(getattr(self, "_token_chars", 0), len(text) + len(str(self.target or "")))
         try:
             self.details_widget.update(self._original_details)
         except Exception:
@@ -2136,6 +2310,7 @@ class ToolBlock(Vertical):
                 s = str(content)
                 self._original_details = Text(s, no_wrap=True)
                 self.details_text = s
+            self._token_chars = max(getattr(self, "_token_chars", 0), len(str(self.details_text or "")) + len(str(self.target or "")))
             self._apply_horizontal_shift()
         except Exception:
             pass
@@ -2716,6 +2891,9 @@ class ToolBlock(Vertical):
                 self.set_expanded(False)
 
         try:
+            app = getattr(self, "app", None)
+            if app and hasattr(app, "_update_bottom_token_bar"):
+                app._update_bottom_token_bar(force=True)
             self.refresh(layout=True)
             if self.app:
                 self.app.refresh()

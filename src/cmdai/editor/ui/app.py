@@ -20,6 +20,27 @@ def _first(root, selector: str):
 
     return next(iter(root.query(selector)), None)
 
+def _write_preserving_newlines(path: str, text: str) -> None:
+    """Write `text` using the newline style the file already uses.
+
+    `git show` normalizes to LF, so Python's default newline translation
+    would silently rewrite a CRLF working file as CRLF on Windows and LF
+    elsewhere. Keep whatever the file had before the revert.
+    """
+    newline = "\n"
+    try:
+        with open(path, "rb") as handle:
+            sample = handle.read(8192)
+        if b"\r\n" in sample:
+            newline = "\r\n"
+    except OSError:
+        pass
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if newline != "\n":
+        normalized = normalized.replace("\n", newline)
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(normalized)
+
 project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 src_dir = os.path.join(project_root, "src")
 if src_dir not in sys.path:
@@ -29,6 +50,7 @@ from ..core.buffer import BufferManager
 from ..core.diagnostics import linter, scan_project
 from ..core.format import format_source, formatter_available
 from ..core.runner import RunProcess, run_command_for
+from ...core.path_utils import normalize_separators
 from .top_bar import EditorTopBar, BrandMenuLabel, ToolIcon
 from .tabs import EditorTabsBar
 from .explorer import EditorExplorer, IconDirectoryTree
@@ -44,6 +66,7 @@ from .search_bar import FindReplaceBar
 from .search_pane import SearchPane
 from .welcome import EmptyEditorWelcome
 from .diff_view import EditorFileDiffPane
+from .theme import TEXTAREA_THEME, TEXTAREA_THEME_NAME
 
 try:
     from cmdai.core.checkpoints import CheckpointManager
@@ -53,42 +76,75 @@ try:
     class FullscreenGitModal(GitBranchesModal):
         CSS = GIT_MODAL_CSS + """GitBranchesModal {
             align: center middle;
-            background: rgba(0, 0, 0, 0.70);
+            background: #000000;
             color: #e6edf3;
         }
-
-        #git-scroll {
-            scrollbar-gutter: stable;
-            min-height: 3;
+        #git-dialog {
+            width: 100%;
+            height: 100%;
+            max-width: 100%;
+            max-height: 100%;
+            padding: 1 2;
+        }
+        #git-branches-list {
+            height: 1fr;
+            max-height: 100%;
+            scrollbar-size-vertical: 1;
+            scrollbar-color: #30363d;
+            scrollbar-background: #0d1117;
         }
 """
 
     class FullscreenCheckpointsModal(CheckpointsModal):
         CSS = CHECKPOINTS_CSS + """CheckpointsModal {
             align: center middle;
-            background: rgba(0, 0, 0, 0.70);
+            background: #000000;
             color: #e6edf3;
         }
-        #checkpoints-scroll {
-            scrollbar-gutter: stable;
+        #checkpoints-dialog {
+            width: 100%;
+            height: 100%;
+            max-width: 100%;
+            max-height: 100%;
+            padding: 1 2;
+        }
+        #checkpoints-list {
+            height: 1fr;
+            max-height: 100%;
+            scrollbar-size-vertical: 1;
+            scrollbar-color: #30363d;
+            scrollbar-background: #0d1117;
         }
         #checkpoints-info-hint {
             height: auto;
         }
+        #diff-view-pane {
+            max-height: 100%;
+        }
+        #diff-files-list {
+            height: 1fr;
+            max-height: 100%;
+            scrollbar-size-vertical: 1;
+            scrollbar-color: #30363d;
+            scrollbar-background: #0d1117;
+        }
         #btn-create-checkpoint {
-            height: 3;
+            height: 1;
+            min-height: 1;
             min-width: 18;
             margin-left: 2;
-            border: round #238636;
-            background: #238636;
-            color: #ffffff;
+            border: none !important;
+            background: #1b3826;
+            color: #7ee787;
+            text-style: bold;
         }
         #btn-create-checkpoint:hover {
-            background: #2ea043;
+            background: #234730;
+            color: #ffffff;
         }
         #checkpoint-desc-input {
             height: 3;
-            border: round #30363d;
+            border: round #21262d;
             background: #0d1117;
         }
 
@@ -110,7 +166,7 @@ except Exception:
     CheckpointManager = None
 
 EDITOR_CSS = """Screen {
-    background: #090d13;
+    background: #000000;
     color: #c9d1d9;
     layers: base overlay;
     margin: 0;
@@ -125,22 +181,22 @@ EDITOR_CSS = """Screen {
 #editor-pane {
     width: 1fr;
     height: 100%;
-    background: #090d13;
+    background: #000000;
 }
 
 TextArea {
     width: 100%;
     height: 1fr;
-    background: #090d13;
+    background: #0d1117;
     border: none;
     padding: 0 0 0 1;
     overflow-x: auto;
     overflow-y: auto;
     scrollbar-size-vertical: 1;
     scrollbar-size-horizontal: 1;
-    scrollbar-color: #484f58;
-    scrollbar-background: #090d13;
-    scrollbar-corner-color: #090d13;
+    scrollbar-color: #30363d;
+    scrollbar-background: #0d1117;
+    scrollbar-corner-color: #0d1117;
 }
 TextArea:focus {
     border: none;
@@ -181,7 +237,7 @@ class CMDAIEditorApp(App[None]):
 
         Binding("ctrl+f5", "run_file", "Run File"),
         Binding("ctrl+shift+f5", "stop_run", "Stop Run"),
-        Binding("ctrl+d", "toggle_diff_view", "File Diff"),
+        Binding("ctrl+d", "toggle_diff_view", "File Diff", priority=True),
         Binding("ctrl+g", "open_git", "Git Branches"),
         # `ctrl+h` zajmuje `Replace` - tak jak w VS Code. Checkpointy
         # przeniesione na `ctrl+shift+h`, inaczej dwie akcje na jednym
@@ -194,7 +250,7 @@ class CMDAIEditorApp(App[None]):
     def __init__(self, initial_path: str = ".", start_in_diff: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.start_in_diff = bool(start_in_diff)
-        self.target_path = os.path.abspath(initial_path)
+        self.target_path = os.path.abspath(normalize_separators(initial_path))
         if os.path.isfile(self.target_path):
             self.root_dir = os.path.dirname(self.target_path)
             self.initial_file = self.target_path
@@ -204,9 +260,6 @@ class CMDAIEditorApp(App[None]):
 
         self.buffer_manager = BufferManager()
         self.show_line_nums = True
-        # Files last viewed in Diff mode. Restored when a tab is selected, so
-        # switching to another file and back does not silently drop the diff.
-        self._diff_mode_files: set = set()
 
         self._lint_timer = None
         self.linting_enabled = True
@@ -251,13 +304,16 @@ class CMDAIEditorApp(App[None]):
     def on_mount(self) -> None:
         self.title = "CMDAI CODE Editor"
         ta = self.query_one("#code-area", TextArea)
-        ta.theme = "vscode_dark"
+        ta.register_theme(TEXTAREA_THEME)
+        ta.theme = TEXTAREA_THEME_NAME
         ta.show_line_numbers = self.show_line_nums
         # Pasek trzyma wlasny stan wyszukiwania i sam operuje na
         # `TextArea`, wiec dostaje referencje przy starcie.
         self.query_one("#find-bar", FindReplaceBar).attach(ta)
 
-        if self.initial_file and os.path.exists(self.initial_file):
+        if self.initial_file and (
+            os.path.exists(self.initial_file) or self.start_in_diff
+        ):
             if self.start_in_diff:
                 self.open_file_diff(self.initial_file)
             else:
@@ -269,20 +325,41 @@ class CMDAIEditorApp(App[None]):
                     self.open_file_diff(cand)
                 else:
                     self.open_file_path(cand)
+            elif self.start_in_diff:
+                self.open_file_diff(self.root_dir)
             else:
                 self._show_empty_state()
                 self._refresh_tabs()
                 self._refresh_status()
 
-    def open_file_path(self, filepath: str, force_edit: bool = False) -> None:
-        abs_p = os.path.abspath(filepath)
-        if not force_edit and abs_p in self._diff_mode_files:
-            self.open_file_diff(abs_p)
+    def _reload_buffer_from_disk(self, filepath: str, buf) -> None:
+        """Keep an unmodified buffer in sync with the file the diff shows."""
+        if buf is None or buf.is_modified:
             return
-        self._diff_mode_files.discard(abs_p)
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="replace") as handle:
+                fresh = handle.read()
+        except OSError:
+            return
+        if fresh != buf.content:
+            buf.content = fresh
+            buf.mark_saved()
+
+    def open_file_path(self, filepath: str, force_edit: bool = False) -> None:
+        filepath = normalize_separators(filepath)
+        diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
+        if not force_edit and not diff_pane.has_class("hidden"):
+            # Review mode is sticky: switching files in the explorer, tabs
+            # or quick open keeps the sheet open and just moves its selection.
+            buf = self.buffer_manager.open_file(filepath)
+            self._reload_buffer_from_disk(filepath, buf)
+            diff_pane.open_with(os.path.abspath(filepath))
+            self._refresh_tabs()
+            self._refresh_status()
+            return
+
         buf = self.buffer_manager.open_file(filepath)
         ta = self.query_one("#code-area", TextArea)
-        diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
         welcome = self.query_one("#empty-welcome", EmptyEditorWelcome)
         welcome.add_class("hidden")
         diff_pane.add_class("hidden")
@@ -298,10 +375,12 @@ class CMDAIEditorApp(App[None]):
         self.call_after_refresh(self._after_file_opened)
 
     def open_file_diff(self, filepath: str) -> None:
-        """Open a single file directly in the in-editor Diff View."""
+        """Open the review sheet: every changed file + split diff + footer."""
+        filepath = normalize_separators(filepath)
         abs_p = os.path.abspath(filepath)
-        self._diff_mode_files.add(abs_p)
-        if os.path.isfile(abs_p):
+        if os.path.isdir(abs_p):
+            ta = self.query_one("#code-area", TextArea)
+        elif os.path.isfile(abs_p):
             buf = self.buffer_manager.open_file(abs_p)
             ta = self.query_one("#code-area", TextArea)
             ta.text = buf.content
@@ -311,11 +390,16 @@ class CMDAIEditorApp(App[None]):
 
         welcome = self.query_one("#empty-welcome", EmptyEditorWelcome)
         diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
+        bar = self.query_one("#find-bar", FindReplaceBar)
+        if not bar.has_class("hidden"):
+            bar.close()
         welcome.add_class("hidden")
         ta.add_class("hidden")
         diff_pane.remove_class("hidden")
-        diff_pane.load_file_diff(abs_p)
-        diff_pane.focus()
+        if os.path.isdir(abs_p):
+            diff_pane.open_root()
+        else:
+            diff_pane.open_with(abs_p)
 
         self._refresh_tabs()
         self._refresh_status()
@@ -330,26 +414,45 @@ class CMDAIEditorApp(App[None]):
         if diff_pane.has_class("hidden"):
             self.open_file_diff(buf.filepath)
         else:
-            self._diff_mode_files.discard(os.path.abspath(buf.filepath))
-            self.open_file_path(buf.filepath, force_edit=True)
+            self.open_file_path(diff_pane.current_file or buf.filepath, force_edit=True)
 
     @on(EditorFileDiffPane.SwitchToEdit)
     def _on_diff_switch_to_edit(self, event: EditorFileDiffPane.SwitchToEdit) -> None:
-        self._diff_mode_files.discard(os.path.abspath(event.filepath))
-        self.open_file_path(event.filepath, force_edit=True)
+        if event.filepath:
+            self.open_file_path(event.filepath, force_edit=True)
+
+    @on(EditorFileDiffPane.SelectionChanged)
+    def _on_diff_selection_changed(self, event: EditorFileDiffPane.SelectionChanged) -> None:
+        # The hidden TextArea is not used while reviewing, so the status bar
+        # is fed straight from the diff pane instead of from the buffer.
+        pane = self.query_one("#diff-pane", EditorFileDiffPane)
+        data = pane.last_diff_data
+        path = pane.current_file
+        if path and data:
+            key = os.path.abspath(normalize_separators(path))
+            buf = self.buffer_manager.buffers.get(key)
+            if buf is not None and not buf.is_modified:
+                current = str(data.get("current_text", ""))
+                if buf.content != current:
+                    buf.content = current
+                    buf.mark_saved()
+        self._refresh_status()
 
     @on(EditorFileDiffPane.RevertRequested)
     def _on_diff_revert_requested(self, event: EditorFileDiffPane.RevertRequested) -> None:
         if not event.filepath:
             return
         try:
-            with open(event.filepath, "w", encoding="utf-8") as f:
-                f.write(event.original_text)
+            _write_preserving_newlines(event.filepath, event.original_text)
             buf = self.buffer_manager.open_file(event.filepath)
             buf.content = event.original_text
-            buf.saved_content = event.original_text
+            buf.mark_saved()
             self.notify(f"Reverted changes in {os.path.basename(event.filepath)}")
-            self.open_file_path(event.filepath)
+            diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
+            diff_pane.refresh_files()
+            self._refresh_diagnostics_now(full=True)
+            self._refresh_tabs()
+            self._refresh_status()
         except Exception as e:
             self.notify(f"Failed to revert file: {e}", severity="error")
 
@@ -370,11 +473,16 @@ class CMDAIEditorApp(App[None]):
     def _show_empty_state(self) -> None:
         ta = self.query_one("#code-area", TextArea)
         ta.add_class("hidden")
-        try:
-            self.query_one("#diff-pane", EditorFileDiffPane).add_class("hidden")
-        except Exception:
-            pass
         welcome = self.query_one("#empty-welcome", EmptyEditorWelcome)
+        try:
+            diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
+        except Exception:
+            diff_pane = None
+        if diff_pane is not None and not diff_pane.has_class("hidden"):
+            # Closing the last tab must not throw the reviewer out of the
+            # diff sheet; it still lists every changed file.
+            welcome.add_class("hidden")
+            return
         welcome.remove_class("hidden")
 
     def _refresh_tabs(self) -> None:
@@ -386,6 +494,17 @@ class CMDAIEditorApp(App[None]):
 
     def _refresh_status(self, diagnostics=None) -> None:
         sb = self.query_one("#status-bar", EditorStatusBar)
+        diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
+        if not diff_pane.has_class("hidden"):
+            sb.show_diff(
+                diff_pane.current_file,
+                diff_pane.current_status,
+                diff_pane.current_added,
+                diff_pane.current_deleted,
+                diff_pane.file_count,
+            )
+            return
+        sb.clear_diff()
         ta = self.query_one("#code-area", TextArea)
         buf = self.buffer_manager.active_buffer
 
@@ -439,7 +558,7 @@ class CMDAIEditorApp(App[None]):
         base = self._new_item_base_dir()
 
         def on_submit(name: str):
-            name = name.strip().strip('"')
+            name = normalize_separators(name.strip().strip('"'))
             if not name:
                 return
             target = os.path.join(base, name)
@@ -447,7 +566,7 @@ class CMDAIEditorApp(App[None]):
                 self.notify(f"Already exists: {name}", severity="warning")
                 return
 
-            wants_dir = name.endswith(("/", "\\"))
+            wants_dir = name.endswith(os.sep)
             try:
                 if wants_dir:
                     os.makedirs(target, exist_ok=True)
@@ -467,7 +586,7 @@ class CMDAIEditorApp(App[None]):
 
             self._reload_explorer()
             if not wants_dir:
-                self.open_file_path(target)
+                self.open_file_path(target, force_edit=True)
 
         self.show_prompt(
             "New file or folder",
@@ -678,7 +797,7 @@ class CMDAIEditorApp(App[None]):
         row = max(0, message.row)
         col = max(0, message.col)
         try:
-            self.open_file_path(message.path)
+            self.open_file_path(message.path, force_edit=True)
         except Exception:
             return
         self.call_after_refresh(self._focus_after_jump, row, col)
@@ -912,6 +1031,7 @@ class CMDAIEditorApp(App[None]):
         def on_submit(new_name: str):
             if not new_name:
                 return
+            new_name = normalize_separators(new_name)
             target = (new_name if os.path.isabs(new_name)
                       else os.path.join(self.root_dir, new_name))
             ta = self.query_one("#code-area", TextArea)
@@ -1191,6 +1311,14 @@ class CMDAIEditorApp(App[None]):
             quick.close()
             self.query_one("#code-area", TextArea).focus()
             return
+        diff_pane = self.query_one("#diff-pane", EditorFileDiffPane)
+        if not diff_pane.has_class("hidden"):
+            if diff_pane.confirming:
+                diff_pane.action_cancel_confirm()
+                return
+            if diff_pane.current_file:
+                self.open_file_path(diff_pane.current_file, force_edit=True)
+            return
         if len(self.screen_stack) > 1:
             self.pop_screen()
             return
@@ -1316,7 +1444,7 @@ class CMDAIEditorApp(App[None]):
         event.stop()
         quick = self._quick()
         quick.close()
-        self.open_file_path(event.path)
+        self.open_file_path(event.path, force_edit=event.is_content)
         ta = self.query_one("#code-area", TextArea)
         if not ta.has_class("hidden"):
             ta.focus()
@@ -1369,7 +1497,7 @@ class CMDAIEditorApp(App[None]):
     @on(SearchPane.Opened)
     def _on_search_opened(self, event: SearchPane.Opened) -> None:
         event.stop()
-        self.open_file_path(event.path)
+        self.open_file_path(event.path, force_edit=True)
         ta = self.query_one("#code-area", TextArea)
         if not ta.has_class("hidden"):
             ta.focus()

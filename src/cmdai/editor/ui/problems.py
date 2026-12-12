@@ -8,8 +8,8 @@ from textual.widgets import Static
 
 from .clickable import MouseActivatable
 
-ERROR_BG = "#3a1418"
-WARNING_BG = "#332a10"
+ERROR_BG = "#3a1d20"
+WARNING_BG = "#3a2d0d"
 ERROR_FG = "#f85149"
 WARNING_FG = "#d29922"
 FILE_FG = "#58a6ff"
@@ -137,7 +137,7 @@ class ProblemsPane(VerticalScroll):
     ProblemsPane {
         width: 100%;
         height: 100%;
-        background: #090d13;
+        background: #0d1117;
         scrollbar-size-vertical: 1;
         scrollbar-color: #30363d;
         padding: 0 1;

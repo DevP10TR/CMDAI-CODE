@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .path_utils import normalize_separators
+
 
 _SESSION_META_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 _DISK_INDEX_LOADED_DIRS: set[str] = set()
@@ -129,16 +131,25 @@ class SessionManager:
     def __init__(self, conversations_dir: Optional[str] = None, project_dir: Optional[str] = None):
         here = os.path.dirname(os.path.abspath(__file__))
         self.repo_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
-        self.repo_sessions_dir = os.path.join(self.repo_root, "app", "sessions")
+        env_dir = (os.environ.get("CMDAI_SESSIONS_DIR") or "").strip()
+        explicit_dir = conversations_dir or env_dir
 
         if project_dir:
             self.project_dir = os.path.abspath(project_dir)
         else:
             self.project_dir = os.path.abspath(os.getcwd())
 
-        self.conversations_dir = self.repo_sessions_dir
-        os.makedirs(self.conversations_dir, exist_ok=True)
-        self._migrate_project_sessions()
+        if explicit_dir:
+            self._isolated_dir = True
+            self.repo_sessions_dir = os.path.abspath(explicit_dir)
+            self.conversations_dir = self.repo_sessions_dir
+            os.makedirs(self.conversations_dir, exist_ok=True)
+        else:
+            self._isolated_dir = False
+            self.repo_sessions_dir = os.path.join(self.repo_root, "app", "sessions")
+            self.conversations_dir = self.repo_sessions_dir
+            os.makedirs(self.conversations_dir, exist_ok=True)
+            self._migrate_project_sessions()
 
     def _migrate_project_sessions(self) -> None:
         try:
@@ -258,7 +269,7 @@ class SessionManager:
                     last_written_ts = 0.0
                     last_written_at = ""
             updated_ts = float(last_written_ts) if last_written_ts else (data.get("updated_ts") or mtime)
-            directory = data.get("directory", "")
+            directory = normalize_separators(data.get("directory", ""))
             model_id = data.get("model_id", "")
             tokens_dict = data.get("tokens") or {}
             stats_dict = data.get("stats") or {}
@@ -301,6 +312,8 @@ class SessionManager:
         }
 
     def _get_candidate_dirs(self) -> List[str]:
+        if getattr(self, "_isolated_dir", False):
+            return [self.repo_sessions_dir] if os.path.exists(self.repo_sessions_dir) else []
         dirs = [
             self.repo_sessions_dir,
             os.path.join(self.project_dir, "app", "sessions") if getattr(self, "project_dir", "") else "",
@@ -466,14 +479,15 @@ class SessionManager:
                         _SESSION_META_CACHE[norm_p] = (int(st.st_mtime_ns), int(st.st_size), meta)
             except Exception:
                 pass
-            try:
-                user_sdir = os.path.join(os.path.expanduser("~"), ".cmdai", "sessions")
-                os.makedirs(user_sdir, exist_ok=True)
-                mirror_path = os.path.join(user_sdir, f"{session_id}.json")
-                if os.path.normcase(os.path.abspath(mirror_path)) != os.path.normcase(os.path.abspath(target_path)):
-                    shutil.copy2(target_path, mirror_path)
-            except Exception:
-                pass
+            if not getattr(self, "_isolated_dir", False):
+                try:
+                    user_sdir = os.path.join(os.path.expanduser("~"), ".cmdai", "sessions")
+                    os.makedirs(user_sdir, exist_ok=True)
+                    mirror_path = os.path.join(user_sdir, f"{session_id}.json")
+                    if os.path.normcase(os.path.abspath(mirror_path)) != os.path.normcase(os.path.abspath(target_path)):
+                        shutil.copy2(target_path, mirror_path)
+                except Exception:
+                    pass
             return True
         except Exception:
             try:

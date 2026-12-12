@@ -25,6 +25,7 @@ COMMANDS_DOC: Dict[str, str] = {
     "/browser": "Headless CDP Browser Control (on | off | open <url> | status | close)",
     "/bg": "Background tasks & running subagents manager (Ctrl+B)",
     "/todo": "Project tasks & TODO checklist manager",
+    "/loop": "Run a recurring or delayed prompt with input lock (/loop 5m <prompt> | list | stop — Esc ×2 to stop)",
     "/diff": "Review working changes in a modal (read-only, opens commit)",
     "/tools": "Inspect built-in agent tools and toggle them on or off",
     "/checkpoints": "Browse workspace checkpoints, inspect diffs, or restore state",
@@ -214,7 +215,7 @@ def _get_live_shortcuts_doc() -> Dict[str, Dict[str, str]]:
 
 HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
     ("Chat & Sessions", ["/new", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
-    ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/bg", "/mode", "/tools", "/browser"]),
+    ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),
     ("Configuration & Engine", ["/settings", "/loader", "/update", "/updatesettings", "/changelog", "/mcp", "/custom", "/plugins", "/exit"]),

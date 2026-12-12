@@ -50,10 +50,14 @@ def get_lexer_for_path(path: str) -> str:
 
 def is_api_error_message(text: str) -> bool:
     t = str(text or "").strip()
+    if not t:
+        return False
     tl = t.lower()
-    if tl.startswith(("opencode bridge:", "api error", "error:", "model error:", "provider error:", "**error", "**model connection error", "execution error", "connection error")):
+    if "<tool:" in tl or "```" in tl:
+        return False
+    if tl.startswith(("⚠ api error", "opencode bridge:", "api error", "error:", "model error:", "provider error:", "**error", "**model connection error", "execution error", "connection error")):
         return True
-    if any(k in tl for k in (
+    if len(tl) <= 600 and tl.count("\n") <= 4 and any(k in tl for k in (
         "free usage limit reached",
         "upstream model is overloaded",
         "rate limit reached",
@@ -69,6 +73,56 @@ def is_api_error_message(text: str) -> bool:
     )):
         return True
     return False
+
+
+def classify_step_api_error(text: str) -> tuple[bool, bool]:
+    """Return ``(is_api_err, is_vision_err)`` for a completed step output.
+
+    Avoids false positives on valid model responses (e.g. HTML/CSS/JS inside
+    ``<tool:write>`` or fenced code blocks containing ``image`` + ``400``/``invalid``).
+    """
+    s_low = str(text or "").lower().strip()
+    if not s_low:
+        return (False, False)
+    if "<tool:" in s_low or "```" in s_low:
+        return (False, False)
+
+    err_prefixes = (
+        "⚠ api error",
+        "api error",
+        "⚠ opencode local error",
+        "opencode local error",
+        "connection error:",
+        "opencode bridge:",
+        "[http 4",
+        "[http 5",
+    )
+    has_err_prefix = s_low.startswith(err_prefixes)
+
+    is_short_err_banner = False
+    if not has_err_prefix and len(s_low) <= 600 and s_low.count("\n") <= 4:
+        is_short_err_banner = bool(
+            "opencode bridge" in s_low
+            or "[http 5" in s_low
+            or "[http 4" in s_low
+            or "free usage limit reached" in s_low
+            or "usage limit reached" in s_low
+            or "api key required" in s_low
+            or ("unauthorized" in s_low and ("401" in s_low or "api" in s_low or "key" in s_low))
+            or ("rate limit" in s_low and ("429" in s_low or "exceeded" in s_low or "reached" in s_low))
+            or "insufficient_quota" in s_low
+            or "quota exceeded" in s_low
+            or ("model not found" in s_low and "error" in s_low)
+            or ("503" in s_low and "service" in s_low)
+        )
+
+    is_api_err = bool(has_err_prefix or is_short_err_banner)
+    is_vision_err = bool(
+        is_api_err
+        and any(k in s_low for k in ("image", "vision", "multimodal"))
+        and any(k in s_low for k in ("400", "422", "unsupported", "not support", "invalid", "content type"))
+    )
+    return (is_api_err, is_vision_err)
 
 
 def copy_text_to_clipboard(text: str) -> bool:

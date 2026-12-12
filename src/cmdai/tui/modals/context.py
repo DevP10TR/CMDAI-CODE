@@ -140,16 +140,35 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
             role = str(m.get("role", "") or "").lower()
             raw = str(m.get("content", "") or "")
             tok = self._estimate_tokens(raw)
+            think_raw = str(m.get("thinking", "") or m.get("reasoning_content", "") or "")
+            think_tok = self._estimate_tokens(think_raw)
+            tc_tok = 0
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            tc_tok += self._estimate_tokens(
+                                str(fn.get("name", "") or "") + str(fn.get("arguments", "") or "")
+                            )
+                        else:
+                            tc_tok += self._estimate_tokens(str(tc))
+                    else:
+                        tc_tok += self._estimate_tokens(str(tc or ""))
             stripped = raw.lstrip()
             if role == "tool" or stripped.startswith(("[tool:", "<tool_response")):
-                tool_tokens += tok
-                if tok > 0:
+                tool_tokens += tok + tc_tok
+                if tok + tc_tok > 0:
                     first_line = stripped.splitlines()[0][:36] if stripped else f"tool #{idx + 1}"
-                    heaviest.append((tok, f"Tool: {first_line}"))
+                    heaviest.append((tok + tc_tok, f"Tool: {first_line}"))
             elif role == "user":
                 user_tokens += tok
             else:
-                assistant_tokens += tok
+                assistant_tokens += tok + think_tok
+                if tc_tok > 0:
+                    tool_tokens += tc_tok
+                    heaviest.append((tc_tok, f"Tool call #{idx + 1}"))
 
         # Estimate rules & memory in workdir
         rules_tokens = 0

@@ -43,11 +43,23 @@ class EditorStatusBar(Horizontal):
 
     DEFAULT_CSS = """EditorStatusBar {
         dock: bottom;
-        height: 2;
-        background: #0d1117;
-        border-top: solid #21262d;
-        padding: 0 1;
+        height: 1;
+        background: #000000;
+        padding: 0 2;
         color: #8b949e;
+    }
+    #status-mode {
+        width: auto;
+        height: 1;
+        margin-right: 2;
+        padding: 0 1;
+        background: #161b22;
+        color: #bc8cff;
+        text-style: bold;
+        display: none;
+    }
+    #status-mode.-on {
+        display: block;
     }
     #status-panel-toggle {
         width: auto;
@@ -63,7 +75,7 @@ class EditorStatusBar(Horizontal):
     #status-git {
         width: auto;
         margin-right: 2;
-        background: #161b22;
+        background: transparent;
         padding: 0 1;
         color: #bc8cff;
     }
@@ -114,6 +126,7 @@ class EditorStatusBar(Horizontal):
             return ""
 
     def compose(self):
+        yield Static("", id="status-mode")
         yield PanelToggle(id="status-panel-toggle")
         git_label = f"{icons.get_styled('git-branch')}{self.branch}" if self.branch else ""
         yield Static(Text.from_markup(git_label), id="status-git")
@@ -158,3 +171,47 @@ class EditorStatusBar(Horizontal):
         else:
             status_text = f"{icon_str}[bold #e6edf3]{fname}[/] [#3fb950]✔[/]"
         self.query_one("#status-file", Static).update(Text.from_markup(status_text))
+
+    def show_diff(
+        self,
+        filepath: str,
+        status: str = "M",
+        added: int = 0,
+        deleted: int = 0,
+        files: int = 0,
+    ) -> None:
+        """Status bar in review mode - mirrors the CLI diff header."""
+        mode = self.query_one("#status-mode", Static)
+        mode.update("DIFF")
+        mode.add_class("-on")
+
+        name = os.path.basename(filepath) if filepath else "No file"
+        badges = {
+            "M": ("MODIFIED", "#d29922"),
+            "A": ("NEW FILE", "#3fb950"),
+            "D": ("DELETED", "#f85149"),
+            "CLEAN": ("CLEAN", "#58a6ff"),
+        }
+        label, color = badges.get(status, (status or "M", "#8b949e"))
+        name_text = Text()
+        name_text.append(name, style="bold #e6edf3")
+        name_text.append(" ")
+        name_text.append(label, style=f"bold {color}")
+        self.query_one("#status-file", Static).update(name_text)
+
+        diag = Text()
+        diag.append(f"+{added}", style="bold #3fb950")
+        diag.append(" ")
+        diag.append(f"-{deleted}", style="bold #f85149")
+        diag.append(f"  {files} file{'s' if files != 1 else ''}", style="#6e7681")
+        self.query_one("#status-diag", Static).update(diag)
+
+        self.query_one("#status-info", Static).update(
+            Text("E edit  ·  R revert  ·  Esc back", style="#6e7681")
+        )
+
+    def clear_diff(self) -> None:
+        mode = self.query_one("#status-mode", Static)
+        if mode.has_class("-on"):
+            mode.remove_class("-on")
+            mode.update("")

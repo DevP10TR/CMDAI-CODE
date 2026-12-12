@@ -33,6 +33,7 @@ if os.path.isdir(SRC_PATH) and SRC_PATH not in sys.path:
     sys.path.insert(0, SRC_PATH)
 
 from cmdai.core.launcher import install_global_launcher
+from cmdai.core.path_utils import normalize_separators
 from cmdai.core.settings import get_settings
 
 if APP_ROOT not in sys.path:
@@ -452,37 +453,41 @@ def handle_add_local_model():
 
 
 CLI_HELP = """
-  [bold]Usage[/]
-    cmdai code [target]            launch the app (default)
-    cmdai code web [--port 8787]   launch Rust-hosted Web UI locally
-    cmdai code tunnel              open Remote Tunnel (QR + PIN) in a new terminal
-    cmdai code help | -h | --help  show this help
-    cmdai editor [folder]          CMDAI EDITOR: pick/create a project,
-                                   or open <folder> right away
-    cmdai run <prompt>             headless run: autonomous agent execution
-    cmdai code update              update from GitHub
-    cmdai addlocal                 add a local model (.gguf)
+  Usage: cmdai code [command] [options]
 
-  [bold]Options[/]
-    --workdir <path>     working directory (default: current)
-    --provider <id>      model provider, e.g. local_gguf, openrouter
-    --model <id>         model, e.g. gemma-4-E4B-it-Q4_0.gguf
-    --install-launcher   install the cmdai shortcut in PATH
+  Commands:
+    cmdai code [workdir]             Launch interactive TUI (default)
+    cmdai code run <prompt>          Run non-interactive headless agent
+    cmdai code serve                 Start headless HTTP/SSE server
+    cmdai code attach <url> [prompt] Attach to a running cmdai code server
+    cmdai code ci review             Review current PR/branch diff (CI bot)
+    cmdai code editor [folder]       Launch CMDAI EDITOR
+    cmdai code mcp <subcommand>      Manage MCP servers (list, add, remove)
+    cmdai code tunnel                Open Remote Tunnel (QR + PIN)
+    cmdai code addlocal              Add a local .gguf model
+    cmdai code update                Update from GitHub
 
-  [bold]In-app commands[/]
-    /help                every slash command with descriptions
-    /mode                auto / plan / code
-    /model               pick a model
-    /git                 git window in a new terminal
-    /diff                review working changes
-    /plan, /tasks        task checklist & autonomous TODO manager
-    /bg                  background tasks & subagents manager (Ctrl+B)
-    /editor              code editor in a new window
-    /update              pull the latest code (same as this command)
-    /updatesettings      automatic updates on / off / check interval
-    /changelog           GitHub releases (>= v1.0.0)
+  Headless & Automation Flags:
+    -p, --print <prompt>             Run headless prompt without TUI
+    --format <default|json|stream-json>  Output format
+    -f, --file <path>                Attach file(s) to prompt (repeatable)
+    --allowed-tools <t1,t2>          Allowlist of tools
+    --disallowed-tools <t1,t2>       Blocklist of tools
+    --max-turns <n>                  Max agent turns (default: 12)
+    --max-budget-usd <amount>        Stop if estimated cost exceeds USD
+    --json-schema <json|path>        Validate final output against JSON Schema
+    --title <text>                   Custom session title
 
-  [dim]{repo}[/]
+  Session & Workspace Flags:
+    --workdir <path>                 Target workspace directory
+    --provider <id>                  Provider ID (e.g. openrouter, local_gguf)
+    -m, --model <id>                 Model ID
+    -c, --continue                   Continue most recent workspace session
+    -s, --session, --resume <id>     Resume specific session ID
+    --worktree [name]                Start inside isolated git worktree
+    --help, -help, -h                Show this help
+
+  {repo}
 """
 
 
@@ -531,33 +536,99 @@ def print_cli_help() -> None:
     from .core.branding import get_hero_logo, get_plain_logo
 
     logo = get_hero_logo()
-    # The ASCII logo already spells out CMDAI CODE, so only the tagline goes
-    # under it - centred against the logo width instead of hardcoded spaces.
     plain_lines = get_plain_logo().splitlines()
     width = max((len(l) for l in plain_lines), default=0)
-    tagline = "Next-gen Terminal Code Agent"
+    tagline = "Autonomous Terminal Coding Agent  ·  Local GGUF + Cloud AI"
     pad = " " * max(0, (width - len(tagline)) // 2)
     header = f"\n{pad}[bold white]{tagline}[/]\n"
-    body = CLI_HELP.format(repo=REPO_URL)
     try:
         from rich.console import Console
+        from rich.table import Table
+        from rich import box
 
         console = Console(highlight=False)
         for line in logo.splitlines():
             console.print(line)
         console.print(header, markup=True, highlight=False)
-        console.print(body, markup=True, highlight=False)
+
+        def _section(title: str, rows: List[tuple[str, str]]) -> None:
+            tbl = Table(
+                title=f"[bold #58a6ff]{title}[/]",
+                title_justify="left",
+                box=box.SIMPLE_HEAD,
+                show_header=False,
+                pad_edge=True,
+                padding=(0, 2),
+                expand=False,
+            )
+            tbl.add_column("Left", style="bold #e6edf3", no_wrap=True)
+            tbl.add_column("Right", style="#8b949e")
+            for left, right in rows:
+                tbl.add_row(left, right)
+            console.print(tbl)
+
+        _section("Commands", [
+            ("cmdai code [workdir]", "Launch interactive TUI (default)"),
+            ("cmdai code tiny [dir]", "Launch inline lightweight terminal mode"),
+            ("cmdai code web [--port 8787]", "Launch Rust-hosted Web UI locally"),
+            ("cmdai code run <prompt>", "Run non-interactive headless agent"),
+            ("cmdai code serve", "Start headless HTTP/SSE API server"),
+            ("cmdai code attach <url> [prompt]", "Connect to a running cmdai code server"),
+            ("cmdai code ci review", "Automated PR/branch diff code review"),
+            ("cmdai code doctor", "Run system, GPU, voice & API diagnostics"),
+            ("cmdai code map [dir]", "Interactive AST Mind Map & dependency graph"),
+            ("cmdai code editor [folder]", "Launch CMDAI EDITOR"),
+            ("cmdai code mcp <cmd>", "Manage MCP servers (list, add, remove)"),
+            ("cmdai code tunnel", "Open Remote Tunnel (QR + PIN)"),
+            ("cmdai code addlocal", "Configure a local .gguf model"),
+            ("cmdai code update", "Update CMDAI CODE from GitHub"),
+        ])
+        _section("Headless & Automation Flags", [
+            ("-p, --print <prompt>", "Run headless prompt without launching TUI"),
+            ("--format <default|json|stream-json>", "Output format (NDJSON for stream-json)"),
+            ("-f, --file <path>", "Attach file(s) to prompt (repeatable)"),
+            ("--allowed-tools <a,b>", "Restrict agent to specific tools"),
+            ("--disallowed-tools <a,b>", "Block specific tools"),
+            ("--max-turns <n>", "Maximum agent turns (default: 12)"),
+            ("--max-budget-usd <usd>", "Abort turn if estimated cost exceeds USD"),
+            ("--json-schema <json|path>", "Validate final response against JSON Schema"),
+            ("--title <text>", "Custom title for saved session"),
+        ])
+        _section("Session & Workspace Flags", [
+            ("--workdir <path>", "Target workspace directory"),
+            ("--provider <id>", "Provider ID (openrouter, local_gguf, ...)"),
+            ("-m, --model <id>", "Model ID"),
+            ("-c, --continue", "Resume most recent workspace session"),
+            ("-s, --session, --resume <id>", "Resume specific session by ID"),
+            ("--worktree [name]", "Run inside an isolated git worktree"),
+            ("--help, -help, -h", "Show this help message"),
+        ])
+        _section("Examples", [
+            ("cmdai code run \"fix failing tests\"", "Run headless task in current directory"),
+            ("cmdai code run --format stream-json -f src/app.py \"explain\"", "Stream NDJSON events with file"),
+            ("cmdai code serve --port 4096", "Expose headless server on port 4096"),
+            ("cmdai code ci review --base origin/main --post", "Review PR diff & post GitHub comment"),
+        ])
+        console.print(f"  [dim]{REPO_URL}[/]\n", markup=True, highlight=False)
     except Exception:
         print(get_plain_logo())
         print("\n" + tagline.center(width))
-        print(body)
+        print(CLI_HELP.format(repo=REPO_URL))
 
 
 # Flags that consume the next argument. Everything else starting with "-" is
 # a switch and takes no value.
-_VALUE_FLAGS = {"--workdir", "--provider", "--model"}
+_VALUE_FLAGS = {
+    "--workdir", "--provider", "--model", "-m",
+    "-s", "--session", "--resume", "--worktree",
+    "--format", "--output-format", "-f", "--file",
+    "--allowed-tools", "--disallowed-tools",
+    "--max-turns", "--max-budget-usd", "--json-schema",
+    "--title", "--attach", "--port", "--host",
+    "--base", "--pr",
+}
 
-_HELP_TOKENS = ("help", "-h", "--help", "-?", "/?")
+_HELP_TOKENS = ("help", "-h", "-help", "--help", "-?", "/?")
 
 
 def _bare_words(argv: List[str]) -> List[str]:
@@ -653,10 +724,25 @@ def main():
     parser.add_argument("command", nargs="?", default="launch", help="Command (code, launch)")
     parser.add_argument("--workdir", default=os.getcwd(), help="Target project working directory")
     parser.add_argument("--provider", default="", help="LLM Provider ID")
-    parser.add_argument("--model", default="", help="Model ID")
+    parser.add_argument("-m", "--model", default="", help="Model ID")
     parser.add_argument("--worktree", nargs="?", const="session", default="", help="Start TUI inside an isolated git worktree (.cmdaicode/worktrees/<name>)")
     parser.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Resume the most recent session in the workspace")
-    parser.add_argument("--resume", nargs="?", const="__latest__", default="", help="Resume a saved session by ID or prefix")
+    parser.add_argument("-s", "--session", "--resume", dest="resume", nargs="?", const="__latest__", default="", help="Resume a saved session by ID or prefix")
+    parser.add_argument("-p", "--print", dest="print_mode", action="store_true", help="Run headless prompt without TUI")
+    parser.add_argument("--format", "--output-format", dest="output_format", default="text", help="Output format: text|default|json|stream-json")
+    parser.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach file(s) to prompt")
+    parser.add_argument("--allowed-tools", dest="allowed_tools", default="", help="Comma-separated allowed tools")
+    parser.add_argument("--disallowed-tools", dest="disallowed_tools", default="", help="Comma-separated disallowed tools")
+    parser.add_argument("--max-turns", dest="max_turns", type=int, default=12, help="Max agent turns")
+    parser.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=0.0, help="Max estimated USD budget")
+    parser.add_argument("--json-schema", dest="json_schema", default="", help="JSON schema string or path")
+    parser.add_argument("--title", default="", help="Custom session title")
+    parser.add_argument("--attach", default="", help="Attach to running cmdai code serve URL")
+    parser.add_argument("--port", type=int, default=4096, help="Port for cmdai code serve")
+    parser.add_argument("--host", default="127.0.0.1", help="Host for cmdai code serve")
+    parser.add_argument("--base", default="origin/main", help="Base git ref for cmdai code ci review")
+    parser.add_argument("--post", action="store_true", help="Post review comment to GitHub PR")
+    parser.add_argument("--pr", default="", help="PR number for cmdai code ci review")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
     args, unknown = parser.parse_known_args()
 
@@ -681,38 +767,148 @@ def main():
     # terminalu, a nie `import` - edytor ma własny `main()`,
     # własne ustawienia kodowania (SetConsoleOutputCP) i własny
     # `sys.path`. `import` przeplatałby te trzy rzeczy z CLI.
-    if first == "run" or args.command == "run":
-        run_args = [a for a in sys.argv[1:] if a != "run" and a != "code" and not a.startswith("--")]
-        prompt = " ".join(run_args).strip()
-        if not prompt:
-            print("Usage: cmdai run <prompt>")
+    subcmd = words[1] if len(words) > 1 and words[0] in ("code", "launch") else first
+    sub_rest = words[2:] if len(words) > 1 and words[0] in ("code", "launch") else words[1:]
+
+    if subcmd == "serve":
+        import time as _time
+        from .core.server import BackgroundHTTPServer
+        workdir = os.path.abspath(normalize_separators(args.workdir))
+        srv = BackgroundHTTPServer(host=args.host, port=args.port, app_ref=None, workdir=workdir)
+        srv.enable_local_web()
+        if not srv.start():
+            print(f"[!] Failed to start server on {args.host}:{args.port}", file=sys.stderr)
             sys.exit(1)
-        from .core.session_runtime import SessionRuntime
-        workdir = os.path.abspath(args.workdir)
-        print(f"\n[CMDAI HEADLESS RUN] Target workspace: {workdir}")
-        print(f"Task: {prompt}\n")
-        runtime = SessionRuntime(
+        print(f"  ⌬  CMDAI CODE headless server listening on http://{srv.host}:{srv.port}")
+        print(f"     Workspace: {workdir}")
+        print("     Press Ctrl+C to stop.")
+        try:
+            while srv.is_running:
+                _time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("\n[*] Stopping server...")
+        finally:
+            srv.stop()
+        sys.exit(0)
+
+    if subcmd == "attach":
+        from .sdk import CMDAIClient
+        if not sub_rest:
+            print("Usage: cmdai code attach <url> [prompt]", file=sys.stderr)
+            sys.exit(1)
+        target_url = sub_rest[0]
+        if not target_url.startswith(("http://", "https://")):
+            target_url = f"http://{target_url}"
+        client = CMDAIClient(workdir=os.path.abspath(normalize_separators(args.workdir)), provider=args.provider, model=args.model, base_url=target_url)
+        prompt_parts = [a for a in unknown if a not in ("code", "launch", "attach", sub_rest[0])]
+        inline_prompt = " ".join(prompt_parts).strip()
+        if inline_prompt:
+            res = client.run(inline_prompt, max_turns=args.max_turns, max_budget_usd=args.max_budget_usd)
+            if res.response:
+                print(res.response)
+            if res.error:
+                print(f"Error: {res.error}", file=sys.stderr)
+            sys.exit(0 if res.ok else 1)
+        print(f"  ⌬  Attached to {target_url} (type 'exit' or Ctrl+C to quit)")
+        while True:
+            try:
+                line = input("cmdai> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line or line.lower() in ("exit", "quit", "/exit"):
+                break
+            res = client.run(line, continue_session=True, max_turns=args.max_turns)
+            if res.response:
+                print(res.response)
+            if res.error:
+                print(f"Error: {res.error}", file=sys.stderr)
+        sys.exit(0)
+
+    if subcmd == "ci" and sub_rest and sub_rest[0] == "review":
+        from .core.ci_review import run_ci_review
+        workdir = os.path.abspath(normalize_separators(args.workdir))
+        res = run_ci_review(
+            workdir=workdir,
+            base_ref=args.base,
+            provider=args.provider,
+            model=args.model,
+            post_comment=bool(args.post),
+            pr_number=args.pr or None,
+            max_turns=args.max_turns,
+            max_budget_usd=args.max_budget_usd,
+        )
+        if res.get("response"):
+            print(res["response"])
+        if res.get("post_error"):
+            print(f"[!] Failed to post PR comment: {res['post_error']}", file=sys.stderr)
+        sys.exit(0 if res.get("ok") else 1)
+
+    if subcmd == "run" or args.command == "run" or args.print_mode:
+        import json as _json
+        from .core.headless import combine_prompt_and_stdin, print_headless_result, run_headless
+
+        prompt_tokens = [a for a in unknown if a not in ("code", "launch", "run")]
+        raw_prompt = " ".join(prompt_tokens).strip()
+        stdin_txt = ""
+        try:
+            if sys.stdin is not None and not sys.stdin.isatty():
+                stdin_txt = sys.stdin.read()
+        except Exception:
+            stdin_txt = ""
+        prompt = combine_prompt_and_stdin(raw_prompt, stdin_txt)
+        if not prompt:
+            print("Usage: cmdai code run <prompt>", file=sys.stderr)
+            sys.exit(1)
+
+        workdir = os.path.abspath(normalize_separators(args.workdir))
+        if args.attach:
+            from .sdk import CMDAIClient
+            client = CMDAIClient(workdir=workdir, provider=args.provider, model=args.model, base_url=args.attach)
+            res = client.run(prompt, files=list(args.files or []), max_turns=args.max_turns, max_budget_usd=args.max_budget_usd)
+            if res.response:
+                print(res.response)
+            if res.error:
+                print(f"Error: {res.error}", file=sys.stderr)
+            sys.exit(0 if res.ok else 1)
+
+        schema_obj = None
+        if args.json_schema:
+            raw_schema = str(args.json_schema).strip()
+            if os.path.isfile(raw_schema):
+                with open(raw_schema, "r", encoding="utf-8") as sf:
+                    schema_obj = _json.load(sf)
+            else:
+                schema_obj = _json.loads(raw_schema)
+
+        allowed = [t.strip() for t in str(args.allowed_tools or "").split(",") if t.strip()] or None
+        disallowed = [t.strip() for t in str(args.disallowed_tools or "").split(",") if t.strip()] or None
+        fmt = (args.output_format or "text").strip().lower()
+        is_stream = fmt in ("stream-json", "stream_json", "ndjson")
+
+        def _ndjson_ev(ev: Dict[str, Any]) -> None:
+            print(_json.dumps(ev, ensure_ascii=False), flush=True)
+
+        sid = "" if args.resume in ("", "__latest__") else str(args.resume)
+        cont = bool(args.continue_last or args.resume == "__latest__")
+        res = run_headless(
+            prompt=prompt,
             workdir=workdir,
             provider=args.provider,
             model=args.model,
+            continue_session=cont,
+            session_id=sid,
+            title=args.title,
+            files=list(args.files or []),
+            output_format=fmt,
+            max_turns=args.max_turns,
+            allowed_tools=allowed,
+            disallowed_tools=disallowed,
+            max_budget_usd=args.max_budget_usd,
+            json_schema=schema_obj,
+            on_event=_ndjson_ev if is_stream else None,
         )
-        def _cli_token(t):
-            sys.stdout.write(t)
-            sys.stdout.flush()
-        def _cli_tool_start(name, t_args):
-            print(f"\n>> Executing tool [{name}]...")
-        def _cli_tool_finish(name, t_args, res):
-            status = "OK" if res.get("success", True) else "FAILED"
-            print(f">> Finished tool [{name}]: {status}\n")
-
-        runtime.run_turn(
-            user_prompt=prompt,
-            on_token=_cli_token,
-            on_tool_start=_cli_tool_start,
-            on_tool_finish=_cli_tool_finish,
-        )
-        print("\n\n[TASK COMPLETED]")
-        sys.exit(0)
+        sys.exit(print_headless_result(res, output_format=fmt))
 
     if first == "editor":
         sys.exit(launch_cmdaieditor(_editor_target_args(sys.argv[1:])))
@@ -726,7 +922,7 @@ def main():
     if args.model:
         settings.config["default_model"] = args.model
 
-    workdir = os.path.abspath(args.workdir)
+    workdir = os.path.abspath(normalize_separators(args.workdir))
     if getattr(args, "worktree", ""):
         from .core.worktree import create_worktree
         wt_res = create_worktree(workdir, args.worktree)

@@ -55,7 +55,7 @@ class BottomPanel(Vertical):
         height: 12;
         dock: bottom;
         background: #0d1117;
-        border-top: solid #30363d;
+        border-top: solid #21262d;
     }
     BottomPanel.hidden {
         display: none;
@@ -159,6 +159,8 @@ class BottomPanel(Vertical):
     def _on_tab_clicked(self, event: PanelTab.Clicked) -> None:
         event.stop()
         self.show_tab(event.tab_name)
+        if event.tab_name == TAB_SEARCH:
+            self.search_pane.focus_input()
 
     def _sync_tabs(self) -> None:
         for zakladka, nazwa in (("tab-terminal", TAB_TERMINAL),

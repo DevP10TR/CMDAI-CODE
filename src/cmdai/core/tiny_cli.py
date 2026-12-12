@@ -36,6 +36,7 @@ from ..agent.verifier import detect_verify_commands, run_verify_command
 from .agent_loop import append_tool_turn_messages, call_model_step, execute_tool_batch, is_premature_intent_stop
 from .capabilities import clean_model_name, cycle_order, get_model_capability, normalize_level
 from .checkpoints import CheckpointManager
+from .path_utils import normalize_separators
 from .project_scope import is_unsafe_global_dir
 from .providers import PROVIDERS_CATALOG
 from .releases import get_display_version
@@ -637,6 +638,7 @@ class TinySession:
             return False, f"{_format_short_dir(self.workdir)} (usage: /cd <path>)"
         if (target.startswith('"') and target.endswith('"')) or (target.startswith("'") and target.endswith("'")):
             target = target[1:-1].strip()
+        target = normalize_separators(target)
         target = os.path.expandvars(os.path.expanduser(target))
         new_path = os.path.abspath(target if os.path.isabs(target) else os.path.join(self.workdir, target))
         if not os.path.exists(new_path):
