@@ -10,6 +10,8 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
+from .path_utils import normalize_separators
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 
@@ -21,7 +23,7 @@ def _pasted_dir() -> str:
 
 def is_image_file_path(raw: str) -> Optional[str]:
     """Return normalized path if `raw` is a single existing image file path."""
-    s = (raw or "").strip()
+    s = normalize_separators((raw or "").strip())
     if not s or "\n" in s:
         return None
     if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):

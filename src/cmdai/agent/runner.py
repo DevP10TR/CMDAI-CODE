@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..core.path_utils import normalize_separators
 from ..mcp.client import (
     PERM_DESTRUCTIVE,
     PERM_READ,
@@ -23,6 +24,7 @@ from .tools import (
     tool_glob,
     tool_ls,
     tool_memory,
+    tool_schedule,
     tool_read,
     tool_scratch,
     tool_screenshot,
@@ -1074,12 +1076,14 @@ class AgentRunner:
         segments = self.parse_chronological_segments(text)
         return [data for kind, data in segments if kind == "tool"]
 
+    _CMD_ALIASES = ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command")
+
     def check_tool_permission(self, tool_name: str, args: Dict[str, Any], mode: str) -> str:
         """Evaluate granular permission: returns 'allow', 'ask', or 'deny'."""
         import fnmatch
         name = tool_name.lower().strip()
         mode_low = str(mode or "auto").lower().strip()
-        if mode_low == "plan" and name in ("write", "edit", "command", "shell", "bash", "cmd"):
+        if mode_low == "plan" and (name in ("write", "edit", "multi_edit") or name in self._CMD_ALIASES):
             return "deny"
         if name == "memory":
             act = str((args or {}).get("action") or "list").strip().lower()
@@ -1096,7 +1100,7 @@ class AgentRunner:
             # In code mode, file edits inside the workspace flow to the live
             # ApprovalBar + post-turn Approve/Remove rollback instead of blocking
             # mid-turn before every write/edit.
-            if mode_low == "code" and d == "ask" and name in ("write", "edit"):
+            if mode_low == "code" and d == "ask" and name in ("write", "edit", "multi_edit"):
                 target_path = str((args or {}).get("path") or "").strip()
                 ctx = getattr(self, "ctx", None)
                 workdir = getattr(ctx, "workdir", None) if ctx is not None else None
@@ -1112,18 +1116,41 @@ class AgentRunner:
                     return "allow"
             return d
 
-        perms = getattr(self, "permissions", None)
+        ctx = getattr(self, "ctx", None)
+        ctx_perms = getattr(ctx, "permissions", None) if ctx is not None else None
+        perms: Optional[Dict[str, Any]] = None
+        if isinstance(ctx_perms, dict) and ctx_perms:
+            perms = dict(ctx_perms)
+        else:
+            try:
+                from ..core.settings import SettingsManager
+                cfg = SettingsManager(getattr(ctx, "workdir", self.workdir) if ctx is not None else self.workdir).config
+                base_perms = cfg.get("permissions")
+                mode_perms = (cfg.get("permissions_by_mode") or {}).get(mode_low)
+                if isinstance(base_perms, dict) or isinstance(mode_perms, dict):
+                    perms = dict(base_perms or {})
+                    if isinstance(mode_perms, dict):
+                        perms.update(mode_perms)
+            except Exception:
+                perms = None
+            if not perms:
+                fallback_perms = getattr(self, "permissions", None)
+                if isinstance(fallback_perms, dict):
+                    perms = dict(fallback_perms)
+
         if not perms or not isinstance(perms, dict):
-            if mode_low == "code" and name in ("command", "shell", "bash", "cmd"):
+            if mode_low == "code" and name in self._CMD_ALIASES:
                 return "ask"
             return "allow"
 
         rule = perms.get(name)
-        if rule is None and name in ("shell", "bash", "terminal", "sh", "cmd", "run_command"):
+        if rule is None and name in self._CMD_ALIASES:
             rule = perms.get("command") or perms.get("bash")
+        if rule is None and name == "multi_edit":
+            rule = perms.get("edit")
 
         if rule is None:
-            if mode_low == "code" and name in ("command", "shell", "bash", "cmd"):
+            if mode_low == "code" and name in self._CMD_ALIASES:
                 return "ask"
             return "allow"
 
@@ -1132,9 +1159,9 @@ class AgentRunner:
 
         if isinstance(rule, dict):
             target = ""
-            if name in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command"):
+            if name in self._CMD_ALIASES:
                 target = str(args.get("cmd") or args.get("command") or "").strip()
-            elif name in ("write", "edit", "read"):
+            elif name in ("write", "edit", "multi_edit", "read"):
                 target = str(args.get("path") or "").strip()
 
             for pattern, decision in rule.items():
@@ -1261,22 +1288,23 @@ class AgentRunner:
 
         should_ask = (perm_decision == "ask")
         if should_ask and self.ask_handler and ask:
-            target = args.get("path") or args.get("cmd") or name
+            cmd_val = args.get("cmd") or args.get("command") or ""
+            target = args.get("path") or cmd_val or name
             diff_info = ""
-            if name == "edit":
+            if name in ("edit", "multi_edit"):
                 old_lines = len(args.get("old", "").splitlines())
                 new_lines = len(args.get("new", "").splitlines())
                 diff_info = f"+{new_lines} -{old_lines} lines"
             elif name == "write":
                 diff_info = f"+{len(args.get('content', '').splitlines())} lines"
-            elif name == "command":
-                diff_info = f"command: {args.get('cmd', '')}"
+            elif name in self._CMD_ALIASES:
+                diff_info = f"command: {cmd_val}"
 
             details = {
                 "action": name,
                 "target": target,
                 "path": args.get("path", target),
-                "cmd": args.get("cmd", ""),
+                "cmd": cmd_val,
                 "old": args.get("old", ""),
                 "new": args.get("new", ""),
                 "content": args.get("content", ""),
@@ -1295,7 +1323,10 @@ class AgentRunner:
                     ["Yes, proceed", "No, skip"],
                 )
             if approved not in ("Yes, proceed", "allow", "yes"):
-                return {"success": False, "error": f"User rejected execution of '{name}': {target}"}
+                return {
+                    "success": False,
+                    "error": f"User rejected execution of '{name}': {target}. Do not retry this action without the user's permission.",
+                }
 
         try:
             if name == "read":
@@ -1574,12 +1605,15 @@ class AgentRunner:
                     target_display = f"{cmd} (background)" if is_bg else cmd
                     self.on_tool_start("command", target_display)
                 self.detach_requested = False
-                res = tool_command(
-                    ctx,
-                    cmd,
-                    background=is_bg,
-                    detach_check=lambda: self.detach_requested,
-                )
+                try:
+                    res = tool_command(
+                        ctx,
+                        cmd,
+                        background=is_bg,
+                        detach_check=lambda: self.detach_requested,
+                    )
+                finally:
+                    self.detach_requested = False
                 if isinstance(res, dict) and res.get("success", True):
                     try:
                         from ..core.custom_extensions import run_post_tool_hooks
@@ -1901,6 +1935,19 @@ class AgentRunner:
                     self.on_tool_finish("memory", target, res)
                 return res
 
+            elif name == "schedule":
+                act = str(args.get("action") or "list").strip()
+                spec = str(args.get("spec") or args.get("interval") or "").strip()
+                p_txt = str(args.get("prompt") or args.get("text") or "").strip()
+                jid = str(args.get("job_id") or args.get("id") or "").strip()
+                target = f"{act} {spec or jid}".strip()
+                if notify and self.on_tool_start:
+                    self.on_tool_start("schedule", target)
+                res = tool_schedule(self.ctx, action=act, spec=spec, prompt=p_txt, job_id=jid)
+                if notify and self.on_tool_finish:
+                    self.on_tool_finish("schedule", target, res)
+                return res
+
             elif name == "mcp":
                 wanted = (args.get("server") or args.get("name") or "").strip()
                 if notify and self.on_tool_start:
@@ -1973,6 +2020,7 @@ class AgentRunner:
         """
         from .subagents.models import SubagentTask
         from .subagents.orchestrator import SUBAGENT_AVAILABLE_TOOLS, SubagentOrchestrator
+        from .subagents.team_board import TeamBoard
         from .tools import AgentContext
 
         calls = [clean_subagent_call(c) for c in (calls or []) if c]
@@ -1983,13 +2031,14 @@ class AgentRunner:
             self.workdir = self.ctx.workdir
         mode = getattr(self.ctx, "mode", "auto")
         orch = SubagentOrchestrator(engine=None)
+        shared_board = TeamBoard() if len(calls) > 1 else None
         tasks: List[SubagentTask] = []
 
         for raw in calls:
             role = raw["role"]
             goal = raw["goal"]
             system = raw["system"]
-            call_workdir = (raw.get("workdir") or self.workdir)
+            call_workdir = normalize_separators(raw.get("workdir") or self.workdir)
             wt_path = ""
             wt_branch = ""
             wt_name = ""
@@ -2031,6 +2080,7 @@ class AgentRunner:
                 # falls back to SUBAGENT_AVAILABLE_TOOLS when tools is empty.
                 tools=list(SUBAGENT_AVAILABLE_TOOLS),
                 context=task_ctx,
+                team_board=shared_board,
             )
             tasks.append(task)
 
@@ -2402,8 +2452,8 @@ class AgentRunner:
                 lines.append(
                     f"Command '{res.get('cmd', '')}' is running in the background "
                     f"(task_id: {res.get('task_id', '')}, pid: {res.get('pid', '')}).\n"
-                    "Inform the user that the command is running in the background and continue with other steps or finish your turn. "
-                    "When the background command finishes, its output will be automatically delivered to you so you can report the result to the user."
+                    "Continue with any remaining independent steps now, or finish your turn if nothing else can run yet. "
+                    "When the background command completes, its output will be delivered automatically."
                 )
             else:
                 lines.append(f"Return code: {res.get('returncode')}")

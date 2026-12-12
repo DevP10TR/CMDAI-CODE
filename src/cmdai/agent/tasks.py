@@ -165,12 +165,14 @@ class BackgroundTaskManager:
         res = []
         for tid, t in self.tasks.items():
             running = t.is_running()
+            rc = t.poll()
             res.append({
                 "task_id": tid,
                 "session_id": str(getattr(t, "session_id", "") or ""),
                 "cmd": t.cmd,
-                "status": "running" if running else f"finished (code {t.poll()})",
+                "status": "running" if running else f"finished (code {rc})",
                 "running": running,
+                "returncode": rc,
                 "elapsed": round(time.time() - t.start_time, 1),
             })
         return res

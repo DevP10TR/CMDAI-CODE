@@ -48,7 +48,13 @@ from ...core.settings import get_settings
 from ...core.notifier import send_desktop_notification
 from ...core.exporter import export_session_to_html
 from ...core.releases import is_newer as _is_newer
-from ...core.custom_extensions import run_session_start_hooks, run_stop_hooks
+from ...core.custom_extensions import (
+    run_notification_hooks,
+    run_permission_hooks,
+    run_pre_compact_hooks,
+    run_session_start_hooks,
+    run_stop_hooks,
+)
 from ...core.handoffs import handoff_allowed, resolve_handoff_limit
 from ...core.live_code import canonical_tool_name as _canonical_tool_name
 from ...core.providers import TOOL_COMPLETE_PATTERNS, is_stream_tool_or_turn_complete
@@ -148,6 +154,12 @@ class WorkerMixin:
         chat_scroll.mount(block)
         chat_scroll.scroll_end(animate=False)
 
+        try:
+            pre_ctx = run_pre_compact_hooks(self.workdir, message_count=len(self.messages))
+            if pre_ctx:
+                self.messages.append({"role": "system", "content": f"[PRE-COMPACT HOOK]\n{pre_ctx}"})
+        except Exception:
+            pass
         self._compacting = True
         self._summarize_worker(block, auto)
 
@@ -312,6 +324,11 @@ class WorkerMixin:
                         inp = self.query_one(sel, AutoExpandingInput)
                         inp.text = draft
                         inp.focus()
+                    if hasattr(self, "_drain_queue_after_turn"):
+                        self._compacting = False
+                        self._drain_queue_after_turn(
+                            str(getattr(self, "current_session_id", "") or "")
+                        )
                 except Exception:
                     pass
 
@@ -528,7 +545,7 @@ class WorkerMixin:
                 if force_send_now:
                     self._queue_send_now_sid = None
                 if (not was_aborted or force_send_now) and self._get_prompt_queue(worker_sid):
-                    self.call_from_thread(self._drain_prompt_queue, str(worker_sid))
+                    self.call_from_thread(self._drain_queue_after_turn, str(worker_sid))
             if self.current_session_id == worker_sid:
                 if not live_info.get("session_saved"):
                     self.call_from_thread(self._save_current_session)
@@ -665,6 +682,8 @@ class WorkerMixin:
                 "last_render": 0.0,
                 "text_len": -1,
                 "is_json": False,
+                "xml_seq": 0,
+                "first_tool_start": -1,
             })
 
         def _prepare_next_turn() -> None:
@@ -735,7 +754,7 @@ class WorkerMixin:
             if self.current_session_id == worker_session_id:
                 self.call_from_thread(self._scroll_chat_to_end_if_enabled)
 
-        def _on_native_tool_progress(tool_name: str, raw_args: str) -> None:
+        def _on_native_tool_progress(tool_name: str, raw_args: str, call_idx: Optional[int] = None) -> None:
             """Show a native (JSON) tool call while its arguments are streaming.
 
             OpenAI-compatible and Anthropic providers send tool arguments as
@@ -753,11 +772,19 @@ class WorkerMixin:
             args = str(raw_args or "")
 
             target = ""
+            # Require the closing quote so a half-streamed path (e.g. "E:\\...\\computer")
+            # does not create a truncated target before "_use.py\"" arrives.
             m = re.search(
-                r'"(?:path|file|filePath|filepath|file_path|filename|file_name|dest|destination|target)"\s*:\s*"((?:\\.|[^"\\])*)"?',
+                r'"(?:path|file|filePath|filepath|file_path|filename|file_name|dest|destination|target)"\s*:\s*"((?:\\.|[^"\\])*)"',
                 args,
                 flags=re.IGNORECASE,
             )
+            if m is None and args.rstrip().endswith("}"):
+                m = re.search(
+                    r'"(?:path|file|filePath|filepath|file_path|filename|file_name|dest|destination|target)"\s*:\s*"((?:\\.|[^"\\])*)"?',
+                    args,
+                    flags=re.IGNORECASE,
+                )
             if m:
                 target = m.group(1).replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
                 if target and not os.path.isabs(target):
@@ -779,7 +806,7 @@ class WorkerMixin:
                 body = "(writing…)" if args.lstrip().startswith(("{", "[")) else args
             capped = body if name.lower() == "write" else _cap_live_text(body)
             live_state["live_tool_gen"] = (name, target, capped)
-            _call_card("set_generating_tool", name, target, capped)
+            _call_card("set_generating_tool", name, target, capped, call_idx=call_idx)
 
         def _on_vision_notice(message: str) -> None:
             msg = str(message or "").strip()
@@ -839,7 +866,7 @@ class WorkerMixin:
                     self.call_from_thread(_update_live_bar)
             _rec_tool(tool_name, target, res)
             live_state["running_tool"] = None
-            _call_card("finish_tool", res)
+            _call_card("finish_tool", res, tool_name=tool_name, target=target)
             if self.current_session_id == worker_session_id:
                 self.call_from_thread(self._scroll_chat_to_end_if_enabled)
             self.call_from_thread(self.refresh)
@@ -1116,6 +1143,8 @@ class WorkerMixin:
                                 tool_gen_state["scanned"] = max(0, len(accumulated) - 8192)
                             else:
                                 abs_start = scan_from + int(rel_start)
+                                if int(tool_gen_state.get("first_tool_start", -1)) < 0:
+                                    tool_gen_state["first_tool_start"] = abs_start
                                 is_xml_tag = abs_start < len(accumulated) and accumulated[abs_start] == "<"
                                 tag_end = accumulated.find(">", abs_start) if is_xml_tag else -1
                                 tool_gen_state.update({
@@ -1127,7 +1156,8 @@ class WorkerMixin:
                                 })
                                 capped = live_content if tl_name.lower() == "write" else _cap_live_text(live_content)
                                 live_state["live_tool_gen"] = (tl_name, tl_tgt, capped)
-                                _call_card("set_generating_tool", tl_name, tl_tgt, capped)
+                                xml_cidx = f"xml_{int(tool_gen_state.get('xml_seq', 0))}"
+                                _call_card("set_generating_tool", tl_name, tl_tgt, capped, call_idx=xml_cidx)
                         else:
                             # Keep a generous overlap: a fast stream can emit
                             # more than a few hundred characters between two
@@ -1151,11 +1181,14 @@ class WorkerMixin:
                         # The tag header may have been incomplete when the call
                         # was first detected. Once its closing '>' arrives, the
                         # body starts after it (not after the opening '<').
+                        tag_end_pos = -1
                         if 0 <= start_at < len(accumulated) and accumulated[start_at] == "<":
                             _te = accumulated.find(">", start_at)
-                            if _te != -1 and body_start < _te + 1:
-                                body_start = _te + 1
-                                tool_gen_state["body_start"] = body_start
+                            if _te != -1:
+                                tag_end_pos = _te
+                                if body_start < _te + 1:
+                                    body_start = _te + 1
+                                    tool_gen_state["body_start"] = body_start
                         if (now - float(tool_gen_state["last_render"] or 0.0)) >= 0.1 or step_tool_completed[0]:
                             tool_gen_state["last_render"] = now
                             body = accumulated[body_start:] if body_start >= 0 else ""
@@ -1167,13 +1200,41 @@ class WorkerMixin:
                                     body = j_content
                             capped = body if name.lower() == "write" else _cap_live_text(body)
                             live_state["live_tool_gen"] = (name, target, capped)
-                            _call_card("set_generating_tool", name, target, capped)
+                            xml_cidx = f"xml_{int(tool_gen_state.get('xml_seq', 0))}"
+                            _call_card("set_generating_tool", name, target, capped, call_idx=xml_cidx)
                         preview = accumulated[:start_at] if start_at > 0 else ""
+                        # If this XML tag has closed, advance scanned past it and reset
+                        # so subsequent rapid <tool:...> tags in the same turn stream live too.
+                        if not tool_gen_state.get("is_json") and start_at >= 0:
+                            closed_end = -1
+                            if tag_end_pos > start_at and accumulated[tag_end_pos - 1:tag_end_pos + 1] == "/>":
+                                closed_end = tag_end_pos + 1
+                            elif body_start > start_at:
+                                close_m = re.search(
+                                    r"</(?:tool:)?[a-zA-Z_][a-zA-Z0-9_]*\s*>",
+                                    accumulated[body_start:],
+                                )
+                                if close_m:
+                                    closed_end = body_start + close_m.end()
+                            if closed_end > start_at:
+                                tool_gen_state.update({
+                                    "name": "",
+                                    "target": "",
+                                    "start": -1,
+                                    "body_start": -1,
+                                    "scanned": closed_end,
+                                    "is_json": False,
+                                    "xml_seq": int(tool_gen_state.get("xml_seq", 0)) + 1,
+                                })
                     else:
-                        preview = accumulated
-                        if live_state.get("live_tool_gen") is not None:
-                            live_state["live_tool_gen"] = None
-                            _call_card("clear_generating_tool")
+                        fts = int(tool_gen_state.get("first_tool_start", -1))
+                        if fts >= 0:
+                            preview = accumulated[:fts]
+                        else:
+                            preview = accumulated
+                            if live_state.get("live_tool_gen") is not None:
+                                live_state["live_tool_gen"] = None
+                                _call_card("clear_generating_tool")
 
                     if len(preview) != int(tool_gen_state["text_len"]):
                         tool_gen_state["text_len"] = len(preview)
@@ -1200,7 +1261,10 @@ class WorkerMixin:
                             flags=re.DOTALL | re.IGNORECASE,
                         )
                         live_state["live_text"] = clean_preview
-                        _call_card("update_content", clean_preview)
+                        if int(tool_gen_state.get("first_tool_start", -1)) >= 0 or live_state.get("live_tool_gen") is not None:
+                            _call_card("update_last_body", clean_preview)
+                        else:
+                            _call_card("update_content", clean_preview)
                         if self.current_session_id == worker_session_id:
                             self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                     step_rendered[0] = len(preview) if tool_gen_state["name"] else len(accumulated)
@@ -1654,33 +1718,8 @@ class WorkerMixin:
                 continue
 
             step_text = "".join(step_chunks) or resp or ""
-            s_low = step_text.lower().strip()
-            is_vision_err = bool(
-                any(k in s_low for k in ("image", "vision", "multimodal"))
-                and any(k in s_low for k in ("400", "422", "unsupported", "not support", "invalid", "content type"))
-            )
-            is_api_err = bool(
-                is_vision_err
-                or s_low.startswith("⚠ api error")
-                or s_low.startswith("api error")
-                or s_low.startswith("⚠ opencode local error")
-                or s_low.startswith("opencode local error")
-                or s_low.startswith("connection error:")
-                or s_low.startswith("opencode bridge:")
-                or "opencode bridge" in s_low
-                or "[http 5" in s_low
-                or "[http 4" in s_low
-                or "free usage limit reached" in s_low
-                or "usage limit reached" in s_low
-                or "limit reached" in s_low
-                or "api key required" in s_low
-                or ("unauthorized" in s_low and ("401" in s_low or "api" in s_low or "key" in s_low))
-                or ("rate limit" in s_low and ("429" in s_low or "exceeded" in s_low or "reached" in s_low))
-                or "insufficient_quota" in s_low
-                or "quota exceeded" in s_low
-                or ("model not found" in s_low and "error" in s_low)
-                or ("503" in s_low and "service" in s_low)
-            )
+            from ..widgets.helpers import classify_step_api_error
+            is_api_err, is_vision_err = classify_step_api_error(step_text)
             if is_api_err:
                 self._active_generation_sessions.discard(worker_session_id)
                 _clear_live_step_state()
@@ -3105,9 +3144,14 @@ class WorkerMixin:
             pass
 
         try:
+            saved = False
             if self.current_session_id == worker_session_id:
-                self._save_current_session()
-            else:
+                try:
+                    self.call_from_thread(self._save_current_session)
+                    saved = True
+                except Exception:
+                    saved = False
+            if not saved:
                 self._save_session_data(
                     session_id=worker_session_id,
                     messages=worker_messages,
@@ -3137,6 +3181,13 @@ class WorkerMixin:
                 "lines_added": adds,
                 "lines_deleted": dels,
             }
+            try:
+                perm_res = run_permission_hooks(worker_workdir, "edit", details)
+                if perm_res.get("blocked"):
+                    self.call_from_thread(lambda: self._feedback(perm_res.get("reason") or "Denied by PermissionRequest hook.", severity="warning"))
+                    details["hook_denied"] = True
+            except Exception:
+                pass
             def _show_turn_approval():
                 self._post_turn_approval_active = True
                 try:

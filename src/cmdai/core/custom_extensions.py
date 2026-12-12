@@ -12,7 +12,18 @@ from typing import Any, Dict, List, Optional
 
 COMMANDS_REL_DIR = os.path.join(".cmdaicode", "commands")
 HOOKS_REL_PATH = os.path.join(".cmdaicode", "hooks.json")
-HOOK_EVENTS = ("PreToolUse", "PostToolUse", "SessionStart", "Stop")
+HOOK_EVENTS = (
+    "PreToolUse",
+    "PostToolUse",
+    "SessionStart",
+    "Stop",
+    "UserPromptSubmit",
+    "PreCompact",
+    "SubagentStart",
+    "SubagentStop",
+    "PermissionRequest",
+    "Notification",
+)
 
 HOOK_PRESETS: Dict[str, Dict[str, str]] = {
     "protect_env": {
@@ -240,6 +251,110 @@ def _run_hook_subprocess(
         }
 
 
+def _run_http_hook(
+    item: Dict[str, Any],
+    stdin_payload: Dict[str, Any],
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    import urllib.request
+    import urllib.error
+
+    url = str(item.get("url") or "").strip()
+    if not url:
+        return {"url": "", "returncode": -1, "stdout": "", "stderr": "Missing hook url"}
+    hdrs = {"Content-Type": "application/json", "User-Agent": "cmdai-code-hook"}
+    if isinstance(item.get("headers"), dict):
+        for k, v in item["headers"].items():
+            hdrs[str(k)] = str(v)
+    req_timeout = int(item.get("timeout") or timeout or 15)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(stdin_payload, ensure_ascii=False).encode("utf-8"),
+        headers=hdrs,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            rc = 0
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and str(parsed.get("decision") or "").lower() == "block":
+                    rc = 2
+                    raw = str(parsed.get("reason") or raw)
+                elif isinstance(parsed, dict) and parsed.get("ok") is False:
+                    rc = 2
+                    raw = str(parsed.get("reason") or raw)
+                elif isinstance(parsed, dict) and parsed.get("additionalContext"):
+                    raw = str(parsed.get("additionalContext"))
+            except Exception:
+                pass
+            return {"url": url, "returncode": rc, "stdout": raw[-1500:], "stderr": ""}
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = str(exc)
+        return {"url": url, "returncode": 2 if exc.code in (403, 422) else -1, "stdout": "", "stderr": body[-1500:]}
+    except Exception as exc:
+        return {"url": url, "returncode": -1, "stdout": "", "stderr": str(exc)}
+
+
+def _run_prompt_hook(
+    item: Dict[str, Any],
+    stdin_payload: Dict[str, Any],
+    prompt_eval_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    tmpl = str(item.get("prompt") or "").strip()
+    if not tmpl:
+        return {"type": "prompt", "returncode": 0, "stdout": "", "stderr": ""}
+    full_prompt = (
+        f"{tmpl}\n\n"
+        f"Hook payload:\n{json.dumps(stdin_payload, ensure_ascii=False)[:2500]}\n\n"
+        'Respond ONLY with JSON: {"ok": true|false, "reason": "..."}'
+    )
+    try:
+        if prompt_eval_fn is not None:
+            raw = str(prompt_eval_fn(full_prompt) or "")
+        else:
+            from .agent_loop import call_model_step
+            from .settings import get_settings
+            s = get_settings()
+            prov = str(item.get("provider") or s.config.get("default_provider", "openrouter"))
+            mod = str(item.get("model") or s.config.get("default_model", ""))
+            api_key = s.get_api_key(prov)
+            raw, _, _ = call_model_step(prov, mod, [{"role": "user", "content": full_prompt}], api_key=api_key)
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if m:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                return {"type": "prompt", "returncode": 2, "stdout": "", "stderr": str(parsed.get("reason") or "Blocked by prompt hook.")}
+            return {"type": "prompt", "returncode": 0, "stdout": str(parsed.get("reason") or ""), "stderr": ""}
+        return {"type": "prompt", "returncode": 0, "stdout": raw[-500:], "stderr": ""}
+    except Exception as exc:
+        return {"type": "prompt", "returncode": -1, "stdout": "", "stderr": str(exc)}
+
+
+def _execute_hook_entry(
+    item: Dict[str, Any],
+    workdir: str,
+    env_extra: Dict[str, str],
+    payload: Dict[str, Any],
+    timeout: int = 15,
+    prompt_eval_fn: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    htype = str(item.get("type") or ("http" if item.get("url") else ("prompt" if item.get("prompt") else "command"))).strip().lower()
+    if htype == "http":
+        return _run_http_hook(item, payload, timeout=timeout)
+    if htype == "prompt":
+        return _run_prompt_hook(item, payload, prompt_eval_fn=prompt_eval_fn)
+    cmd = str(item.get("command", "")).strip()
+    if not cmd:
+        return None
+    return _run_hook_subprocess(cmd, workdir, env_extra, payload, timeout=timeout)
+
+
 def run_pre_tool_hooks(
     workdir: str,
     tool_name: str,
@@ -265,10 +380,11 @@ def run_pre_tool_hooks(
     for item in hooks:
         if not isinstance(item, dict):
             continue
-        cmd = str(item.get("command", "")).strip()
-        if not cmd or not _hook_matches(str(item.get("matcher", "*")), tl):
+        if not _hook_matches(str(item.get("matcher", "*")), tl):
             continue
-        res = _run_hook_subprocess(cmd, workdir, env_extra, payload, timeout=timeout)
+        res = _execute_hook_entry(item, workdir, env_extra, payload, timeout=timeout)
+        if res is None:
+            continue
         results.append(res)
         if res["returncode"] == 2:
             msg = (res.get("stderr") or res.get("stdout") or f"Tool '{tl}' blocked by PreToolUse hook.").strip()
@@ -299,10 +415,11 @@ def run_post_tool_hooks(
     for item in hooks:
         if not isinstance(item, dict):
             continue
-        cmd = str(item.get("command", "")).strip()
-        if not cmd or not _hook_matches(str(item.get("matcher", "*")), tl):
+        if not _hook_matches(str(item.get("matcher", "*")), tl):
             continue
-        results.append(_run_hook_subprocess(cmd, workdir, env_extra, payload, timeout=timeout))
+        res = _execute_hook_entry(item, workdir, env_extra, payload, timeout=timeout)
+        if res is not None:
+            results.append(res)
     return results
 
 
@@ -315,16 +432,15 @@ def run_session_start_hooks(workdir: str, timeout: int = 15) -> str:
     for item in hooks:
         if not isinstance(item, dict):
             continue
-        cmd = str(item.get("command", "")).strip()
-        if not cmd:
-            continue
-        res = _run_hook_subprocess(
-            cmd,
+        res = _execute_hook_entry(
+            item,
             workdir,
             {"CMDAI_HOOK_EVENT": "SessionStart"},
             {"event": "SessionStart", "workdir": workdir},
             timeout=timeout,
         )
+        if res is None:
+            continue
         out_txt = str(res.get("stdout") or "").strip()
         if out_txt:
             outputs.append(out_txt)
@@ -342,21 +458,138 @@ def run_stop_hooks(workdir: str, summary: str = "", timeout: int = 15) -> Dict[s
     for item in hooks:
         if not isinstance(item, dict):
             continue
-        cmd = str(item.get("command", "")).strip()
-        if not cmd:
-            continue
-        res = _run_hook_subprocess(
-            cmd,
+        res = _execute_hook_entry(
+            item,
             workdir,
             {"CMDAI_HOOK_EVENT": "Stop"},
             {"event": "Stop", "workdir": workdir, "summary": summary[:1000]},
             timeout=timeout,
         )
+        if res is None:
+            continue
         results.append(res)
         if res["returncode"] == 2:
             msg = (res.get("stderr") or res.get("stdout") or "Stop hook requested verification before finishing.").strip()
             return {"blocked": True, "reason": msg, "results": results}
     return {"blocked": False, "reason": "", "results": results}
+
+
+def run_user_prompt_hooks(
+    workdir: str,
+    prompt: str,
+    timeout: int = 15,
+    prompt_eval_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run `UserPromptSubmit` hooks; exit code 2 blocks submission, stdout injects context."""
+    hooks = load_hooks(workdir).get("UserPromptSubmit", [])
+    if not hooks or not isinstance(hooks, list):
+        return {"blocked": False, "reason": "", "context": "", "results": []}
+    results: List[Dict[str, Any]] = []
+    ctx_parts: List[str] = []
+    payload = {"event": "UserPromptSubmit", "workdir": workdir, "prompt": str(prompt or "")[:4000]}
+    for item in hooks:
+        if not isinstance(item, dict):
+            continue
+        res = _execute_hook_entry(
+            item,
+            workdir,
+            {"CMDAI_HOOK_EVENT": "UserPromptSubmit"},
+            payload,
+            timeout=timeout,
+            prompt_eval_fn=prompt_eval_fn,
+        )
+        if res is None:
+            continue
+        results.append(res)
+        if res["returncode"] == 2:
+            msg = (res.get("stderr") or res.get("stdout") or "Prompt blocked by UserPromptSubmit hook.").strip()
+            return {"blocked": True, "reason": msg, "context": "", "results": results}
+        out_txt = str(res.get("stdout") or "").strip()
+        if out_txt:
+            ctx_parts.append(out_txt)
+    return {"blocked": False, "reason": "", "context": "\n\n".join(ctx_parts)[:2000], "results": results}
+
+
+def run_pre_compact_hooks(workdir: str, message_count: int = 0, timeout: int = 15) -> str:
+    """Run `PreCompact` hooks before `/summarize` compaction."""
+    hooks = load_hooks(workdir).get("PreCompact", [])
+    if not hooks or not isinstance(hooks, list):
+        return ""
+    outputs: List[str] = []
+    payload = {"event": "PreCompact", "workdir": workdir, "message_count": int(message_count)}
+    for item in hooks:
+        if not isinstance(item, dict):
+            continue
+        res = _execute_hook_entry(item, workdir, {"CMDAI_HOOK_EVENT": "PreCompact"}, payload, timeout=timeout)
+        if res and str(res.get("stdout") or "").strip():
+            outputs.append(str(res["stdout"]).strip())
+    return "\n\n".join(outputs)[:2000]
+
+
+def run_subagent_hooks(
+    workdir: str,
+    event_name: str,
+    role: str,
+    goal: str = "",
+    success: bool = True,
+    timeout: int = 15,
+) -> List[Dict[str, Any]]:
+    """Run `SubagentStart` or `SubagentStop` hooks matching the subagent role."""
+    ev = event_name if event_name in ("SubagentStart", "SubagentStop") else "SubagentStart"
+    hooks = load_hooks(workdir).get(ev, [])
+    if not hooks or not isinstance(hooks, list):
+        return []
+    results: List[Dict[str, Any]] = []
+    payload = {"event": ev, "workdir": workdir, "role": role, "goal": goal[:1000], "success": bool(success)}
+    for item in hooks:
+        if not isinstance(item, dict) or not _hook_matches(str(item.get("matcher", "*")), role):
+            continue
+        res = _execute_hook_entry(item, workdir, {"CMDAI_HOOK_EVENT": ev, "CMDAI_SUBAGENT_ROLE": role}, payload, timeout=timeout)
+        if res is not None:
+            results.append(res)
+    return results
+
+
+def run_permission_hooks(
+    workdir: str,
+    tool_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Run `PermissionRequest` hooks before asking user approval; exit code 2 denies."""
+    hooks = load_hooks(workdir).get("PermissionRequest", [])
+    if not hooks or not isinstance(hooks, list):
+        return {"blocked": False, "reason": "", "results": []}
+    tl = (tool_name or "").strip().lower()
+    payload = {"event": "PermissionRequest", "workdir": workdir, "tool": tl, "args": args or {}}
+    results: List[Dict[str, Any]] = []
+    for item in hooks:
+        if not isinstance(item, dict) or not _hook_matches(str(item.get("matcher", "*")), tl):
+            continue
+        res = _execute_hook_entry(item, workdir, {"CMDAI_HOOK_EVENT": "PermissionRequest", "CMDAI_TOOL_NAME": tl}, payload, timeout=timeout)
+        if res is None:
+            continue
+        results.append(res)
+        if res["returncode"] == 2:
+            msg = (res.get("stderr") or res.get("stdout") or f"Permission for '{tl}' denied by hook.").strip()
+            return {"blocked": True, "reason": msg, "results": results}
+    return {"blocked": False, "reason": "", "results": results}
+
+
+def run_notification_hooks(workdir: str, title: str, message: str = "", level: str = "info", timeout: int = 10) -> List[Dict[str, Any]]:
+    """Run `Notification` hooks."""
+    hooks = load_hooks(workdir).get("Notification", [])
+    if not hooks or not isinstance(hooks, list):
+        return []
+    results: List[Dict[str, Any]] = []
+    payload = {"event": "Notification", "workdir": workdir, "title": title, "message": message[:1000], "level": level}
+    for item in hooks:
+        if not isinstance(item, dict):
+            continue
+        res = _execute_hook_entry(item, workdir, {"CMDAI_HOOK_EVENT": "Notification"}, payload, timeout=timeout)
+        if res is not None:
+            results.append(res)
+    return results
 
 
 def build_ai_extension_prompt(kind: str, description: str) -> str:

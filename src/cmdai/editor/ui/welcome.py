@@ -21,7 +21,7 @@ class EmptyEditorWelcome(Vertical):
         width: 100%;
         height: 1fr;
         align: center middle;
-        background: #090d13;
+        background: #000000;
         padding: 1 2;
     }
     EmptyEditorWelcome.hidden {
@@ -32,14 +32,8 @@ class EmptyEditorWelcome(Vertical):
         width: 100%;
         color: #ffffff;
         text-align: center;
-        margin-bottom: 1;
         overflow-x: hidden;
         overflow-y: hidden;
-    }
-    #welcome-subtext {
-        width: 100%;
-        color: #8b949e;
-        text-align: center;
     }
 """
 
@@ -48,15 +42,11 @@ class EmptyEditorWelcome(Vertical):
             super().__init__()
             self.action_id = action_id
 
-    GRADIENT = ["#1f6feb", "#3d8bfd", "#58a6ff", "#79b8ff", "#a5d6ff", "#e6edf3"]
+    GRADIENT = ["#ffffff"]
 
     def compose(self):
 
         yield Static("", id="welcome-ascii")
-        yield Static(
-            Text.from_markup("[dim #c9d1d9]Advanced terminal code editor[/]"),
-            id="welcome-subtext",
-        )
 
     def on_mount(self) -> None:
         self.call_after_refresh(self._refresh_logo)

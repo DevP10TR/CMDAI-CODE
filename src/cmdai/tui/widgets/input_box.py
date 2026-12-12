@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -462,7 +463,10 @@ class AutoExpandingInput(TextArea):
         total_lines = 0
         for line in self.text.split("\n"):
             total_lines += max(1, (len(line) // max(1, width - 4)) + 1)
-        self.styles.height = max(3, min(8, total_lines + 2))
+        want_h = max(3, min(8, total_lines + 2))
+        if getattr(self, "_last_auto_h", None) != want_h:
+            self._last_auto_h = want_h
+            self.styles.height = want_h
 
 
 class HintRow(Static):
@@ -531,7 +535,7 @@ class ApprovalBar(Horizontal):
     .approval-btn {
         width: auto;
         margin-left: 1;
-        min-width: 0;
+        min-width: 9;
         height: 1;
         border: none !important;
         padding: 0 1;
@@ -601,13 +605,13 @@ class ApprovalBar(Horizontal):
         inspect_hint = f"({stats_str} · click to inspect)" if stats_str else "(click to inspect)"
 
         if action == "command":
-            cmd = details.get("cmd") or target
+            cmd = escape(str(details.get("cmd") or target))
             t = f"[b #58a6ff]● RUN:[/] [bold white]{cmd}[/] [dim #8b949e](run command)[/]"
         elif action == "write":
-            disp_target = f"{file_count} files" if file_count > 1 else target
+            disp_target = escape(str(f"{file_count} files" if file_count > 1 else target))
             t = f"[b #3fb950]● CREATE:[/] [bold white]{disp_target}[/] [dim]{inspect_hint}[/dim]"
         else:
-            disp_target = f"{file_count} files" if file_count > 1 else target
+            disp_target = escape(str(f"{file_count} files" if file_count > 1 else target))
             t = f"[b #d29922]● EDIT:[/] [bold white]{disp_target}[/] [dim]{inspect_hint}[/dim]"
 
         self.label_widget.update(t)
@@ -664,6 +668,9 @@ class QueueBar(Horizontal):
         padding: 0;
         color: #e6edf3;
     }
+    #queue-info:hover {
+        color: #ffffff;
+    }
     #queue-actions {
         width: auto;
         height: 1;
@@ -672,7 +679,7 @@ class QueueBar(Horizontal):
     .queue-btn {
         width: auto;
         margin-left: 1;
-        min-width: 0;
+        min-width: 9;
         height: 1;
         border: none !important;
         padding: 0 1;
@@ -680,25 +687,28 @@ class QueueBar(Horizontal):
         text-style: bold;
     }
     #queue-btn-send {
-        background: #238636;
-        color: #ffffff;
+        background: #1b3826;
+        color: #7ee787;
     }
     #queue-btn-send:hover {
-        background: #2ea043;
-    }
-    #queue-btn-edit {
-        background: #21262d;
-        color: #e6edf3;
-    }
-    #queue-btn-edit:hover {
-        background: #30363d;
-    }
-    #queue-btn-remove {
-        background: #b62324;
+        background: #234730;
         color: #ffffff;
     }
+    #queue-btn-edit {
+        background: #1c2430;
+        color: #79c0ff;
+    }
+    #queue-btn-edit:hover {
+        background: #253449;
+        color: #ffffff;
+    }
+    #queue-btn-remove {
+        background: #3a1d20;
+        color: #f85149;
+    }
     #queue-btn-remove:hover {
-        background: #da3633;
+        background: #4d2529;
+        color: #ffffff;
     }
     """
 
@@ -728,17 +738,25 @@ class QueueBar(Horizontal):
         from rich.markup import escape as _escape_markup
 
         first_line = " ".join(str(items[0] or "").split())
-        if len(first_line) > 58:
-            first_line = first_line[:55] + "..."
+        if len(first_line) > 46:
+            first_line = first_line[:43] + "..."
         cnt = len(items)
         escaped = _escape_markup(first_line)
         if cnt == 1:
-            self.label_widget.update(f"[b #58a6ff]● QUEUE:[/] [bold white]{escaped}[/]")
+            self.label_widget.update(
+                f"[b #58a6ff]● QUEUE:[/] [bold white]{escaped}[/] "
+                f"[dim](waiting for turn · click to edit)[/]"
+            )
         else:
             self.label_widget.update(
-                f"[b #58a6ff]● QUEUE ({cnt}):[/] [bold white]{escaped}[/] [dim](+{cnt - 1} more)[/]"
+                f"[b #58a6ff]● QUEUE ({cnt}):[/] [bold white]{escaped}[/] "
+                f"[dim](+{cnt - 1} more · click to edit)[/]"
             )
         self.styles.display = "block"
+
+    @on(events.Click, "#queue-info")
+    def on_info_click(self) -> None:
+        self.post_message(self.ActionSelected("edit"))
 
     @on(events.Click, "#queue-btn-send")
     def on_send_click(self) -> None:

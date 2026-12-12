@@ -10,6 +10,8 @@ import os
 import subprocess
 from typing import Dict, List, Optional, Tuple
 
+from .path_utils import normalize_separators
+
 GLOBAL_DOT_EXCLUSIONS = {
     ".virtualbox",
     ".antigravity",
@@ -189,7 +191,7 @@ def resolve_diff_target_file(
     3. First modified file in safe project git status (if workdir is a safe project)
     """
     abs_work = os.path.abspath(workdir or ".")
-    clean_arg = (arg or "").strip().strip('"').strip("'")
+    clean_arg = normalize_separators((arg or "").strip().strip('"').strip("'"))
 
     if clean_arg:
         cand = clean_arg if os.path.isabs(clean_arg) else os.path.join(abs_work, clean_arg)
@@ -205,7 +207,8 @@ def resolve_diff_target_file(
         for rf in reversed(recent_files):
             if not rf:
                 continue
-            cand = rf if os.path.isabs(rf) else os.path.join(abs_work, rf)
+            clean_rf = normalize_separators(rf)
+            cand = clean_rf if os.path.isabs(clean_rf) else os.path.join(abs_work, clean_rf)
             cand = os.path.abspath(cand)
             if os.path.isfile(cand) and not is_ignored_user_dotfile(os.path.basename(cand)):
                 return cand

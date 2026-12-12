@@ -14,6 +14,7 @@ class SubagentTask:
     notes: List[str] = field(default_factory=list)
     events: List[Dict[str, Any]] = field(default_factory=list)
     abort_requested: bool = False
+    team_board: Any = None
 
 @dataclass
 class SubagentProgress:

@@ -62,9 +62,8 @@ class EditorTabItem(Horizontal):
 class EditorTabsBar(Horizontal):
 
     DEFAULT_CSS = """EditorTabsBar {
-        height: 2;
-        background: #0d1117;
-        border-bottom: solid #21262d;
+        height: 1;
+        background: #000000;
         overflow-x: auto;
         scrollbar-size-horizontal: 0;
         padding: 0 1;
@@ -76,22 +75,23 @@ class EditorTabsBar(Horizontal):
     .editor-tab-item {
         width: auto;
         height: 1;
-        background: #161b22;
+        background: transparent;
         color: #8b949e;
-        border-right: solid #21262d;
+        border-right: none;
         padding: 0;
     }
 
     .editor-tab-item.active {
-        background: #21262d;
-        color: #f0f6fc;
+        background: #161b22;
+        color: #ffffff;
     }
     .editor-tab-item.active .tab-select-btn {
-        color: #f0f6fc;
+        color: #ffffff;
         text-style: bold;
     }
     .editor-tab-item:hover {
-        background: #21262d;
+        background: transparent;
+        color: #c9d1d9;
     }
 """
 

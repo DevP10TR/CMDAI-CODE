@@ -27,6 +27,7 @@ from textual.widgets import Input, Static
 
 from ..core.search import (
     FileHits, Options, SearchError, find_files_by_name, find_in_project)
+from ..icons.registry import icons
 from .clickable import MouseActivatable
 
 WYNIKI_MAX_PLIKI = 8
@@ -61,26 +62,30 @@ class QuickResult(MouseActivatable, Static):
        na zrzucie). Teraz: ciemne tlo + jasnoniebieski akcent po
        lewej, jak w VS Code. */
     QuickResult.-zaznaczony {
-        background: #1f3b57;
+        background: #253449;
         color: #ffffff;
         border-left: solid #58a6ff;
     }
     """
 
     class Clicked(Message):
-        def __init__(self, path: str, row: int, col: int) -> None:
+        def __init__(self, path: str, row: int, col: int,
+                     is_content: bool = False) -> None:
             super().__init__()
             self.path = path
             self.row = row
             self.col = col
+            self.is_content = is_content
 
     def __init__(self, path: str, row: int, col: int, label: Text,
-                 hint: str = "", parent_ref=None, **kwargs):
+                 hint: str = "", parent_ref=None, is_content: bool = False,
+                 **kwargs):
         super().__init__(label, **kwargs)
         self.path = path
         self.row = row
         self.col = col
         self.hint = hint
+        self.is_content = is_content
         self.tooltip = hint or path
         # The dropdown lives on the `Screen`, NOT inside `QuickOpen`,
         # so a `Clicked` message posted from here bubbles to the screen
@@ -95,9 +100,11 @@ class QuickResult(MouseActivatable, Static):
 
     def on_activate(self) -> None:
         if self.parent_ref is not None:
-            self.parent_ref.otworz(self.path, self.row, self.col)
+            self.parent_ref.otworz(self.path, self.row, self.col,
+                                   self.is_content)
             return
-        self.post_message(self.Clicked(self.path, self.row, self.col))
+        self.post_message(self.Clicked(self.path, self.row, self.col,
+                                       self.is_content))
 
 
 class QuickResults(VerticalScroll):
@@ -145,7 +152,7 @@ class QuickResults(VerticalScroll):
         height: auto;
         max-height: 16;
         background: #0d1117;
-        border: round #30363d;
+        border: round #21262d;
     }
     /* Klasa, nie `id`. `Widget.remove()` jest ODROZONE - widget znika
        dopiero po refresh - wiec `remove()` dziecka i natychmiastowy
@@ -262,7 +269,8 @@ class QuickResults(VerticalScroll):
             self.row = row
             self.col = col
 
-    def otworz(self, path: str, row: int, col: int) -> None:
+    def otworz(self, path: str, row: int, col: int,
+               is_content: bool = False) -> None:
         """Called by `QuickResult.on_activate`.
 
         A direct method call all the way up, with NO messages on the
@@ -278,7 +286,7 @@ class QuickResults(VerticalScroll):
         chain is: QuickResult -> QuickResults -> QuickOpen -> App.
         """
         if self._owner is not None:
-            self._owner.otworz_plik(path, row, col)
+            self._owner.otworz_plik(path, row, col, is_content)
 
     def _set_owner(self, owner) -> None:
         self._owner = owner
@@ -337,11 +345,13 @@ class QuickOpen(Horizontal):
     """
 
     class Opened(Message):
-        def __init__(self, path: str, row: int, col: int) -> None:
+        def __init__(self, path: str, row: int, col: int,
+                     is_content: bool = False) -> None:
             super().__init__()
             self.path = path
             self.row = row
             self.col = col
+            self.is_content = is_content
 
     def __init__(self, root_dir: str = ".", **kwargs) -> None:
         super().__init__(**kwargs)
@@ -389,7 +399,8 @@ class QuickOpen(Horizontal):
         pozycje: List[QuickResult] = []
         wyniki = self._wyniki()
         for i, f in enumerate(self._pliki[:WYNIKI_MAX_PLIKI]):
-            nazwa = Text()
+            ikonka = icons.get_file_icon(f.path)
+            nazwa = Text.from_markup(ikonka) if ikonka else Text()
             nazwa.append(os.path.basename(f.name), style="bold " + KOLOR_PLIK)
             katalog = os.path.dirname(f.name)
             if katalog:
@@ -416,7 +427,8 @@ class QuickOpen(Horizontal):
                 sciezka = os.path.relpath(plik.path, self._root)
                 pozycje.append(QuickResult(plik.path, m.row, m.col, wiersz,
                                            f"{sciezka}:{m.row + 1}",
-                                           parent_ref=wyniki))
+                                           parent_ref=wyniki,
+                                           is_content=True))
         return pozycje
 
     def _wyniki(self) -> Optional[QuickResults]:
@@ -586,10 +598,11 @@ class QuickOpen(Horizontal):
         event.stop()
         self.otworz_plik(event.path, event.row, event.col)
 
-    def otworz_plik(self, path: str, row: int, col: int) -> None:
+    def otworz_plik(self, path: str, row: int, col: int,
+                    is_content: bool = False) -> None:
         """Emit `Opened` for the app. Called directly, see
         `QuickResults.otworz` for why no message is used here."""
-        self.post_message(self.Opened(path, row, col))
+        self.post_message(self.Opened(path, row, col, is_content))
 
     def _otworz_wybrany(self) -> None:
         wyniki = self._wyniki()
@@ -598,7 +611,8 @@ class QuickOpen(Horizontal):
         wynik = wyniki.wybrany
         if wynik is None:
             return
-        self.post_message(self.Opened(wynik.path, wynik.row, wynik.col))
+        self.post_message(self.Opened(wynik.path, wynik.row, wynik.col,
+                                      wynik.is_content))
 
     def move_selection(self, delta: int) -> None:
         wyniki = self._wyniki()

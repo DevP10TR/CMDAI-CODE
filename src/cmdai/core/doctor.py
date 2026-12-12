@@ -2,20 +2,12 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Any, List, Tuple
-
-
-def _line(icon: str, color: str, label: str, value: str) -> None:
-    print(f"  {color}{icon}\x1b[0m  {label:<22} {value}")
-
-
-def _section(title: str) -> None:
-    print(f"\n  \x1b[1;97m{title}\x1b[0m")
-    print(f"  \x1b[90m{'─' * 64}\x1b[0m")
+from typing import List, Tuple
 
 
 def run_doctor() -> int:
     import psutil
+    from .branding import get_hero_logo, get_plain_logo
     from .providers import PROVIDERS_CATALOG, load_custom_providers
     from .resource_limits import get_dynamic_context_limit
     from .settings import get_settings
@@ -33,15 +25,9 @@ def run_doctor() -> int:
     except Exception:
         pass
 
-    print("\n  \x1b[1;36m⌬  CMDAI CODE\x1b[0m \x1b[90m·\x1b[0m \x1b[1;97mSystem & Provider Doctor\x1b[0m")
-    print(f"  \x1b[90m{'━' * 64}\x1b[0m")
-
     # ── 1. System & Runtime ──────────────────────────────────────────────────
-    _section("System & Runtime")
-
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     py_ok = sys.version_info >= (3, 10)
-    _line("✔" if py_ok else "✖", "\x1b[32m" if py_ok else "\x1b[31m", "Python", f"{py_ver} \x1b[90m({sys.executable})\x1b[0m")
 
     git_ver = "Not installed"
     git_ok = False
@@ -50,27 +36,14 @@ def run_doctor() -> int:
         git_ok = True
     except Exception:
         pass
-    _line("✔" if git_ok else "✖", "\x1b[32m" if git_ok else "\x1b[31m", "Git", git_ver)
 
     vm = psutil.virtual_memory()
     total_ram_gb = vm.total / (1024**3)
     avail_ram_gb = vm.available / (1024**3)
     ram_ok = avail_ram_gb >= 2.0
-    _line(
-        "✔" if ram_ok else "!",
-        "\x1b[32m" if ram_ok else "\x1b[33m",
-        "System RAM",
-        f"{avail_ram_gb:.1f} GB free \x1b[90m/ {total_ram_gb:.1f} GB total\x1b[0m",
-    )
 
     vulkan_installed = bool(
         os.environ.get("VULKAN_SDK") or shutil.which("vulkan-1.dll") or os.path.exists(r"C:\VulkanSDK")
-    )
-    _line(
-        "✔" if vulkan_installed else "!",
-        "\x1b[32m" if vulkan_installed else "\x1b[33m",
-        "Vulkan SDK",
-        "Detected" if vulkan_installed else "\x1b[90mNot detected (CPU mode)\x1b[0m",
     )
 
     llama_ok = False
@@ -80,11 +53,8 @@ def run_doctor() -> int:
         llama_ver = getattr(llama_cpp, "__version__", "installed")
     except Exception:
         llama_ver = "Not installed"
-    _line("✔" if llama_ok else "!", "\x1b[32m" if llama_ok else "\x1b[33m", "llama-cpp-python", llama_ver)
 
     # ── 2. Active Configuration & Voice ──────────────────────────────────────
-    _section("Active Configuration")
-
     active_loader = str(cfg.get("active_loader", "cpu") or "cpu").upper()
     flash_attn = bool(cfg.get("flash_attn", True))
     kv_type = str(cfg.get("kv_cache_type", "auto") or "auto")
@@ -111,11 +81,6 @@ def run_doctor() -> int:
             eff_mod = p_mod_full or def_mod
     dyn_limit = get_dynamic_context_limit(eff_mod, eff_prov)
 
-    _line("·", "\x1b[36m", "Default Provider", def_prov)
-    _line("·", "\x1b[36m", "Default Model", f"{def_mod_disp} \x1b[90m(L_ctx: {dyn_limit:,} tokens)\x1b[0m")
-    _line("·", "\x1b[36m", "GGUF Runtime", f"loader={active_loader}  flash_attn={'ON' if flash_attn else 'OFF'}  kv={kv_type}")
-    _line("·", "\x1b[36m", "API Keyring", "ON (Windows Credential Manager)" if use_kr else "\x1b[90mOFF (config.json / env)\x1b[0m")
-
     vcfg = cfg.get("voice", {}) if isinstance(cfg.get("voice"), dict) else {}
     v_prov = str(vcfg.get("provider", "local") or "local")
     v_mod = str(vcfg.get("model", "small") or "small")
@@ -125,56 +90,107 @@ def run_doctor() -> int:
         v_ready, _ = is_voice_model_ready()
     except Exception:
         v_ready = False
-    _line(
-        "✔" if v_ready else "!",
-        "\x1b[32m" if v_ready else "\x1b[33m",
-        "Voice Dictation",
-        f"{v_prov}:{v_mod} ({v_lang}) — {'\x1b[32mReady\x1b[0m' if v_ready else '\x1b[33mNot installed / no key\x1b[0m'}",
-    )
 
     # ── 3. All API & Local Providers ─────────────────────────────────────────
     all_pids = list(PROVIDERS_CATALOG.keys())
-    _section(f"All Providers ({len(all_pids)})")
-
     ready_rows: List[Tuple[str, str]] = []
     unset_rows: List[Tuple[str, str]] = []
 
     for pid in all_pids:
         pinfo = PROVIDERS_CATALOG[pid]
         pname = str(getattr(pinfo, "name", pid) or pid)
-        if len(pname) > 26:
-            pname = pname[:23] + "..."
+        if len(pname) > 28:
+            pname = pname[:25] + "..."
         key_val = settings.get_api_key(pid)
         key_src = settings.get_api_key_source(pid)
-
         is_local_or_keyless = (
             pid in ("local_gguf", "localllmapi", "ollama", "lmstudio", "opencode")
             or not getattr(pinfo, "requires_key", True)
         )
         if is_local_or_keyless and not key_val:
-            ready_rows.append((pname, "\x1b[32mLocal / Keyless\x1b[0m"))
+            ready_rows.append((pname, "Local / Keyless"))
         elif key_val:
             masked = key_val[:4] + "..." + key_val[-3:] if len(key_val) > 8 else "***"
             src_tag = f", {key_src}" if key_src else ""
-            ready_rows.append((pname, f"\x1b[32mConfigured\x1b[0m \x1b[90m({masked}{src_tag})\x1b[0m"))
+            ready_rows.append((pname, f"Configured ({masked}{src_tag})"))
         else:
-            unset_rows.append((pname, "\x1b[90mNot set\x1b[0m"))
+            unset_rows.append((pname, "Not set"))
 
-    for pname, status in ready_rows:
-        print(f"  \x1b[32m●\x1b[0m  {pname:<28} {status}")
-    for pname, status in unset_rows:
-        print(f"  \x1b[90m○\x1b[0m  {pname:<28} {status}")
-
-    # ── 4. Workspace / Sessions Summary ──────────────────────────────────────
-    base_dir = getattr(settings, "base_dir", "") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    base_dir = getattr(settings, "base_dir", "") or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
     sessions_dir = os.path.join(base_dir, "app", "sessions")
     sess_count = 0
     if os.path.exists(sessions_dir):
         sess_count = sum(1 for f in os.listdir(sessions_dir) if f.endswith(".json"))
 
-    print(f"\n  \x1b[90m{'━' * 64}\x1b[0m")
-    print(
-        f"  \x1b[32m✔ Doctor complete.\x1b[0m  "
-        f"\x1b[90mReady providers: {len(ready_rows)}/{len(all_pids)} · Saved sessions: {sess_count}\x1b[0m\n"
-    )
+    # ── Render using the same Rich layout as `cmdai code help` ───────────────
+    logo = get_hero_logo()
+    plain_lines = get_plain_logo().splitlines()
+    width = max((len(l) for l in plain_lines), default=0)
+    tagline = "System & Provider Diagnostics"
+    pad = " " * max(0, (width - len(tagline)) // 2)
+
+    try:
+        from rich import box
+        from rich.console import Console
+        from rich.markup import escape as _esc
+        from rich.table import Table
+
+        console = Console(highlight=False)
+        for line in logo.splitlines():
+            console.print(line)
+        console.print(f"\n{pad}[bold white]{tagline}[/]\n", markup=True, highlight=False)
+
+        def _section(title: str, rows: List[Tuple[str, str, str]]) -> None:
+            tbl = Table(
+                title=f"[bold #58a6ff]{_esc(title)}[/]",
+                title_justify="left",
+                box=box.SIMPLE_HEAD,
+                show_header=False,
+                pad_edge=True,
+                padding=(0, 2),
+                expand=False,
+            )
+            tbl.add_column("Item", style="bold #e6edf3", no_wrap=True)
+            tbl.add_column("Value")
+            for icon, label, val in rows:
+                tbl.add_row(f"{icon}  {_esc(label)}", val)
+            console.print(tbl)
+
+        _section("System & Runtime", [
+            ("[#7ee787]✔[/]" if py_ok else "[#f85149]✖[/]", "Python", f"{_esc(py_ver)} [dim]({_esc(sys.executable)})[/]"),
+            ("[#7ee787]✔[/]" if git_ok else "[#f85149]✖[/]", "Git", _esc(git_ver)),
+            ("[#7ee787]✔[/]" if ram_ok else "[#d29922]![/]", "System RAM", f"{avail_ram_gb:.1f} GB free [dim]/ {total_ram_gb:.1f} GB total[/]"),
+            ("[#7ee787]✔[/]" if vulkan_installed else "[#d29922]![/]", "Vulkan SDK", "[#7ee787]Detected[/]" if vulkan_installed else "[dim]Not detected (CPU mode)[/]"),
+            ("[#7ee787]✔[/]" if llama_ok else "[#d29922]![/]", "llama-cpp-python", _esc(llama_ver)),
+        ])
+
+        _section("Active Configuration", [
+            ("[#58a6ff]·[/]", "Default Provider", _esc(def_prov)),
+            ("[#58a6ff]·[/]", "Default Model", f"{_esc(def_mod_disp)} [dim](L_ctx: {dyn_limit:,} tokens)[/]"),
+            ("[#58a6ff]·[/]", "GGUF Runtime", f"loader={_esc(active_loader)} · flash_attn={'ON' if flash_attn else 'OFF'} · kv={_esc(kv_type)}"),
+            ("[#58a6ff]·[/]", "API Keyring", "ON (Windows Credential Manager)" if use_kr else "[dim]OFF (config.json / env)[/]"),
+            ("[#7ee787]✔[/]" if v_ready else "[#d29922]![/]", "Voice Dictation", f"{_esc(v_prov)}:{_esc(v_mod)} ({_esc(v_lang)}) — " + ("[#7ee787]Ready[/]" if v_ready else "[#d29922]Not installed / no key[/]")),
+        ])
+
+        prov_rows: List[Tuple[str, str, str]] = []
+        for pname, status in ready_rows:
+            prov_rows.append(("[#7ee787]●[/]", pname, f"[#7ee787]{_esc(status)}[/]"))
+        for pname, status in unset_rows:
+            prov_rows.append(("[dim]○[/]", pname, f"[dim]{_esc(status)}[/]"))
+        _section(f"Providers ({len(all_pids)})", prov_rows)
+
+        console.print(
+            f"  [bold #7ee787]✔ Doctor complete[/]  [dim]·  Ready providers: {len(ready_rows)}/{len(all_pids)}  ·  Saved sessions: {sess_count}[/]\n",
+            markup=True,
+            highlight=False,
+        )
+    except Exception:
+        print(get_plain_logo())
+        print("\n" + tagline.center(width))
+        print(f"\n  Python: {py_ver} | Git: {git_ver} | RAM: {avail_ram_gb:.1f}/{total_ram_gb:.1f} GB")
+        print(f"  Provider: {def_prov} | Model: {def_mod_disp}")
+        print(f"  Ready providers: {len(ready_rows)}/{len(all_pids)} | Saved sessions: {sess_count}\n")
+
     return 0

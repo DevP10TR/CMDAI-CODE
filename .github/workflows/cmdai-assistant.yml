@@ -1,0 +1,52 @@
+name: CMDAI CODE Assistant
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CMDAI CODE
+        run: pip install -r requirements.txt
+      - name: Run Automated PR Review
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python cmdai.py code ci review --base origin/${{ github.base_ref }} --post --max-budget-usd 0.50
+
+  mention-assistant:
+    if: github.event_name == 'issue_comment' && contains(github.event.comment.body, '@cmdai')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CMDAI CODE
+        run: pip install -r requirements.txt
+      - name: Run @cmdai Task
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python cmdai.py code run --format json --max-turns 12 --max-budget-usd 1.00 "${{ github.event.comment.body }}"

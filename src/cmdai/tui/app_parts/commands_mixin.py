@@ -47,6 +47,7 @@ from ...core.sessions import SessionManager, transcript_from_messages
 from ...core.settings import get_settings
 from ...core.notifier import send_desktop_notification
 from ...core.exporter import export_session_to_html
+from ...core.path_utils import normalize_separators, to_posix
 from ...core.releases import is_newer as _is_newer
 from ...core.providers import TOOL_COMPLETE_PATTERNS, is_stream_tool_or_turn_complete
 from ..modals.actions import ActionMenuModal
@@ -127,6 +128,17 @@ class CommandsMixin:
             self._hide_hints()
             if self._dispatch_command(prompt):
                 return
+
+        try:
+            from ...core.custom_extensions import run_user_prompt_hooks
+            up_res = run_user_prompt_hooks(self.workdir, prompt)
+            if up_res.get("blocked"):
+                self._feedback(up_res.get("reason") or "Prompt blocked by UserPromptSubmit hook.", title="Hook", severity="warning")
+                return
+            if up_res.get("context"):
+                prompt = f"{prompt}\n\n[USER PROMPT HOOK CONTEXT]\n{up_res['context']}"
+        except Exception:
+            pass
 
         if self.is_generating:
             self._hide_hints()
@@ -257,6 +269,7 @@ class CommandsMixin:
             "/memory": self._cmd_memory,
             "/rules": self._cmd_rules,
             "/agents": self._cmd_rules,
+            "/loop": self._cmd_loop,
             "/loader": self._cmd_loader,
             "/exit": self._cmd_quit,
         }
@@ -271,6 +284,231 @@ class CommandsMixin:
             return True
         handler(arg)
         return True
+
+    def _ensure_loop_scheduler(self):
+        sched = getattr(self, "_loop_scheduler", None)
+        if sched is None:
+            from ...core.scheduler import LoopScheduler
+            sched = LoopScheduler(self.workdir)
+            self._loop_scheduler = sched
+        return sched
+
+    def _format_loop_countdown(self, seconds: float) -> str:
+        s = max(0, int(seconds))
+        if s >= 3600:
+            h, rem = divmod(s, 3600)
+            m = rem // 60
+            return f"{h}h {m}m"
+        if s >= 60:
+            m, sec = divmod(s, 60)
+            return f"{m}m {sec}s"
+        return f"{s}s"
+
+    def _refresh_loop_banner(self) -> None:
+        try:
+            banner = self.query_one("#loop-lock-banner", Static)
+        except Exception:
+            return
+        sched = self._ensure_loop_scheduler()
+        jobs = sched.list_jobs()
+        if not jobs or not getattr(self, "_loop_locked", False):
+            banner.styles.display = "none"
+            banner.remove_class("armed")
+            return
+        job = jobs[0]
+        now = time.time()
+        armed_at = float(getattr(self, "_loop_esc_armed_at", 0.0) or 0.0)
+        is_armed = armed_at > 0.0 and (time.monotonic() - armed_at) <= 2.5
+        if is_armed:
+            banner.add_class("armed")
+        else:
+            banner.remove_class("armed")
+            self._loop_esc_armed_at = 0.0
+
+        countdown = self._format_loop_countdown(job.next_run_at - now)
+        running_lbl = "running · " if (job.running or getattr(self, "is_generating", False)) else ""
+        if is_armed:
+            banner.update(
+                f"[bold #d29922]⟳ Loop (#{job.iteration}) · {running_lbl}next in {countdown} · Press Esc again to stop[/]"
+            )
+        else:
+            banner.update(
+                f"[#58a6ff]⟳[/] [#8b949e]Loop (#{job.iteration}) · {running_lbl}next in {countdown} · Esc ×2 to stop[/]"
+            )
+        banner.styles.display = "block"
+
+    def _start_loop_ui_lock(self) -> None:
+        if not getattr(self, "in_chat_mode", False):
+            self._switch_to_chat()
+        self._loop_locked = True
+        self._loop_esc_armed_at = 0.0
+        try:
+            inp = self.query_one("#prompt-input", AutoExpandingInput)
+            inp.disabled = True
+            inp.styles.display = "none"
+        except Exception:
+            pass
+        self._refresh_loop_banner()
+        if getattr(self, "_loop_tick_timer", None) is None:
+            try:
+                self._loop_tick_timer = self.set_interval(1.0, self._tick_loop_scheduler)
+            except Exception:
+                self._loop_tick_timer = None
+
+    def _stop_loop_ui_lock(self, cancel_generation: bool = True) -> int:
+        sched = self._ensure_loop_scheduler()
+        stopped = sched.stop_all(include_persistent=False)
+        if stopped == 0:
+            stopped = sched.stop_all(include_persistent=True)
+        self._loop_locked = False
+        self._loop_esc_armed_at = 0.0
+        if getattr(self, "_loop_tick_timer", None) is not None:
+            try:
+                self._loop_tick_timer.stop()
+            except Exception:
+                pass
+            self._loop_tick_timer = None
+        if cancel_generation and getattr(self, "is_generating", False):
+            self.abort_requested = True
+            self.is_generating = False
+            if getattr(self, "_current_assistant_card", None):
+                try:
+                    self._current_assistant_card.abort_requested = True
+                    self._current_assistant_card.abort()
+                except Exception:
+                    pass
+        try:
+            banner = self.query_one("#loop-lock-banner", Static)
+            banner.styles.display = "none"
+            banner.remove_class("armed")
+        except Exception:
+            pass
+        try:
+            inp = self.query_one("#prompt-input", AutoExpandingInput)
+            inp.disabled = False
+            inp.styles.display = "block"
+            self.set_focus(inp)
+        except Exception:
+            pass
+        self._update_meta_bars()
+        return stopped
+
+    def _tick_loop_scheduler(self) -> None:
+        if not getattr(self, "_loop_locked", False):
+            return
+        sched = self._ensure_loop_scheduler()
+        if not sched.has_active_loop():
+            self._stop_loop_ui_lock(cancel_generation=False)
+            return
+        if not getattr(self, "is_generating", False):
+            due = sched.poll_due_jobs()
+            if due:
+                job = due[0]
+                self._run_loop_iteration(job)
+        self._refresh_loop_banner()
+
+    def _run_loop_iteration(self, job: Any) -> None:
+        sched = self._ensure_loop_scheduler()
+        try:
+            self._dispatch_prompt_turn(job.prompt)
+        finally:
+            sched.mark_finished(job.job_id)
+
+    def _dispatch_prompt_turn(self, prompt: str) -> None:
+        """Launch a normal assistant turn without going through slash-command parsing."""
+        if not getattr(self, "in_chat_mode", False):
+            self._switch_to_chat()
+        now_ts = time.time()
+        now_str = time.strftime("%H:%M", time.localtime(now_ts))
+        try:
+            chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
+            self._turn_counter = int(getattr(self, "_turn_counter", 0) or 0) + 1
+            user_msg = UserMessageCard(prompt, turn_id=self._turn_counter, time_str=now_str, timestamp=now_ts)
+            chat_scroll.mount(user_msg)
+            chat_scroll.scroll_end(animate=False)
+        except Exception:
+            pass
+        self.messages.append({
+            "role": "user",
+            "content": prompt,
+            "turn_id": getattr(self, "_turn_counter", 0),
+            "time": now_str,
+            "timestamp": now_ts,
+        })
+        try:
+            self._record_user_turn(prompt, getattr(self, "_turn_counter", 0), time_str=now_str, timestamp=now_ts)
+            self._refresh_timeline_rail()
+        except Exception:
+            pass
+        if not getattr(self, "session_title", ""):
+            from ...core.sessions import clean_title_from_prompt
+            self.session_title = clean_title_from_prompt(prompt)
+        try:
+            self._save_current_session()
+            self._refresh_session_tabs()
+        except Exception:
+            pass
+        self.start_generation(prompt)
+
+    def _cmd_loop(self, arg: str = "") -> None:
+        raw = (arg or "").strip()
+        sched = self._ensure_loop_scheduler()
+        if not raw or raw.lower() in ("help", "?"):
+            self._feedback(
+                "Usage: /loop <interval|cron> <prompt> (e.g. /loop 5m check tests) · /loop list · /loop stop",
+                title="Loop",
+            )
+            return
+        low = raw.lower()
+        if low == "stop" or low.startswith("stop "):
+            jid = raw[4:].strip()
+            if jid:
+                ok = sched.remove_job(jid)
+                if not sched.has_active_loop():
+                    self._stop_loop_ui_lock(cancel_generation=False)
+                self._feedback(f"Stopped loop {jid}." if ok else f"Loop '{jid}' not found.", title="Loop")
+            else:
+                cnt = self._stop_loop_ui_lock(cancel_generation=True)
+                self._feedback(f"Stopped {cnt} loop(s)." if cnt else "No active loops.", title="Loop")
+            return
+        if low == "list":
+            jobs = sched.list_jobs()
+            if not jobs:
+                self._feedback("No active scheduled loops.", title="Loop")
+            else:
+                summary = " · ".join(f"{j.job_id} ({j.schedule_spec}): {j.prompt[:32]}" for j in jobs)
+                self._feedback(summary, title="Active Loops", timeout=5.0)
+            return
+
+        parts = raw.split()
+        spec = ""
+        prompt_text = ""
+        if len(parts) >= 6 and all(p for p in parts[:5]):
+            from ...core.scheduler import is_valid_cron
+            cand_cron = " ".join(parts[:5])
+            if is_valid_cron(cand_cron):
+                spec = cand_cron
+                prompt_text = " ".join(parts[5:]).strip()
+        if not spec and parts[0].lower() == "in" and len(parts) >= 3:
+            spec = f"in {parts[1]}"
+            prompt_text = " ".join(parts[2:]).strip()
+        if not spec and len(parts) >= 2:
+            spec = parts[0]
+            prompt_text = " ".join(parts[1:]).strip()
+
+        if not spec or not prompt_text:
+            self._feedback("Usage: /loop <interval> <prompt> (e.g. /loop 5m run pytest)", title="Loop", severity="warning")
+            return
+
+        try:
+            job = sched.add_job(spec, prompt_text, persistent=False, run_immediately=True)
+        except Exception as exc:
+            self._feedback(str(exc), title="Loop Error", severity="error")
+            return
+
+        self._start_loop_ui_lock()
+        self._feedback(f"Loop started ({job.schedule_spec}). Press Esc twice to stop.", title="Loop")
+        self._tick_loop_scheduler()
 
     def _cmd_custom(self, arg: str = "") -> None:
         from ..modals.custom_commands import CustomCommandsModal
@@ -1316,23 +1554,38 @@ class CommandsMixin:
                     except Exception:
                         pass
 
-                try:
-                    reverted = self._revert_files(from_turn=int(turn_id))
-                except Exception as exc:
-                    reverted = []
-                    try:
-                        self.notify(
-                            f"Files could not be reverted: {exc}",
-                            severity="warning",
-                            timeout=4.0,
-                        )
-                    except Exception:
-                        pass
                 self._delete_turn(int(turn_id), keep_user=False, notify=False)
                 if user_prompt:
                     self._restore_prompt_to_input(user_prompt)
-                files_info = f" ({len(reverted)} file(s))" if reverted else ""
-                self.notify(f"Reverted turn {turn_id}{files_info} — prompt restored to input.", timeout=2.5)
+                self.notify(f"Reverted turn {turn_id} — restoring files…", timeout=2.0)
+
+                def _bg_revert() -> None:
+                    err_msg = ""
+                    reverted_list: List[str] = []
+                    try:
+                        reverted_list = self._revert_files(from_turn=int(turn_id))
+                    except Exception as exc:
+                        err_msg = str(exc)
+
+                    def _done() -> None:
+                        if err_msg:
+                            self.notify(
+                                f"Files could not be reverted: {err_msg}",
+                                severity="warning",
+                                timeout=4.0,
+                            )
+                        elif reverted_list:
+                            self.notify(
+                                f"Reverted {len(reverted_list)} file(s) from turn {turn_id}.",
+                                timeout=2.5,
+                            )
+
+                    try:
+                        self.call_from_thread(_done)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_bg_revert, daemon=True).start()
             else:
                 self._delete_turn(int(turn_id), keep_user=False)
 
@@ -1785,7 +2038,7 @@ class CommandsMixin:
 
     def _spawn_terminal_window(self, script_path: str, title: str, *args: str) -> None:
         import subprocess
-        clean_args = [os.path.normpath(str(a)).rstrip("\\") for a in args if str(a).strip()]
+        clean_args = [normalize_separators(str(a)).rstrip(os.sep) for a in args if str(a).strip()]
         flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
         src_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         env = os.environ.copy()
@@ -2285,7 +2538,7 @@ class CommandsMixin:
 
 
     def _cmd_export(self, arg: str = "") -> None:
-        target_path = arg.strip() if arg else ""
+        target_path = normalize_separators(arg.strip()) if arg else ""
         if not target_path:
             exports_dir = os.path.join(self.workdir, "exports")
             os.makedirs(exports_dir, exist_ok=True)
@@ -2314,7 +2567,7 @@ class CommandsMixin:
 
 
     def _cmd_add(self, arg: str = "") -> None:
-        arg = (arg or "").strip()
+        arg = normalize_separators((arg or "").strip())
         if arg and os.path.isfile(os.path.join(self.workdir, arg)):
             self._add_file_to_context(arg)
         else:
@@ -2334,6 +2587,7 @@ class CommandsMixin:
 
 
     def _add_file_to_context(self, rel_path: str) -> None:
+        rel_path = normalize_separators(rel_path)
         full_p = os.path.join(self.workdir, rel_path) if not os.path.isabs(rel_path) else rel_path
         if not os.path.exists(full_p):
             self._feedback(f"[#f85149]File not found:[/] {rel_path}")
@@ -2342,7 +2596,7 @@ class CommandsMixin:
         try:
             with open(full_p, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
-            clean_rel = os.path.relpath(full_p, self.workdir).replace("\\", "/")
+            clean_rel = to_posix(os.path.relpath(full_p, self.workdir))
             self.pinned_files[clean_rel] = content
             lines = len(content.splitlines())
             self._feedback(f"[b #3fb950]+ Pinned to context:[/] [b white]{clean_rel}[/] [dim]({lines} lines)[/dim]")
@@ -2351,7 +2605,7 @@ class CommandsMixin:
 
 
     def _cmd_drop(self, arg: str = "") -> None:
-        arg = (arg or "").strip()
+        arg = to_posix((arg or "").strip())
 
         if not self.pinned_files:
             self._feedback("[dim]No files currently pinned in context.[/dim]")
@@ -2381,6 +2635,7 @@ class CommandsMixin:
         if (target.startswith('"') and target.endswith('"')) or (target.startswith("'") and target.endswith("'")):
             target = target[1:-1].strip()
 
+        target = normalize_separators(target)
         target = os.path.expanduser(target)
         target = os.path.expandvars(target)
 
@@ -2546,30 +2801,63 @@ class CommandsMixin:
         (no tool runs) is also the one that keeps the turn moving.
         """
         evt = threading.Event()
+        mounted_evt = threading.Event()
         res = [""]
+        modal_ref: List[Any] = [None]
         failures: List[str] = []
 
-        def _on_modal_dismiss(val: str) -> None:
+        def _on_modal_dismiss(val: Any) -> None:
             res[0] = "" if val is None else str(val)
             evt.set()
 
         def _open_modal() -> None:
             try:
-                self.push_screen(AskModal(question, options=options), _on_modal_dismiss)
+                modal = AskModal(question, options=options)
+                modal_ref[0] = modal
+                self.push_screen(modal, _on_modal_dismiss)
             except Exception as exc:
                 # Without this the exception surfaces on the Textual side and
                 # this thread waits for an event nobody will ever set.
                 failures.append(f"could not open the prompt: {exc}")
                 evt.set()
+            finally:
+                mounted_evt.set()
 
         try:
             self.call_from_thread(_open_modal)
         except Exception as exc:
             failures.append(f"could not reach the UI thread: {exc}")
+            mounted_evt.set()
             evt.set()
 
-        if not evt.wait(timeout=self.ASK_TIMEOUT):
-            failures.append(f"no answer within {self.ASK_TIMEOUT:.0f}s")
+        if not mounted_evt.wait(timeout=10.0):
+            failures.append("confirmation prompt did not mount within 10s")
+        elif not failures:
+            # Wait indefinitely while AskModal is open so the agent never runs
+            # ahead before the user approves/declines; only exit early on abort
+            # or if the modal was unexpectedly removed from screen_stack.
+            while not evt.wait(timeout=0.25):
+                if getattr(self, "abort_requested", False):
+                    def _dismiss_on_abort() -> None:
+                        try:
+                            m = modal_ref[0]
+                            if m is not None and m in getattr(self, "screen_stack", []):
+                                m.dismiss("")
+                        except Exception:
+                            pass
+                    try:
+                        self.call_from_thread(_dismiss_on_abort)
+                    except Exception:
+                        pass
+                    break
+                m = modal_ref[0]
+                if m is not None:
+                    try:
+                        stack = list(getattr(self, "screen_stack", []) or [])
+                        if m not in stack:
+                            break
+                    except Exception:
+                        pass
 
         if failures:
             detail = "; ".join(failures)

@@ -371,6 +371,10 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         # prints tool output as if the user had typed it.
         self._transcript: List[Dict[str, Any]] = []
         self._last_escape_time: float = 0.0
+        self._loop_scheduler: Any = None
+        self._loop_tick_timer: Any = None
+        self._loop_esc_armed_at: float = 0.0
+        self._loop_locked: bool = False
 
         self.current_provider: str = self.settings.config.get("default_provider", "openrouter")
         if self.current_provider in ("opencode_local", "local_opencode"):
@@ -522,6 +526,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                     yield ApprovalBar(id="approval-bar")
                     yield QueueBar(id="queue-bar")
                     yield VerticalScroll(id="cmd-hints")
+                    yield Static("", id="loop-lock-banner")
                     yield AutoExpandingInput(id="prompt-input")
                     with Horizontal(id="input-meta-bar"):
                         yield Static("", id="input-meta-left", classes="meta-clickable")
@@ -726,52 +731,154 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         except Exception:
             pass
 
-    def _drain_prompt_queue(self, expected_sid: Optional[str] = None) -> None:
+    @staticmethod
+    def _is_command_prompt(prompt: str) -> bool:
+        text = str(prompt or "").lstrip()
+        return text.startswith(("!", "$ ", "/cmd ", "/run ", "/"))
+
+    def _queue_worker_sid(self) -> str:
+        """Session id the queue should use; the active worker's if known."""
+        sid = str(getattr(self, "current_session_id", "") or "")
+        active = getattr(self, "_active_generation_data", None)
+        if isinstance(active, dict) and active:
+            if sid in active:
+                return sid
+            if len(active) == 1:
+                return str(next(iter(active)))
+        return sid
+
+    def _drain_prompt_queue(self, expected_sid: Optional[str] = None) -> bool:
+        """Start the first queued prompt.
+
+        The post-turn edit approval does NOT block the queue: the user keeps
+        Approve/Remove on screen, while the queued prompt starts like a
+        manually typed message. A tool call waiting for approval, a running
+        generation and compaction do block it.
+        """
         curr_sid = str(getattr(self, "current_session_id", "") or "")
         if expected_sid is not None and str(expected_sid) != curr_sid:
-            return
+            return False
         if self.is_generating:
-            return
-        if getattr(self, "_post_turn_approval_active", False) or getattr(self, "_pending_approval_evt", None) is not None:
-            return
+            return False
+        if getattr(self, "_compacting", False):
+            return False
+        if getattr(self, "_pending_approval_evt", None) is not None:
+            return False
         q = self._get_prompt_queue(curr_sid)
         if not q:
             self._refresh_queue_bar()
-            return
+            return False
         next_prompt = q.pop(0)
         self._refresh_queue_bar()
         self._handle_submit(next_prompt, from_hero=False)
+        started = self.is_generating
+        if not started and not self._is_command_prompt(next_prompt):
+            # A hook/compaction race stopped the submit; never lose the prompt.
+            if next_prompt not in q:
+                q.insert(0, next_prompt)
+            self._refresh_queue_bar()
+            self._feedback(
+                "Queued prompt did not start; it stays in the queue.",
+                title="Queue",
+                severity="warning",
+            )
+            return False
+        return True
+
+    def _send_queued_now(self) -> None:
+        sid = str(getattr(self, "current_session_id", "") or "")
+        if not self._get_prompt_queue(sid):
+            return
+        if getattr(self, "_pending_approval_evt", None) is not None:
+            self.notify(
+                "A tool call is waiting for Approve/Remove; the prompt stays queued.",
+                title="Queue",
+                severity="warning",
+            )
+            return
+        if getattr(self, "_compacting", False):
+            self.notify(
+                "Summarizing is in progress; the prompt will be sent afterwards.",
+                title="Queue",
+                severity="warning",
+            )
+            return
+        if self.is_generating:
+            worker_sid = self._queue_worker_sid() or sid
+            self._queue_send_now_sid = worker_sid
+            self.notify("Stopping the current turn…", title="Queue", timeout=1.5)
+            self.action_handle_interrupt()
+            timer = getattr(self, "set_timer", None)
+            if callable(timer):
+                timer(3.0, lambda: self._retry_queue_send(worker_sid))
+            return
+        if self._drain_prompt_queue(sid):
+            self.notify("Queued prompt sent.", title="Queue", timeout=1.5)
+        else:
+            self.notify(
+                "Queued prompt is waiting for the current operation to finish.",
+                title="Queue",
+                severity="warning",
+            )
+
+    def _retry_queue_send(self, expected_sid: str, attempt: int = 0) -> None:
+        """Watchdog for Send-while-generating: drain if the finish hook missed."""
+        if getattr(self, "_queue_send_now_sid", None) != expected_sid:
+            return
+        if str(getattr(self, "current_session_id", "") or "") != expected_sid:
+            return
+        if self.is_generating:
+            if attempt < 3:
+                timer = getattr(self, "set_timer", None)
+                if callable(timer):
+                    timer(2.0, lambda: self._retry_queue_send(expected_sid, attempt + 1))
+            return
+        self._queue_send_now_sid = None
+        self._drain_prompt_queue(expected_sid)
+
+    def _drain_queue_after_turn(self, expected_sid: str, attempt: int = 0) -> None:
+        """Drain after a turn, retrying briefly while the app settles."""
+        if self.is_generating or getattr(self, "_compacting", False):
+            if attempt < 6:
+                timer = getattr(self, "set_timer", None)
+                if callable(timer):
+                    timer(0.15, lambda: self._drain_queue_after_turn(expected_sid, attempt + 1))
+            return
+        self._drain_prompt_queue(expected_sid)
 
     @on(QueueBar.ActionSelected)
     def on_queue_action_selected(self, msg: QueueBar.ActionSelected) -> None:
         q = self._get_prompt_queue()
         if msg.action == "send":
-            if not q:
-                return
-            if self.is_generating:
-                self._queue_send_now_sid = str(self.current_session_id)
-                self.action_handle_interrupt()
-            else:
-                self._drain_prompt_queue()
+            self._send_queued_now()
         elif msg.action == "remove":
+            self._queue_send_now_sid = None
             if q:
                 q.pop(0)
             self._refresh_queue_bar()
         elif msg.action == "edit":
+            self._queue_send_now_sid = None
             self.action_edit_queued_prompt()
 
     def action_edit_queued_prompt(self) -> None:
         q = self._get_prompt_queue()
         if not q:
             return
+        self._queue_send_now_sid = None
         item = q.pop(0)
         self._refresh_queue_bar()
         try:
-            inp = self.query_one("#prompt-input", AutoExpandingInput)
+            sel = "#prompt-input" if getattr(self, "in_chat_mode", False) else "#hero-prompt-input"
+            inp = self.query_one(sel, AutoExpandingInput)
             inp.text = item
             inp.focus()
         except Exception:
-            pass
+            try:
+                inp = self.query_one("#prompt-input", AutoExpandingInput)
+                inp.text = item
+                inp.focus()
+            except Exception:
+                pass
 
     def apply_configured_keybinds(self) -> None:
         """Rebuild active App bindings from _FIXED_BINDINGS + config['keybinds']."""

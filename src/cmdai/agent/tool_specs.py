@@ -307,6 +307,20 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "schedule",
+        "description": "Manage recurring or delayed prompts in `.cmdaicode/schedules.json` (`add`, `list`, `remove`).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "list", "remove"], "description": "Schedule operation"},
+                "spec": {"type": "string", "description": "Interval ('5m', '30s'), one-shot ('in 10m'), or 5-field cron ('*/5 * * * *')"},
+                "prompt": {"type": "string", "description": "Prompt to execute when due"},
+                "job_id": {"type": "string", "description": "Job ID to remove"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
         "name": "exit_plan_mode",
         "description": "Hand off the completed implementation plan from Planner to the Coder model for execution.",
         "parameters": {
