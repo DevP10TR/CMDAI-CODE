@@ -36,8 +36,8 @@ class InAppDropdownMenu(Vertical):
         margin-left: 1;
         width: 34;
         height: auto;
-        background: #161b22;
-        border: round #30363d;
+        background: #0d1117;
+        border: round #21262d;
         display: none;
         padding: 0 1;
     }
@@ -45,7 +45,7 @@ class InAppDropdownMenu(Vertical):
         display: block;
     }
     #dropdown-options {
-        background: #161b22;
+        background: #0d1117;
         color: #c9d1d9;
         border: none;
         height: auto;
@@ -58,15 +58,15 @@ class InAppDropdownMenu(Vertical):
     }
 
     #dropdown-options > .option-list--option-highlighted {
-        background: #1f6feb;
+        background: #253449;
         color: #ffffff;
         text-style: none;
     }
     #dropdown-options > .option-list--option {
-        background: #161b22;
+        background: #0d1117;
     }
     .option-list--option:hover {
-        background: #161b22;
+        background: #21262d;
     }
 """
 

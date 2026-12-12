@@ -774,16 +774,6 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda step: self._cycle_path("ui", "token_bar_format", ["short", "percent", "session"], "short", step),
             },
             {
-                "id": "ui_bottom_dock_max_height",
-                "tab": "appearance",
-                "group": "Layout & Chrome",
-                "label": "Bottom Dock Max Height",
-                "desc": "Maximum screen height the bottom dock and bars above input may occupy.",
-                "kind": "cycle",
-                "get": lambda: str((self.settings.config.get("ui") or {}).get("bottom_dock_max_height", "40%") or "40%"),
-                "act": lambda step: self._cycle_path("ui", "bottom_dock_max_height", ["30%", "40%", "50%"], "40%", step),
-            },
-            {
                 "id": "ui_auto_expand_write",
                 "tab": "appearance",
                 "group": "Messages & Motion",

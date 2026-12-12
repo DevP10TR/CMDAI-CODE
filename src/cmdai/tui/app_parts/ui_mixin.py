@@ -31,6 +31,7 @@ from ...core.capabilities import (
     normalize_level,
 )
 from ...core.engine import SimpleGGUFLoader
+from ...core.path_utils import normalize_separators
 from ...core.providers import PROVIDERS_CATALOG, stream_chat_completion
 from ...core.resource_limits import (
     build_summarization_payload,
@@ -74,6 +75,7 @@ from ..widgets import (
     AutoExpandingInput,
     ClickableMessage,
     HintRow,
+    QueueBar,
     ThinkingBlock,
     TodoPreviewBar,
     ToolBlock,
@@ -192,28 +194,29 @@ class UIMixin:
         prev_bg = getattr(self, "_last_bg_active", False)
         self._last_bg_active = bg_active
 
-        try:
-            for b in self.query(ToolBlock):
-                if getattr(b, "tool_running", False):
-                    b_sid = str(getattr(b, "subagent_id", "") or "")
-                    b_r = str(getattr(b, "subagent_role", "") or "")
-                    if b_sid or b_r:
-                        s_info = mgr.get_subagent(b_sid) if b_sid else None
-                        if not b_sid and not s_info and b_r:
-                            s_info = next((s for s in mgr.list_subagents() if s.get("role", "").lower() == b_r.lower()), None)
-                        if s_info and str(s_info.get("status", "")).lower() in ("finished", "completed", "failed"):
-                            res_sum = str(s_info.get("result", "") or s_info.get("summary", "") or "")
-                            b.finish_subagent({
-                                "subagent_id": b_sid or s_info.get("subagent_id", ""),
-                                "role": b_r or s_info.get("role", "Subagent"),
-                                "status": "completed" if str(s_info.get("status")).lower() != "failed" else "failed",
-                                "goal": s_info.get("task", ""),
-                                "summary": res_sum,
-                                "elapsed": float(s_info.get("elapsed", 0.0) or 0.0),
-                            })
-                            b.update_header()
-        except Exception:
-            pass
+        if bg_active or getattr(self, "is_generating", False):
+            try:
+                for b in self.query(ToolBlock):
+                    if getattr(b, "tool_running", False):
+                        b_sid = str(getattr(b, "subagent_id", "") or "")
+                        b_r = str(getattr(b, "subagent_role", "") or "")
+                        if b_sid or b_r:
+                            s_info = mgr.get_subagent(b_sid) if b_sid else None
+                            if not b_sid and not s_info and b_r:
+                                s_info = next((s for s in mgr.list_subagents() if s.get("role", "").lower() == b_r.lower()), None)
+                            if s_info and str(s_info.get("status", "")).lower() in ("finished", "completed", "failed"):
+                                res_sum = str(s_info.get("result", "") or s_info.get("summary", "") or "")
+                                b.finish_subagent({
+                                    "subagent_id": b_sid or s_info.get("subagent_id", ""),
+                                    "role": b_r or s_info.get("role", "Subagent"),
+                                    "status": "completed" if str(s_info.get("status")).lower() != "failed" else "failed",
+                                    "goal": s_info.get("task", ""),
+                                    "summary": res_sum,
+                                    "elapsed": float(s_info.get("elapsed", 0.0) or 0.0),
+                                })
+                                b.update_header()
+            except Exception:
+                pass
 
         running_sids = set(str(s) for s in (getattr(self, "_active_generation_sessions", set()) or set()) if s)
         if self.is_generating or bg_active:
@@ -256,6 +259,11 @@ class UIMixin:
                 if getattr(self, "_post_turn_approval_active", False):
                     # Do not auto-dismiss approval bar or start generation while user has pending file approval!
                     return
+                try:
+                    if any(isinstance(s, AskModal) for s in (getattr(self, "screen_stack", []) or [])):
+                        return
+                except Exception:
+                    pass
                 self.start_generation("", resume_existing=True)
 
 
@@ -1536,6 +1544,19 @@ class UIMixin:
             self._hide_hints()
             return
 
+        if getattr(self, "_loop_locked", False):
+            import time as _time
+            now_m = _time.monotonic()
+            armed_at = float(getattr(self, "_loop_esc_armed_at", 0.0) or 0.0)
+            if armed_at > 0.0 and (now_m - armed_at) <= 2.5:
+                stopped = self._stop_loop_ui_lock(cancel_generation=True)
+                self.notify(f"Loop stopped ({stopped})." if stopped else "Loop stopped.", severity="warning", timeout=2.5)
+            else:
+                self._loop_esc_armed_at = now_m
+                self._refresh_loop_banner()
+                self.notify("Press Esc again within 2.5s to stop the active loop.", title="Loop", severity="information", timeout=2.5)
+            return
+
         from ...agent.tasks import BackgroundTaskManager
         bg_mgr = BackgroundTaskManager.get_instance()
         has_active_bg = bg_mgr.has_active_background(session_id=self.current_session_id)
@@ -1604,6 +1625,8 @@ class UIMixin:
 
     @on(events.Click, "#input-card")
     def _on_chat_area_click(self, event: events.Click) -> None:
+        if getattr(self, "_loop_locked", False):
+            return
         try:
             self.set_focus(self.query_one("#prompt-input", AutoExpandingInput))
         except Exception:
@@ -1611,7 +1634,13 @@ class UIMixin:
 
 
     def _sync_dock_bar_visibility(self) -> None:
-        """Hide TODO/Queue bars while #approval-bar or #cmd-hints is open so the dock stays compact."""
+        """Keep the queue next to the approval bar; only hints hide it.
+
+        TODO is hidden while the approval bar or command hints are open so
+        the dock stays compact. The queue is different: the user reviews an
+        edit and still needs to send the queued prompt, so it must stay
+        visible with Approve/Remove. Only the command-hint list hides it.
+        """
         try:
             approval_vis = False
             hints_vis = False
@@ -1623,11 +1652,11 @@ class UIMixin:
                 hints_vis = self.query_one("#cmd-hints").styles.display == "block"
             except Exception:
                 pass
-            suppress = approval_vis or hints_vis
+            suppress_todo = hints_vis
 
             try:
                 todo_bar = self.query_one("#todo-preview-bar", TodoPreviewBar)
-                want_todo = "none" if suppress else ("block" if getattr(todo_bar, "steps", None) else "none")
+                want_todo = "none" if suppress_todo else ("block" if getattr(todo_bar, "steps", None) else "none")
                 if todo_bar.styles.display != want_todo:
                     todo_bar.styles.display = want_todo
             except Exception:
@@ -1635,14 +1664,48 @@ class UIMixin:
 
             try:
                 queue_bar = self.query_one("#queue-bar", QueueBar)
-                q = self._get_prompt_queue() if (not suppress and hasattr(self, "_get_prompt_queue")) else []
-                want_queue = "none" if suppress else ("block" if q else "none")
+                q = self._get_prompt_queue() if hasattr(self, "_get_prompt_queue") else []
+                want_queue = "none" if hints_vis else ("block" if q else "none")
                 if queue_bar.styles.display != want_queue:
                     queue_bar.styles.display = want_queue
             except Exception:
                 pass
         except Exception:
             pass
+
+    @staticmethod
+    def _split_msg_chars(m: Dict[str, Any]) -> Tuple[int, int, int]:
+        """Return (non_tool_chars, tool_chars, think_chars) for one chat message."""
+        if not isinstance(m, dict):
+            return (len(str(m or "")), 0, 0)
+        role = str(m.get("role", "") or "").lower()
+        content = str(m.get("content", "") or "")
+        think = str(m.get("thinking", "") or m.get("reasoning_content", "") or "")
+        stripped = content.lstrip()
+        tool_chars = 0
+        non_tool_chars = 0
+        think_chars = len(think)
+        if role == "tool" or stripped.startswith(("[tool:", "<tool_response")):
+            tool_chars += len(content)
+        else:
+            non_tool_chars += len(content)
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        tool_chars += len(str(fn.get("name", "") or "")) + len(str(fn.get("arguments", "") or ""))
+                    else:
+                        tool_chars += len(str(tc))
+                else:
+                    tool_chars += len(str(tc or ""))
+        return (non_tool_chars, tool_chars, think_chars)
+
+    @staticmethod
+    def _msg_char_len(m: Dict[str, Any]) -> int:
+        nt, tc, th = UIMixin._split_msg_chars(m)
+        return nt + tc + th
 
     def _update_bottom_token_bar(self, extra_draft_text: str = "", force: bool = False) -> None:
         """Update the 1-row BottomStatusBar token counter & workdir without layout thrashing."""
@@ -1665,40 +1728,74 @@ class UIMixin:
             if want_disp == "none":
                 return
 
-            dock_max_h = str(ui_cfg.get("bottom_dock_max_height", "40%") or "40%")
-            if getattr(self, "_last_dock_max_h", None) != dock_max_h:
-                self._last_dock_max_h = dock_max_h
-                try:
-                    self.query_one("#bottom-dock").styles.max_height = dock_max_h
-                except Exception:
-                    pass
-
             sys_str = str(getattr(self, "system_prompt", "") or "")
             pinned = getattr(self, "pinned_files", {}) or {}
-            msgs = getattr(self, "messages", []) or []
-            last_msg_len = len(str(msgs[-1].get("content", "") or "")) if msgs else 0
-            cache_key = (len(msgs), last_msg_len, len(pinned), len(sys_str))
+            card = getattr(self, "_current_assistant_card", None)
+            w_msgs = getattr(card, "_worker_messages", None) if (card is not None and getattr(self, "is_generating", False)) else None
+            msgs = w_msgs if isinstance(w_msgs, list) and w_msgs else (getattr(self, "messages", []) or [])
+            last_msg_len = self._msg_char_len(msgs[-1]) if msgs else 0
+            cache_key = (id(msgs), len(msgs), last_msg_len, len(pinned), len(sys_str))
             if getattr(self, "_tok_base_cache_key", None) != cache_key:
                 sys_t = max(0, len(sys_str) // 4)
                 pin_t = sum(max(0, len(str(v or "")) // 4) for v in pinned.values())
-                msg_t = sum(max(0, len(str(m.get("content", "") or "")) // 4) for m in msgs)
+                non_tool_chars = 0
+                tool_chars = 0
+                think_chars = 0
+                for m in msgs:
+                    nt, tc, th = self._split_msg_chars(m)
+                    non_tool_chars += nt
+                    tool_chars += tc
+                    think_chars += th
                 self._tok_base_cache_key = cache_key
-                self._tok_base_tokens = sys_t + pin_t + msg_t
+                self._tok_non_tool_tokens = sys_t + pin_t + (non_tool_chars // 4)
+                self._tok_msg_tool_tokens = tool_chars // 4
+                self._tok_msg_think_tokens = think_chars // 4
 
             draft_t = max(0, len(str(extra_draft_text or "")) // 4)
             live_stream_t = 0
-            card = getattr(self, "_current_assistant_card", None)
             if card is not None and getattr(self, "is_generating", False):
                 live_chars = len(str(getattr(card, "raw_text", "") or ""))
-                tb = getattr(card, "thinking_block", None)
-                if tb is not None and not getattr(tb, "is_finished", True):
-                    live_chars += len(str(getattr(tb, "thinking_text", "") or ""))
                 ltw = getattr(card, "live_tool_widget", None)
                 if ltw is not None and getattr(card, "generating_tool_name", ""):
                     lt_txt = str(getattr(ltw, "live_text", "") or getattr(ltw, "_target_code", "") or "")
                     live_chars += len(lt_txt)
                 live_stream_t = max(0, live_chars // 4)
-            total_t = int(getattr(self, "_tok_base_tokens", 0)) + draft_t + live_stream_t
+
+            card_tool_chars = 0
+            card_think_chars = 0
+            seen_cards = set()
+            seen_tbs = set()
+            try:
+                from ..widgets.cards import AssistantTurnCard
+                from ..widgets.thinking_block import ThinkingBlock
+                cs = self.query_one("#chat-scroll")
+                for c in cs.query(AssistantTurnCard):
+                    seen_cards.add(id(c))
+                    for blk in (getattr(c, "tool_blocks", None) or []):
+                        card_tool_chars += int(getattr(blk, "_token_chars", 0) or 0)
+                for tb in cs.query(ThinkingBlock):
+                    seen_tbs.add(id(tb))
+                    card_think_chars += len(str(getattr(tb, "thinking_text", "") or ""))
+            except Exception:
+                pass
+            if card is not None and id(card) not in seen_cards:
+                for blk in (getattr(card, "tool_blocks", None) or []):
+                    card_tool_chars += int(getattr(blk, "_token_chars", 0) or 0)
+                try:
+                    from ..widgets.thinking_block import ThinkingBlock
+                    for tb in card.query(ThinkingBlock):
+                        if id(tb) not in seen_tbs:
+                            seen_tbs.add(id(tb))
+                            card_think_chars += len(str(getattr(tb, "thinking_text", "") or ""))
+                except Exception:
+                    pass
+                tb_cur = getattr(card, "thinking_block", None)
+                if tb_cur is not None and id(tb_cur) not in seen_tbs:
+                    card_think_chars += len(str(getattr(tb_cur, "thinking_text", "") or ""))
+
+            tool_t = max(int(getattr(self, "_tok_msg_tool_tokens", 0)), card_tool_chars // 4)
+            think_t = max(int(getattr(self, "_tok_msg_think_tokens", 0)), card_think_chars // 4)
+            total_t = int(getattr(self, "_tok_non_tool_tokens", 0)) + tool_t + think_t + draft_t + live_stream_t
 
             phase = str(getattr(self, "_orch_phase", "plan") or "plan")
             lim_key = (
@@ -1834,6 +1931,8 @@ class UIMixin:
 
     @on(AutoExpandingInput.Submitted, "#prompt-input")
     def on_chat_input_submitted(self, event: AutoExpandingInput.Submitted) -> None:
+        if getattr(self, "_loop_locked", False):
+            return
         prompt = event.value.strip()
         if not prompt:
             return
@@ -1859,16 +1958,36 @@ class UIMixin:
         text = inp.text
         val = text.strip()
         mention = self._mention_query(text)
-        if val.startswith("/"):
+        container_map = {
+            "hero-prompt-input": "#hero-cmd-hints",
+            "prompt-input": "#cmd-hints",
+        }
+        active_hid = container_map.get(self._hint_input_id)
+        if not val.startswith("/") and mention is None:
+            if not getattr(self, "_hint_matches", None):
+                try:
+                    if active_hid and self.query_one(active_hid, VerticalScroll).styles.display != "block":
+                        return
+                except Exception:
+                    return
+            self._hint_kind = "command"
+            self._hint_matches = []
+        elif val.startswith("/"):
             self._hint_kind = "command"
             v = val.lower()
-            all_docs = dict(COMMANDS_DOC)
-            try:
-                from ...core.custom_extensions import list_custom_commands
-                for cc in list_custom_commands(self.workdir):
-                    all_docs.setdefault(cc["name"], f"[custom] {cc['description']}")
-            except Exception:
-                pass
+            now = time.time()
+            cache = getattr(self, "_custom_cmds_cache", None)
+            if cache is None or cache[0] != getattr(self, "workdir", "") or (now - cache[1]) > 5.0:
+                all_docs = dict(COMMANDS_DOC)
+                try:
+                    from ...core.custom_extensions import list_custom_commands
+                    for cc in list_custom_commands(self.workdir):
+                        all_docs.setdefault(cc["name"], f"[custom] {cc['description']}")
+                except Exception:
+                    pass
+                self._custom_cmds_cache = (getattr(self, "workdir", ""), now, all_docs)
+            else:
+                all_docs = cache[2]
             matches = []
             for c, _desc in all_docs.items():
                 cl = c.lower()
@@ -1876,12 +1995,9 @@ class UIMixin:
                     matches.append(c)
             self._hint_matches = matches
             self._custom_hint_docs = all_docs
-        elif mention is not None:
+        else:
             self._hint_kind = "file"
             self._hint_matches = self._match_workspace_files(mention)
-        else:
-            self._hint_kind = "command"
-            self._hint_matches = []
         self._hint_sel = 0 if self._hint_matches else -1
         self._hint_top = 0
 
@@ -1891,14 +2007,11 @@ class UIMixin:
             docs_map = getattr(self, "_custom_hint_docs", None) or COMMANDS_DOC
             lines = [f"[b #58a6ff]{cmd}[/]  [dim]{docs_map.get(cmd, '')}[/]"
                      for cmd in self._hint_matches]
-        container_map = {
-            "hero-prompt-input": "#hero-cmd-hints",
-            "prompt-input": "#cmd-hints",
-        }
-        active_hid = container_map.get(self._hint_input_id)
         other_hid = "#cmd-hints" if active_hid == "#hero-cmd-hints" else "#hero-cmd-hints"
         try:
-            self.query_one(other_hid, VerticalScroll).styles.display = "none"
+            other_w = self.query_one(other_hid, VerticalScroll)
+            if other_w.styles.display != "none":
+                other_w.styles.display = "none"
         except Exception:
             pass
 
@@ -1911,16 +2024,19 @@ class UIMixin:
                     rows = [HintRow(line, hint_index=i, cmd=cmd)
                             for i, (line, cmd) in enumerate(zip(lines, self._hint_matches))]
                     cont.mount(*rows)
-                    cont.styles.display = "block"
+                    if cont.styles.display != "block":
+                        cont.styles.display = "block"
                     cont.scroll_to(y=0, animate=False)
                     self._hint_rows[active_hid] = rows
                 else:
-                    cont.styles.display = "none"
+                    if cont.styles.display != "none":
+                        cont.styles.display = "none"
             except Exception:
                 pass
         if lines:
             self._apply_hint_selection()
-        self._sync_dock_bar_visibility()
+        if active_hid == "#cmd-hints":
+            self._sync_dock_bar_visibility()
 
 
     def _apply_hint_selection(self) -> None:
@@ -2049,7 +2165,7 @@ class UIMixin:
             return
         seen: set = set()
         for mention in re.findall(r"(?<![@\w])@([^\s@]+)", prompt):
-            path = mention.strip("'\"")
+            path = normalize_separators(mention.strip("'\""))
             if not path or path in seen:
                 continue
             seen.add(path)

@@ -1,10 +1,12 @@
 import os
 from typing import Dict, List, Optional
 from .syntax import detect_language
+from ...core.path_utils import normalize_separators
 
 class EditorBuffer:
 
     def __init__(self, filepath: str, content: str = ""):
+        filepath = normalize_separators(filepath)
         self.filepath = os.path.abspath(filepath)
         self.filename = os.path.basename(filepath)
         self.content = content
@@ -43,7 +45,7 @@ class BufferManager:
         return None
 
     def open_file(self, filepath: str) -> EditorBuffer:
-        norm = os.path.abspath(filepath)
+        norm = os.path.abspath(normalize_separators(filepath))
         if norm in self.buffers:
             self.active_path = norm
             return self.buffers[norm]
@@ -67,7 +69,7 @@ class BufferManager:
         target = filepath or self.active_path
         if not target:
             return False
-        norm = os.path.abspath(target)
+        norm = os.path.abspath(normalize_separators(target))
         if norm not in self.buffers:
             return False
 
@@ -87,7 +89,7 @@ class BufferManager:
     def save_as(self, new_path: str, content: str) -> bool:
 
         old_key = self.active_path
-        norm = os.path.abspath(new_path)
+        norm = os.path.abspath(normalize_separators(new_path))
         if old_key is not None and old_key in self.buffers:
             buf = self.buffers.pop(old_key)
         else:
@@ -112,7 +114,7 @@ class BufferManager:
         return True
 
     def close_buffer(self, filepath: str) -> Optional[str]:
-        norm = os.path.abspath(filepath)
+        norm = os.path.abspath(normalize_separators(filepath))
         if norm in self.buffers:
             del self.buffers[norm]
 

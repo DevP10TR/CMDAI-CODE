@@ -1,4 +1,5 @@
 from typing import Any, Dict, List, Optional, Union
+from rich.markup import escape
 from rich.text import Text
 from textual import on, events
 from textual.app import ComposeResult
@@ -223,13 +224,13 @@ class AskModal(ModalScreen[Any]):
                 yield Static("[dim]esc[/]", id="modal-esc")
 
             with VerticalScroll(id="ask-question-scroll"):
-                yield Static(f"[bold #ffffff]{self.current_question_text}[/]", id="ask-question")
+                yield Static(f"[bold #ffffff]{escape(str(self.current_question_text))}[/]", id="ask-question")
 
             yield Static("", id="ask-summary-content")
 
             ol = OptionList(id="ask-options")
             for idx, opt in enumerate(self.all_choices):
-                ol.add_option(Option(f"  {idx + 1}.  {opt}", id=f"opt_{idx}"))
+                ol.add_option(Option(Text(f"  {idx + 1}.  {opt}"), id=f"opt_{idx}"))
             yield ol
 
             with Vertical(id="ask-custom-box"):
@@ -289,11 +290,11 @@ class AskModal(ModalScreen[Any]):
         else:
             summary_widget.styles.display = "none"
             self._load_current_question_data()
-            self.query_one("#ask-question", Static).update(f"[bold #ffffff]{self.current_question_text}[/]")
+            self.query_one("#ask-question", Static).update(f"[bold #ffffff]{escape(str(self.current_question_text))}[/]")
 
             ol.clear_options()
             for idx, opt in enumerate(self.all_choices):
-                ol.add_option(Option(f"  {idx + 1}.  {opt}", id=f"opt_{idx}"))
+                ol.add_option(Option(Text(f"  {idx + 1}.  {opt}"), id=f"opt_{idx}"))
 
             existing_ans = self.answers.get(self.current_idx)
             sel_idx = 0

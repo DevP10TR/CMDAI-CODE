@@ -27,7 +27,7 @@ from ..core.search import (
     Match, Options, SearchError, find_in_text, replace_all)
 from .clickable import MouseActivatable
 
-MATCH_CURRENT_BG = "#2b5c8a"
+MATCH_CURRENT_BG = "#4d3a0e"
 
 IK_GORA = "\u2191"
 IK_DOL = "\u2193"
@@ -131,7 +131,7 @@ class FindReplaceBar(Vertical):
         dock: top;
         height: auto;
         background: #161b22;
-        border-bottom: solid #30363d;
+        border-bottom: solid #21262d;
     }
     FindReplaceBar.hidden {
         display: none;
@@ -145,7 +145,7 @@ class FindReplaceBar(Vertical):
     #find-input, #replace-input {
         width: 1fr;
         height: 3;
-        border: round #30363d;
+        border: round #21262d;
         background: #0d1117;
     }
     #find-input:focus, #replace-input:focus {

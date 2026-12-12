@@ -14,6 +14,7 @@ else:
     sys.path.insert(0, SRC_PATH)
 
 from cmdai.core.launcher import install_global_launcher
+from cmdai.core.path_utils import normalize_separators
 from cmdai.core.settings import get_settings
 
 from cmdai.tui.app import CMDAICodeTUI
@@ -326,6 +327,21 @@ def main():
     if "code addlocal" in args_joined or "addlocal" in args_joined or "add-model" in args_joined:
         sys.exit(handle_add_local_model())
 
+    from cmdai.cli import _HELP_TOKENS, _bare_words, print_cli_help
+    bare = _bare_words(sys.argv[1:])
+    if (
+        any(h in raw_args for h in _HELP_TOKENS)
+        or "help" in bare[:2]
+    ) and "editor" not in bare[:2]:
+        print_cli_help()
+        return
+
+    _sub = bare[1] if len(bare) >= 2 and bare[0] in ("code", "launch") else (bare[0] if bare else "")
+    if _sub in ("run", "serve", "attach", "ci") or "-p" in raw_args or "--print" in raw_args:
+        from cmdai.cli import main as _cli_main
+        _cli_main()
+        return
+
     parser = argparse.ArgumentParser(
         prog="cmdai",
         description="CMDAI CODE - Next-gen Terminal Code Agent",
@@ -379,7 +395,7 @@ def main():
                 if not cand.startswith("-"):
                     extra_dir = cand
                 break
-        tiny_wd = os.path.abspath(args.workdir or extra_dir or os.getcwd())
+        tiny_wd = os.path.abspath(normalize_separators(args.workdir or extra_dir or os.getcwd()))
         sys.exit(
             run_tiny_cli(
                 workdir=tiny_wd,
@@ -393,7 +409,7 @@ def main():
         from cmdai.core.web_runner import run_web_ui
         # Do NOT force terminal CWD as workspace; let web_runner use saved workspace
         # unless the user explicitly passed --workdir.
-        explicit_wd = os.path.abspath(args.workdir) if args.workdir else ""
+        explicit_wd = os.path.abspath(normalize_separators(args.workdir)) if args.workdir else ""
         sys.exit(
             run_web_ui(
                 workdir=explicit_wd,
@@ -427,7 +443,7 @@ def main():
 
     if args.command == "map" or (len(sys.argv) > 1 and sys.argv[1].lower() == "map"):
         from cmdai.tui.map_app import CMDAIMapApp
-        target_dir = args.path or args.workdir or os.getcwd()
+        target_dir = normalize_separators(args.path or args.workdir or os.getcwd())
         CMDAIMapApp(workdir=os.path.abspath(target_dir)).run()
         return
 
@@ -443,6 +459,7 @@ def main():
             if not a.startswith("-") and a.lower() != "editor":
                 target_file = a
                 break
+        target_file = normalize_separators(target_file)
         app = editor_cls(initial_path=os.path.abspath(target_file))
         app.run()
         return
@@ -521,7 +538,7 @@ def main():
     if args.model:
         settings.config["default_model"] = args.model
 
-    workdir = os.path.abspath(args.path or args.workdir or os.getcwd())
+    workdir = os.path.abspath(normalize_separators(args.path or args.workdir or os.getcwd()))
     try:
         os.chdir(workdir)
     except Exception:

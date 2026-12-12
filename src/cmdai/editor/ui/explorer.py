@@ -125,7 +125,7 @@ class EditorExplorer(Vertical):
     DEFAULT_CSS = """EditorExplorer {
         width: 32;
         height: 100%;
-        background: #0d1117;
+        background: #000000;
         border-right: solid #21262d;
         padding: 0 1;
     }
@@ -133,7 +133,7 @@ class EditorExplorer(Vertical):
         display: none;
     }
     IconDirectoryTree {
-        background: #0d1117;
+        background: #000000;
         color: #8b949e;
         padding: 0 1;
         scrollbar-size-vertical: 1;
@@ -144,8 +144,8 @@ class EditorExplorer(Vertical):
         border: none;
     }
     IconDirectoryTree > .tree--cursor {
-        background: transparent;
-        color: #c9d1d9;
+        background: #161b22;
+        color: #ffffff;
         text-style: none;
     }
 """

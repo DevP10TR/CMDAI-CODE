@@ -315,16 +315,30 @@ class SessionsModal(ModalScreen[str]):
             except Exception:
                 pass
 
-        if ol.highlighted is None and ol.option_count > 0:
+        first_enabled_idx: Optional[int] = None
+        if ol.option_count > 0:
             for i in range(ol.option_count):
                 opt = ol.get_option_at_index(i)
                 if not getattr(opt, "disabled", False):
-                    ol.highlighted = i
+                    first_enabled_idx = i
+                    if ol.highlighted is None:
+                        ol.highlighted = i
                     break
 
         if preserve_highlight and saved_scroll_y > 0:
             try:
                 ol.scroll_to(y=saved_scroll_y, animate=False, immediate=True)
+            except Exception:
+                pass
+        elif first_enabled_idx is not None and ol.highlighted == first_enabled_idx:
+            def _pin_top() -> None:
+                try:
+                    ol.scroll_to(y=0, animate=False, immediate=True)
+                except Exception:
+                    pass
+            _pin_top()
+            try:
+                self.call_after_refresh(_pin_top)
             except Exception:
                 pass
 
@@ -406,11 +420,17 @@ class SessionsModal(ModalScreen[str]):
             current = ol.highlighted
             in_range = current is not None and 0 <= current < ol.option_count
             start = (current + delta) if in_range else 0
+            first_enabled = self._nearest_enabled(0, 1)
             target = self._nearest_enabled(start, delta)
             if target is None or target == current:
+                if delta < 0 and current == first_enabled:
+                    ol.scroll_to(y=0, animate=False)
                 return
             ol.highlighted = target
-            ol.scroll_to_highlight()
+            if target == first_enabled:
+                ol.scroll_to(y=0, animate=False)
+            else:
+                ol.scroll_to_highlight()
         except Exception:
             pass
 

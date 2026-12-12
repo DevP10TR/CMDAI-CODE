@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
+from ..core.path_utils import display_path, normalize_separators
 from .verifier import verify_code_syntax
 from .test_runner import run_project_tests
 
@@ -35,7 +36,9 @@ class AgentContext:
         self.current_cwd = new_w
 
     def resolve_path(self, path: str, *, allow_outside: bool = False) -> str:
-        raw = str(path or "").strip()
+        # Accept Windows and POSIX separators on every host. Without this a
+        # path like ``src\\app.py`` is a single file name on Linux.
+        raw = normalize_separators(str(path or "").strip())
         root_real = os.path.realpath(self.workdir)
         if not raw or raw == ".":
             return os.path.normpath(self.workdir)
@@ -59,9 +62,9 @@ class AgentContext:
 
     def rel_path(self, path: str) -> str:
         try:
-            return os.path.relpath(path, self.workdir)
+            return display_path(os.path.relpath(path, self.workdir))
         except Exception:
-            return path
+            return display_path(path)
 
 
 def _smart_replace(content: str, old: str, new: str) -> Optional[Tuple[str, int, str]]:
@@ -485,7 +488,7 @@ def tool_glob(ctx: AgentContext, pattern: str = "*", dir: str = ".") -> Dict[str
         return {"success": False, "error": f"Directory not found: {dir}", "matches": [], "count": 0}
     if not os.path.isdir(full_dir):
         return {"success": False, "error": f"Not a directory: {dir}", "matches": [], "count": 0}
-    search_pattern = os.path.join(full_dir, pattern)
+    search_pattern = os.path.join(full_dir, normalize_separators(pattern or "*"))
     ignored = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".cmdaicode", ".cmdai", ".gemini"}
     try:
         matches = py_glob.glob(search_pattern, recursive=True)
@@ -628,6 +631,10 @@ def tool_command(
     while proc.poll() is None:
         if detach_check and detach_check():
             adopted = BackgroundTaskManager.get_instance().adopt(cmd, proc, log_path, session_id=s_id)
+            try:
+                log_file.close()
+            except Exception:
+                pass
             return {
                 "success": True,
                 "background": True,
@@ -797,6 +804,7 @@ def _resolve_browser_url(raw_url: str, workdir: str, port: Optional[int] = None)
         return u
 
     # Case 2: Local file or directory path inside workspace (e.g. 'src/index.html', 'index.html', '.')
+    u = normalize_separators(u)
     abs_work = os.path.abspath(workdir or os.getcwd())
     cand = os.path.abspath(u) if os.path.isabs(u) else os.path.abspath(os.path.join(abs_work, u))
     if os.path.isfile(cand):
@@ -1016,7 +1024,8 @@ def tool_code_search(ctx: AgentContext, query: str) -> Dict[str, Any]:
     if not q:
         return {"success": False, "error": "Empty query."}
 
-    candidate = q if os.path.isabs(q) else os.path.join(ctx.workdir, q)
+    candidate_path = normalize_separators(q)
+    candidate = candidate_path if os.path.isabs(candidate_path) else os.path.join(ctx.workdir, candidate_path)
     if os.path.isfile(candidate):
         try:
             from .lsp_client import get_document_symbols
@@ -1033,28 +1042,65 @@ def tool_code_search(ctx: AgentContext, query: str) -> Dict[str, Any]:
 
     symbols: List[Dict[str, Any]] = []
     references: List[Dict[str, Any]] = []
+    hover_info = ""
+    try:
+        from .lsp_client import get_lsp_workspace_symbols
+        symbols.extend(get_lsp_workspace_symbols(q, ctx.workdir, limit=20))
+    except Exception:
+        pass
+
     try:
         from ..indexer.ast_indexer import ProjectIndexer
         indexer = ProjectIndexer(ctx.workdir)
-        symbols = indexer.search(q, limit=20)
+        seen_keys = {(s.get("filepath"), s.get("start_line"), s.get("name")) for s in symbols}
+        for sym in indexer.search(q, limit=20):
+            key = (sym.get("filepath"), sym.get("start_line"), sym.get("name"))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                symbols.append(sym)
     except Exception:
         pass
+
+    def_file = None
+    def_line = None
+    def_col = 1
+    if symbols:
+        first_sym = symbols[0]
+        def_file = first_sym.get("filepath")
+        def_line = first_sym.get("start_line")
+        def_col = int(first_sym.get("start_col") or 1)
+        if def_file and def_line:
+            try:
+                from .lsp_client import get_lsp_hover
+                hover_info = get_lsp_hover(str(def_file), int(def_line), def_col, ctx.workdir)
+            except Exception:
+                hover_info = ""
 
     try:
         from .lsp_client import find_references
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", q):
-            references = find_references(q, ctx.workdir, limit=25)
+            references = find_references(
+                q,
+                ctx.workdir,
+                limit=25,
+                file_path=str(def_file) if def_file else None,
+                line=int(def_line) if def_line else None,
+                character=def_col,
+            )
     except Exception:
         pass
 
     if symbols or references:
-        return {
+        out_res: Dict[str, Any] = {
             "success": True,
             "query": q,
             "symbols": symbols,
             "references": references,
             "count": len(symbols) + len(references),
         }
+        if hover_info:
+            out_res["hover"] = hover_info[:600]
+        return out_res
     return tool_search(ctx, q)
 
 
@@ -1103,10 +1149,10 @@ def tool_git_diff(ctx: AgentContext, path: str = "", staged: bool = False) -> Di
     args = ["diff"]
     if staged:
         args.append("--staged")
-    clean_path = (path or "").strip()
+    clean_path = normalize_separators((path or "").strip())
     if clean_path:
         try:
-            full_path = _safe_path(ctx, clean_path)
+            full_path = ctx.resolve_path(clean_path)
             rel_path = os.path.relpath(full_path, ctx.workdir)
             args.extend(["--", rel_path])
         except ValueError as e:
@@ -2204,7 +2250,7 @@ def tool_screenshot(
 
 
 def tool_vision(ctx: AgentContext, image_path: str = "", question: str = "") -> Dict[str, Any]:
-    p = (image_path or "").strip()
+    p = normalize_separators((image_path or "").strip())
     if re.fullmatch(r"\[?\s*image\s+\d+\s*\]?", p, flags=re.IGNORECASE):
         return {
             "success": True,
@@ -2250,3 +2296,30 @@ def tool_memory(
     if act == "clear":
         return clear_memory(ctx.workdir, scope=sc)
     return {"success": False, "error": f"Unknown memory action: {action}. Use add, list, remove, or clear."}
+
+
+def tool_schedule(
+    ctx: AgentContext,
+    action: str = "list",
+    spec: str = "",
+    prompt: str = "",
+    job_id: str = "",
+) -> Dict[str, Any]:
+    """Manage persistent directory schedules in `.cmdaicode/schedules.json`."""
+    from ..core.scheduler import LoopScheduler
+
+    sched = LoopScheduler(ctx.workdir)
+    act = (action or "list").strip().lower()
+    if act == "list":
+        jobs = [j.to_dict() for j in sched.list_jobs()]
+        return {"success": True, "jobs": jobs, "count": len(jobs)}
+    if act == "add":
+        try:
+            job = sched.add_job(spec, prompt, persistent=True)
+            return {"success": True, "job": job.to_dict()}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+    if act == "remove":
+        ok = sched.remove_job(job_id)
+        return {"success": ok, "job_id": job_id, "error": None if ok else f"Job '{job_id}' not found."}
+    return {"success": False, "error": f"Unknown schedule action: {action}"}
