@@ -33,6 +33,7 @@ from ..core.workspace import (
     project_size,
     projects_root,
 )
+from ...core.path_utils import normalize_separators
 
 ICON_FOLDER = "\U0001f4c1"
 ICON_NEW = "+"
@@ -54,7 +55,7 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     ]
 
     DEFAULT_CSS = """ProjectPicker {
-        background: #090d13;
+        background: #000000;
     }
 
     /* PULAPKA NA SPECYFICZNOSC - czytac przed dodawaniem reguly na
@@ -78,7 +79,7 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     #pr-box {
         width: 100%;
         height: 100%;
-        background: #090d13;
+        background: #000000;
     }
 
     /* --- naglowek: 1 wiersz, jak `EditorTopBar` --------------------- */
@@ -141,14 +142,14 @@ class ProjectPicker(ModalScreen[Optional[str]]):
         border: none;
         scrollbar-size-vertical: 1;
         scrollbar-color: #21262d;
-        scrollbar-background: #090d13;
+        scrollbar-background: #000000;
     }
     #pr-list:focus {
         border: none;
     }
     #pr-list > .option-list--option-highlighted {
-        background: #1f6feb;
-        color: #e6edf3;
+        background: #253449;
+        color: #ffffff;
         text-style: none;
     }
     #pr-empty {
@@ -164,19 +165,21 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     #pr-create, #pr-open {
         height: 3;
         min-width: 18;
-        border: round #30363d;
+        border: round #21262d;
         background: #0d1117;
         color: #c9d1d9;
         margin-left: 1;
     }
     #pr-create {
-        border: round #238636;
-        background: #238636;
-        color: #ffffff;
+        border: round #1b3826;
+        background: #1b3826;
+        color: #7ee787;
+        text-style: bold;
     }
     #pr-create:focus {
-        border: round #2ea043;
-        background: #2ea043;
+        border: round #234730;
+        background: #234730;
+        color: #ffffff;
     }
     #pr-open:focus {
         border: round #58a6ff;
@@ -227,7 +230,7 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     }
     .pr-input {
         height: 3;
-        border: round #30363d;
+        border: round #21262d;
         background: #0d1117;
     }
     .pr-input:focus {
@@ -244,7 +247,7 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     #pr-foot {
         height: 1;
         color: #6e7681;
-        background: #0d1117;
+        background: #000000;
         border-top: solid #21262d;
         padding: 0 1;
     }
@@ -260,8 +263,8 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     /* --- potwierdzenie usuniecia ---------------------------------- */
     #pr-confirm {
         height: auto;
-        border: round #da3633;
-        background: #1c1416;
+        border: round #f85149;
+        background: #0d1117;
         padding: 0 1;
     }
     #pr-confirm.-hidden {
@@ -279,14 +282,15 @@ class ProjectPicker(ModalScreen[Optional[str]]):
     #pr-yes, #pr-no {
         width: 1fr;
         height: 3;
-        border: round #30363d;
+        border: round #21262d;
         background: #0d1117;
         color: #c9d1d9;
     }
     #pr-yes {
-        border: round #da3633;
-        background: #da3633;
-        color: #ffffff;
+        border: round #3a1d20;
+        background: #3a1d20;
+        color: #f85149;
+        text-style: bold;
         margin-right: 1;
     }
     """
@@ -619,7 +623,7 @@ class ProjectPicker(ModalScreen[Optional[str]]):
         self.dismiss(str(projekt))
 
     def _otworz_folder(self) -> None:
-        wartosc = self.query_one("#pr-pathin", Input).value.strip().strip('"')
+        wartosc = normalize_separators(self.query_one("#pr-pathin", Input).value.strip().strip('"'))
         self._error("")
         if not wartosc:
             self._error("Type a folder path first.")

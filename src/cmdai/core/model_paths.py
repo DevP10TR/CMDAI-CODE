@@ -26,6 +26,8 @@ so a caller that already resolved the file does not get second-guessed.
 import os
 from typing import List, Optional
 
+from .path_utils import normalize_separators
+
 DEFAULT_MODELS_DIRNAME = "models"
 MODELS_DIR_ENV = "CMDAI_MODELS_DIR"
 
@@ -69,13 +71,13 @@ def resolve_models_dir(explicit: str = "") -> str:
     configuration says, so callers can offer to create it.
     """
     if explicit:
-        return os.path.abspath(explicit)
+        return os.path.abspath(normalize_separators(explicit))
 
-    env_dir = os.environ.get(MODELS_DIR_ENV, "").strip()
+    env_dir = normalize_separators(os.environ.get(MODELS_DIR_ENV, "").strip())
     if env_dir:
         return os.path.abspath(os.path.expanduser(env_dir))
 
-    cfg_dir = _from_config().strip()
+    cfg_dir = normalize_separators(_from_config().strip())
     if cfg_dir:
         cfg_dir = os.path.expanduser(cfg_dir)
         # A relative configured value is relative to the app root, not to

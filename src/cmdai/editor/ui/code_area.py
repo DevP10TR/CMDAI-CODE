@@ -16,9 +16,10 @@ from textual.strip import Strip
 from textual.widgets import TextArea
 
 from .problems import ERROR_BG, WARNING_BG
+from .theme import SEARCH_BG, SEARCH_CURRENT_BG
 
-MATCH_BG = "#1f3b57"
-MATCH_CURRENT_BG = "#2b5c8a"
+MATCH_BG = SEARCH_BG
+MATCH_CURRENT_BG = SEARCH_CURRENT_BG
 
 
 def _podziel_w_komorce(segs, poz: int):

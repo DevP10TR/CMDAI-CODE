@@ -466,7 +466,6 @@ Tooltip.-timeline-tooltip {
 #bottom-dock {
     dock: bottom;
     height: auto;
-    max-height: 50%;
     width: 100%;
     background: #000000;
     /* Left inset 2, right 0. The input runs to the window edge while the
@@ -547,7 +546,7 @@ Tooltip.-timeline-tooltip {
 .approval-btn {
     width: auto;
     margin-left: 1;
-    min-width: 0;
+    min-width: 9;
     height: 1;
     border: none !important;
     padding: 0 1;
@@ -555,23 +554,33 @@ Tooltip.-timeline-tooltip {
     text-style: bold;
 }
 
-#approval-btn-approve, .btn-approve {
+#approval-btn-approve, .btn-approve, #queue-btn-send {
     background: #1b3826;
     color: #7ee787;
 }
 
-#approval-btn-approve:hover, .btn-approve:hover {
+#approval-btn-approve:hover, .btn-approve:hover, #queue-btn-send:hover {
     background: #234730;
     color: #ffffff;
 }
 
-#approval-btn-reject, .btn-reject {
+#approval-btn-reject, .btn-reject, #queue-btn-remove {
     background: #3a1d20;
     color: #f85149;
 }
 
-#approval-btn-reject:hover, .btn-reject:hover {
+#approval-btn-reject:hover, .btn-reject:hover, #queue-btn-remove:hover {
     background: #4d2529;
+    color: #ffffff;
+}
+
+#queue-btn-edit {
+    background: #1c2430;
+    color: #79c0ff;
+}
+
+#queue-btn-edit:hover {
+    background: #253449;
     color: #ffffff;
 }
 
@@ -628,6 +637,24 @@ HintRow.selected, .cmd-hint.selected {
     background: #2b323c !important;
     color: #ffffff !important;
     text-style: bold;
+}
+
+#loop-lock-banner {
+    display: none;
+    width: 100%;
+    height: 3;
+    min-height: 3;
+    background: #161b22;
+    border: none;
+    outline: none;
+    padding: 1 3 1 3;
+    color: #8b949e;
+}
+
+#loop-lock-banner.armed {
+    background: #161b22;
+    border: none;
+    color: #d29922;
 }
 
 #prompt-input, #prompt-input:focus, #prompt-input.-focus {

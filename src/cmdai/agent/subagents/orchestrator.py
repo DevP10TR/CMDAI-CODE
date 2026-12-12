@@ -27,6 +27,8 @@ SUBAGENT_AVAILABLE_TOOLS = [
     "vision",
     "browser",
     "agent_note",
+    "team_message",
+    "team_tasks",
 ]
 
 def _format_tool_snippet(cname: str, res: Dict[str, Any]) -> str:
@@ -69,6 +71,28 @@ def _format_tool_snippet(cname: str, res: Dict[str, Any]) -> str:
     elif cname == "agent_note":
         note = str(res.get("note", "")).strip()
         return f"Note recorded for the lead agent: {note}" if note else "Note recorded for the lead agent."
+    elif cname == "team_message":
+        if "messages" in res:
+            msgs = res.get("messages") or []
+            if not msgs:
+                return "(No new team messages)"
+            return "\n".join(f"[{m.get('from')} -> {m.get('to')}]: {m.get('content')}" for m in msgs)
+        m = res.get("message") or {}
+        return f"Team message sent to {m.get('to', 'all')}: {m.get('content', '')}"
+    elif cname == "team_tasks":
+        if "tasks" in res:
+            ts = res.get("tasks") or []
+            if not ts:
+                return "(No shared team tasks)"
+            return "\n".join(
+                f"#{t.get('id')} [{t.get('status')}]"
+                + (f" (@{t.get('owner')})" if t.get("owner") else "")
+                + f" {t.get('title')}"
+                + (f" — {t.get('result')}" if t.get("result") else "")
+                for t in ts
+            )
+        t = res.get("task") or {}
+        return f"Team task #{t.get('id', '?')} [{t.get('status', '')}]: {t.get('title', '')}"
     elif cname in ("bugs", "tool_bugs"):
         errors = res.get("errors", {})
         if not errors:
@@ -116,6 +140,9 @@ class SubagentOrchestrator:
         on_progress: Optional[Callable[[SubagentProgress], None]] = None
     ) -> SubagentResult:
         allowed = set(t.lower() for t in (task.tools or SUBAGENT_AVAILABLE_TOOLS))
+        if getattr(task, "team_board", None) is not None:
+            allowed.add("team_message")
+            allowed.add("team_tasks")
         allowed.discard("subagent")
         allowed.discard("spawn_subagent")
         allowed.discard("task")
@@ -143,6 +170,12 @@ class SubagentOrchestrator:
             "4. NO GUI APPS OR BROWSERS: NEVER attempt to launch, search for, or automate external GUI applications, web browsers (such as msedge, chrome, firefox), or web servers. You cannot interact with graphical windows.\n"
         )
 
+        team_board = getattr(task, "team_board", None)
+        team_lines = (
+            "- Team Message: <tool:team_message to=\"Role|all\" text=\"...\" /> or <tool:team_message action=\"read\" />\n"
+            "- Team Tasks: <tool:team_tasks action=\"list|add|claim|complete\" id=\"1\" title=\"...\" result=\"...\" />\n"
+            if team_board is not None else ""
+        )
         system_content = (
             f"You are {task.role}, a specialized autonomous subagent.\n"
             f"{task.system_prompt}\n\n"
@@ -160,7 +193,8 @@ class SubagentOrchestrator:
             "- Symbol Search: <tool:code_search query=\"symbol\" />\n"
             "- Run Command: <tool:command cmd=\"command\" />\n"
             "- Scratchpad: <tool:scratch action=\"add\" note=\"...\" />\n"
-            "- Note To Lead Agent: <tool:agent_note text=\"...\" />\n\n"
+            "- Note To Lead Agent: <tool:agent_note text=\"...\" />\n"
+            f"{team_lines}\n"
             f"{browser_line}"
             "CRITICAL INSTRUCTIONS:\n"
             "1. WORK LIKE A REAL AUTONOMOUS AGENT IN A CHAT: Converse and explain your actions just like in a normal chat. Always write explanations, thoughts, and commentary before your tool calls (e.g. what you are going to check, what you just discovered from the previous tool, and what you plan to do next).\n"
@@ -184,6 +218,11 @@ class SubagentOrchestrator:
 
         import time as _time
         _t0 = _time.monotonic()
+        try:
+            from ...core.custom_extensions import run_subagent_hooks
+            run_subagent_hooks(workdir, "SubagentStart", task.role, goal=task.goal)
+        except Exception:
+            pass
 
         def _emit(status: str, tool: str = "", arg: str = "", thought: str = "", note: str = "") -> None:
             sid = str((getattr(task, "context", {}) or {}).get("subagent_id") or "")
@@ -402,7 +441,51 @@ class SubagentOrchestrator:
                     _stream = None
                     _tid = ""
                 try:
-                    res = tool_executor(cname, cargs) if tool_executor else {"success": False, "error": "no executor"}
+                    if cname == "team_message":
+                        if team_board is None:
+                            res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
+                        else:
+                            act = str(cargs.get("action") or ("read" if not (cargs.get("text") or cargs.get("message") or cargs.get("content")) else "send")).strip().lower()
+                            if act == "read":
+                                unread = str(cargs.get("unread", "true")).strip().lower() not in ("false", "0", "no")
+                                msgs = team_board.read_messages(task.role, unread_only=unread)
+                                res = {"success": True, "messages": msgs}
+                            else:
+                                to_role = str(cargs.get("to") or cargs.get("recipient") or "all").strip()
+                                msg_txt = str(cargs.get("text") or cargs.get("message") or cargs.get("content") or "").strip()
+                                res = team_board.send_message(task.role, to_role, msg_txt)
+                    elif cname == "team_tasks":
+                        if team_board is None:
+                            res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
+                        else:
+                            act = str(cargs.get("action") or "list").strip().lower()
+                            if act == "list":
+                                res = {"success": True, "tasks": team_board.list_tasks()}
+                            elif act == "add":
+                                res = team_board.add_task(
+                                    str(cargs.get("title") or cargs.get("note") or cargs.get("text") or ""),
+                                    owner=str(cargs.get("owner") or ""),
+                                )
+                            elif act == "claim":
+                                tid_raw = cargs.get("id") or cargs.get("task_id") or 0
+                                try:
+                                    res = team_board.claim_task(int(tid_raw), task.role)
+                                except (TypeError, ValueError):
+                                    res = {"success": False, "error": f"Invalid task id: {tid_raw}"}
+                            elif act == "complete":
+                                tid_raw = cargs.get("id") or cargs.get("task_id") or 0
+                                try:
+                                    res = team_board.complete_task(
+                                        int(tid_raw),
+                                        task.role,
+                                        result=str(cargs.get("result") or cargs.get("text") or ""),
+                                    )
+                                except (TypeError, ValueError):
+                                    res = {"success": False, "error": f"Invalid task id: {tid_raw}"}
+                            else:
+                                res = {"success": False, "error": f"Unknown team_tasks action: {act}"}
+                    else:
+                        res = tool_executor(cname, cargs) if tool_executor else {"success": False, "error": "no executor"}
                 except Exception as e:
                     res = {"success": False, "error": str(e)}
                 ok = bool(res.get("success", True)) and "error" not in res
@@ -493,6 +576,11 @@ class SubagentOrchestrator:
             final_summary = f"{task.role} finished without a final text response; tool activity was recorded."
         else:
             final_summary = f"{task.role} produced no output."
+        try:
+            from ...core.custom_extensions import run_subagent_hooks
+            run_subagent_hooks(workdir, "SubagentStop", task.role, goal=task.goal, success=is_success)
+        except Exception:
+            pass
         return SubagentResult(
             role=task.role,
             summary=final_summary,
@@ -531,6 +619,17 @@ class SubagentOrchestrator:
                 calls.append(segment[1])
         return calls
 
+    def _ensure_shared_board(self, tasks: List[SubagentTask]) -> None:
+        if len(tasks) <= 1:
+            return
+        existing = next((getattr(t, "team_board", None) for t in tasks if getattr(t, "team_board", None) is not None), None)
+        if existing is None:
+            from .team_board import TeamBoard
+            existing = TeamBoard()
+        for t in tasks:
+            if getattr(t, "team_board", None) is None:
+                t.team_board = existing
+
     def execute_tasks(
         self,
         tasks: List[SubagentTask],
@@ -541,6 +640,7 @@ class SubagentOrchestrator:
         max_turns: Optional[int] = None,
         tool_executor_factory: Optional[Callable[[str], Callable[[str, Dict[str, str]], Dict[str, Any]]]] = None,
     ) -> List[SubagentResult]:
+        self._ensure_shared_board(tasks)
         if is_local is None:
             is_local = self.is_local_model()
 
@@ -587,6 +687,7 @@ class SubagentOrchestrator:
         max_turns: Optional[int] = None,
         tool_executor_factory: Optional[Callable[[str], Callable[[str, Dict[str, str]], Dict[str, Any]]]] = None,
     ) -> List[SubagentResult]:
+        self._ensure_shared_board(tasks)
         results: List[SubagentResult] = []
         with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as executor:
             futures = {

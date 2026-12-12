@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
+from .path_utils import is_within, normalize_separators
 from .providers import PROVIDERS_CATALOG
 from .settings import get_settings
 
@@ -22,8 +23,9 @@ _CODE_EXTS = {".py", ".rs", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".jso
 
 def _safe_join(workdir: str, rel_path: str) -> Optional[str]:
     base = os.path.abspath(workdir)
-    target = os.path.abspath(os.path.join(base, rel_path))
-    if target == base or target.startswith(base + os.sep):
+    clean = normalize_separators(rel_path).lstrip("/\\")
+    target = os.path.abspath(os.path.join(base, clean))
+    if is_within(base, target):
         return target
     return None
 

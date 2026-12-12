@@ -1172,7 +1172,7 @@ def _prepare_openai_messages(
 
 
 def _emit_native_tool_progress(
-    callback: Optional[Callable[[str, str], None]],
+    callback: Optional[Callable[..., None]],
     state: Dict[int, Tuple[float, int]],
     idx: int,
     name: str,
@@ -1187,12 +1187,17 @@ def _emit_native_tool_progress(
     if callback is None or not name:
         return
     now = time.time()
+    is_new = idx not in state
+    is_complete = bool(arguments and arguments.rstrip().endswith("}"))
     last_t, last_len = state.get(idx, (0.0, -1))
-    if (now - last_t) < 0.08 and (len(arguments) - last_len) < 512:
+    if not is_new and not is_complete and (now - last_t) < 0.08 and (len(arguments) - last_len) < 512:
         return
     state[idx] = (now, len(arguments))
     try:
-        callback(str(name), str(arguments))
+        try:
+            callback(str(name), str(arguments), idx)
+        except TypeError:
+            callback(str(name), str(arguments))
     except Exception:
         pass
 

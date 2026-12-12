@@ -19,6 +19,28 @@ _LSP_SERVERS: Dict[str, List[List[str]]] = {
     "jsts": [
         ["typescript-language-server", "--stdio"],
     ],
+    "rust": [
+        ["rust-analyzer"],
+    ],
+    "go": [
+        ["gopls"],
+    ],
+    "cpp": [
+        ["clangd"],
+    ],
+    "java": [
+        ["jdtls"],
+    ],
+    "csharp": [
+        ["csharp-ls"],
+        ["omnisharp", "-lsp"],
+    ],
+    "php": [
+        ["intelephense", "--stdio"],
+    ],
+    "ruby": [
+        ["solargraph", "stdio"],
+    ],
 }
 
 _EXT_TO_LANG: Dict[str, Tuple[str, str]] = {
@@ -28,6 +50,20 @@ _EXT_TO_LANG: Dict[str, Tuple[str, str]] = {
     ".tsx": ("jsts", "typescriptreact"),
     ".js": ("jsts", "javascript"),
     ".jsx": ("jsts", "javascriptreact"),
+    ".mjs": ("jsts", "javascript"),
+    ".cjs": ("jsts", "javascript"),
+    ".rs": ("rust", "rust"),
+    ".go": ("go", "go"),
+    ".c": ("cpp", "c"),
+    ".h": ("cpp", "c"),
+    ".cpp": ("cpp", "cpp"),
+    ".hpp": ("cpp", "cpp"),
+    ".cc": ("cpp", "cpp"),
+    ".cxx": ("cpp", "cpp"),
+    ".java": ("java", "java"),
+    ".cs": ("csharp", "csharp"),
+    ".php": ("php", "php"),
+    ".rb": ("ruby", "ruby"),
 }
 
 _LSP_CLIENTS: Dict[Tuple[str, str], "PersistentLSPClient"] = {}
@@ -35,6 +71,21 @@ _LSP_REGISTRY_LOCK = threading.Lock()
 
 
 def _detect_lsp_command(lang_group: str) -> Optional[List[str]]:
+    try:
+        from ..core.settings import get_settings
+        cfg_servers = (get_settings().config.get("lsp") or {}).get("servers") or {}
+        if isinstance(cfg_servers, dict) and lang_group in cfg_servers:
+            custom = cfg_servers[lang_group]
+            if isinstance(custom, str) and custom.strip():
+                parts = custom.strip().split()
+                if shutil.which(parts[0]) is not None:
+                    return parts
+            elif isinstance(custom, list) and custom:
+                parts = [str(x) for x in custom if str(x).strip()]
+                if parts and shutil.which(parts[0]) is not None:
+                    return parts
+    except Exception:
+        pass
     for cmd in _LSP_SERVERS.get(lang_group, []):
         if shutil.which(cmd[0]) is not None:
             return cmd
@@ -95,7 +146,13 @@ class PersistentLSPClient:
                         "textDocument": {
                             "publishDiagnostics": {"relatedInformation": True},
                             "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
-                        }
+                            "definition": {"linkSupport": True},
+                            "references": {},
+                            "hover": {"contentFormat": ["markdown", "plaintext"]},
+                        },
+                        "workspace": {
+                            "symbol": {},
+                        },
                     },
                 },
                 timeout=4.0,
@@ -290,6 +347,134 @@ class PersistentLSPClient:
         _collect(res)
         return sorted(out, key=lambda s: s["start_line"])
 
+    def _uri_to_relpath(self, uri: str) -> str:
+        from urllib.parse import unquote, urlparse
+        raw = str(uri or "")
+        if raw.startswith("file://"):
+            parsed = urlparse(raw)
+            path = unquote(parsed.path or "")
+            if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+        else:
+            path = raw
+        try:
+            return os.path.relpath(os.path.abspath(path), self.workdir)
+        except Exception:
+            return path
+
+    def _normalize_locations(self, res: Any) -> List[Dict[str, Any]]:
+        if not res:
+            return []
+        items = res if isinstance(res, list) else [res]
+        out: List[Dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            uri = item.get("uri") or item.get("targetUri") or ""
+            rng = item.get("range") or item.get("targetSelectionRange") or item.get("targetRange") or {}
+            start = rng.get("start") or {}
+            line = int(start.get("line", 0)) + 1
+            col = int(start.get("character", 0)) + 1
+            if uri:
+                out.append({
+                    "filepath": self._uri_to_relpath(str(uri)),
+                    "line": line,
+                    "character": col,
+                })
+        return out
+
+    def get_definition(self, file_path: str, language_id: str, line: int, character: int) -> List[Dict[str, Any]]:
+        if not self.start():
+            return []
+        uri = self._sync_file(file_path, language_id)
+        res = self._request(
+            "textDocument/definition",
+            {
+                "textDocument": {"uri": uri},
+                "position": {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)},
+            },
+            timeout=2.5,
+        )
+        return self._normalize_locations(res)
+
+    def get_references(
+        self,
+        file_path: str,
+        language_id: str,
+        line: int,
+        character: int,
+        include_declaration: bool = True,
+    ) -> List[Dict[str, Any]]:
+        if not self.start():
+            return []
+        uri = self._sync_file(file_path, language_id)
+        res = self._request(
+            "textDocument/references",
+            {
+                "textDocument": {"uri": uri},
+                "position": {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)},
+                "context": {"includeDeclaration": bool(include_declaration)},
+            },
+            timeout=3.0,
+        )
+        return self._normalize_locations(res)
+
+    def get_hover(self, file_path: str, language_id: str, line: int, character: int) -> str:
+        if not self.start():
+            return ""
+        uri = self._sync_file(file_path, language_id)
+        res = self._request(
+            "textDocument/hover",
+            {
+                "textDocument": {"uri": uri},
+                "position": {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)},
+            },
+            timeout=2.0,
+        )
+        if not isinstance(res, dict):
+            return ""
+        contents = res.get("contents")
+        if isinstance(contents, str):
+            return contents.strip()
+        if isinstance(contents, dict):
+            return str(contents.get("value") or "").strip()
+        if isinstance(contents, list):
+            parts = []
+            for c in contents:
+                if isinstance(c, str):
+                    parts.append(c.strip())
+                elif isinstance(c, dict):
+                    parts.append(str(c.get("value") or "").strip())
+            return "\n".join(p for p in parts if p)
+        return ""
+
+    def get_workspace_symbols(self, query: str, limit: int = 25) -> List[Dict[str, Any]]:
+        if not self.start():
+            return []
+        res = self._request("workspace/symbol", {"query": str(query or "")}, timeout=2.5)
+        if not isinstance(res, list):
+            return []
+        kind_map = {5: "class", 6: "method", 12: "function", 13: "variable"}
+        out: List[Dict[str, Any]] = []
+        for item in res[:limit]:
+            if not isinstance(item, dict):
+                continue
+            loc = item.get("location") or {}
+            uri = loc.get("uri") or ""
+            rng = loc.get("range") or {}
+            start_line = int((rng.get("start") or {}).get("line", 0)) + 1
+            start_col = int((rng.get("start") or {}).get("character", 0)) + 1
+            out.append({
+                "name": str(item.get("name") or ""),
+                "filepath": self._uri_to_relpath(str(uri)) if uri else "",
+                "symbol_type": kind_map.get(int(item.get("kind", 0) or 0), "symbol"),
+                "start_line": start_line,
+                "start_col": start_col,
+                "signature": str(item.get("containerName") or item.get("name") or ""),
+                "source": "lsp",
+            })
+        return out
+
 
 def get_lsp_client(file_path: str, workdir: Optional[str] = None) -> Tuple[Optional[PersistentLSPClient], str]:
     ext = os.path.splitext(file_path)[1].lower()
@@ -433,9 +618,9 @@ _IGNORED_DIRS = {
 }
 
 _CODE_EXTS = {
-    ".py", ".pyw", ".js", ".ts", ".jsx", ".tsx",
+    ".py", ".pyw", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs",
     ".json", ".toml", ".md", ".yaml", ".yml",
-    ".c", ".cpp", ".h", ".hpp", ".rs", ".go", ".java",
+    ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".rs", ".go", ".java", ".cs", ".php", ".rb",
 }
 
 
@@ -488,8 +673,79 @@ def get_document_symbols(file_path: str, workdir: Optional[str] = None) -> List[
         return []
 
 
-def find_references(symbol: str, workdir: str = ".", limit: int = 30) -> List[Dict[str, Any]]:
-    """Find whole-word references to a symbol across workspace code files."""
+def get_lsp_definition(
+    file_path: str,
+    line: int,
+    character: int = 1,
+    workdir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Resolve symbol definition via LSP `textDocument/definition`."""
+    abs_workdir = os.path.abspath(workdir) if workdir else os.path.dirname(os.path.abspath(file_path))
+    full_path = file_path if os.path.isabs(file_path) else os.path.join(abs_workdir, file_path)
+    if not os.path.isfile(full_path):
+        return []
+    try:
+        client, lang_id = get_lsp_client(full_path, abs_workdir)
+        if client is not None and lang_id:
+            return client.get_definition(full_path, lang_id, line, character)
+    except Exception:
+        pass
+    return []
+
+
+def get_lsp_hover(
+    file_path: str,
+    line: int,
+    character: int = 1,
+    workdir: Optional[str] = None,
+) -> str:
+    """Resolve type/signature/docstring hover info via LSP `textDocument/hover`."""
+    abs_workdir = os.path.abspath(workdir) if workdir else os.path.dirname(os.path.abspath(file_path))
+    full_path = file_path if os.path.isabs(file_path) else os.path.join(abs_workdir, file_path)
+    if not os.path.isfile(full_path):
+        return ""
+    try:
+        client, lang_id = get_lsp_client(full_path, abs_workdir)
+        if client is not None and lang_id:
+            return client.get_hover(full_path, lang_id, line, character)
+    except Exception:
+        pass
+    return ""
+
+
+def get_lsp_workspace_symbols(
+    query: str,
+    workdir: str = ".",
+    limit: int = 25,
+) -> List[Dict[str, Any]]:
+    """Query active (or Python/JSTS) LSP clients for `workspace/symbol` matches."""
+    clean = (query or "").strip()
+    if not clean:
+        return []
+    abs_workdir = os.path.abspath(workdir or ".")
+    results: List[Dict[str, Any]] = []
+    with _LSP_REGISTRY_LOCK:
+        active = [c for (_lg, wd), c in _LSP_CLIENTS.items() if wd == abs_workdir]
+    for client in active:
+        try:
+            syms = client.get_workspace_symbols(clean, limit=limit)
+            results.extend(syms)
+            if len(results) >= limit:
+                return results[:limit]
+        except Exception:
+            continue
+    return results[:limit]
+
+
+def find_references(
+    symbol: str,
+    workdir: str = ".",
+    limit: int = 30,
+    file_path: Optional[str] = None,
+    line: Optional[int] = None,
+    character: int = 1,
+) -> List[Dict[str, Any]]:
+    """Find references via LSP `textDocument/references` when a position is known, else fallback to regex scan."""
     clean = (symbol or "").strip()
     if not clean or len(clean) > 120:
         return []
@@ -497,6 +753,18 @@ def find_references(symbol: str, workdir: str = ".", limit: int = 30) -> List[Di
     abs_workdir = os.path.abspath(workdir or ".")
     if not os.path.isdir(abs_workdir):
         return []
+
+    if file_path and line is not None:
+        full_path = file_path if os.path.isabs(file_path) else os.path.join(abs_workdir, file_path)
+        if os.path.isfile(full_path):
+            try:
+                client, lang_id = get_lsp_client(full_path, abs_workdir)
+                if client is not None and lang_id:
+                    lsp_refs = client.get_references(full_path, lang_id, int(line), int(character))
+                    if lsp_refs:
+                        return lsp_refs[:limit]
+            except Exception:
+                pass
 
     pattern = re.compile(rf"\b{re.escape(clean)}\b")
     refs: List[Dict[str, Any]] = []

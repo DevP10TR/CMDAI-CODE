@@ -38,12 +38,12 @@ class VSCodeMenuModal(ModalScreen[Optional[str]]):
         width: 38;
         height: auto;
         max-height: 20;
-        background: #161b22;
+        background: #0d1117;
         border: none;
         padding: 0;
     }
     #menu-options {
-        background: #161b22;
+        background: #0d1117;
         color: #c9d1d9;
         border: none;
         height: auto;
@@ -55,7 +55,7 @@ class VSCodeMenuModal(ModalScreen[Optional[str]]):
         border: none;
     }
     #menu-options > .option-list--option-highlighted {
-        background: #1f6feb;
+        background: #253449;
         color: #ffffff;
     }
     """

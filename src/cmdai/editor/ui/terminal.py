@@ -7,7 +7,7 @@ import asyncio
 from typing import List, Optional, Set
 from textual import on
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from .clickable import MouseActivatable
 from textual.widgets import Static, Input, RichLog
 from textual.message import Message
@@ -137,28 +137,45 @@ class EditorBottomTerminal(Vertical):
         height: 100%;
         background: #0d1117;
         border: none;
+        padding: 0;
+    }
+    #term-scroll {
+        width: 100%;
+        height: 1fr;
+        background: #0d1117;
         padding: 0 1;
+        overflow-x: hidden;
+        scrollbar-size-vertical: 1;
+        scrollbar-size-horizontal: 0;
+        scrollbar-color: #30363d;
+        scrollbar-background: #0d1117;
     }
     #term-output-log {
         width: 100%;
-        height: 1fr;
-        background: #090d13;
+        height: auto;
+        background: transparent;
         color: #c9d1d9;
-        scrollbar-size-vertical: 1;
-        scrollbar-color: #30363d;
-        padding: 0 1;
+        padding: 0;
+        overflow-x: hidden;
+        overflow-y: hidden;
+        scrollbar-size-vertical: 0;
+        scrollbar-size-horizontal: 0;
     }
 
     #term-input-row {
         height: 1;
         background: transparent;
-        padding: 0 1;
+        padding: 0;
         align: left middle;
     }
     #term-prompt-prefix {
         width: auto;
-        color: #3fb950;
-        text-style: bold;
+        height: 1;
+        max-width: 50%;
+        color: #e6edf3;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+        overflow: hidden;
         margin-right: 1;
     }
     #term-command-input {
@@ -194,17 +211,24 @@ class EditorBottomTerminal(Vertical):
         self._sentinel: Optional[str] = None
         self._pending_cwd: Optional[tuple] = None
         self._eats_prompt: bool = True
-        self.shell_prompt: str = "PS >"
+        self.shell_prompt: str = self._prompt_for(self.workdir)
+        self._pending_echo: Optional[str] = None
         self._argv: List[str] = []
+
+    def _prompt_for(self, path: str) -> str:
+        """Normal PowerShell-style prompt with the current directory."""
+        return f"PS {path}> "
 
     def compose(self) -> ComposeResult:
 
-        yield RichLog(id="term-output-log", markup=True, highlight=True, wrap=True)
+        with VerticalScroll(id="term-scroll"):
+            yield RichLog(id="term-output-log", markup=True, highlight=True,
+                          wrap=True, max_lines=5000)
 
-        with Horizontal(id="term-input-row"):
-            yield Static("PS >", id="term-prompt-prefix")
+            with Horizontal(id="term-input-row"):
+                yield Static(Text(self.shell_prompt), id="term-prompt-prefix")
 
-            yield Input(id="term-command-input")
+                yield Input(id="term-command-input")
 
     _PS_BOOT = (
         "$OutputEncoding = [Console]::OutputEncoding = "
@@ -220,8 +244,8 @@ class EditorBottomTerminal(Vertical):
     def _shells_for_windows(self) -> tuple:
 
         for exe, prompt in (
-            ("pwsh.exe", "PS >"),
-            ("powershell.exe", "PS >"),
+            ("pwsh.exe", self._prompt_for(self.workdir)),
+            ("powershell.exe", self._prompt_for(self.workdir)),
             ("bash.exe", "$ "),
         ):
             path = _which(exe)
@@ -230,27 +254,37 @@ class EditorBottomTerminal(Vertical):
             if exe == "bash.exe":
                 return [path, "--norc", "--noprofile"], prompt
 
-            return [path, "-NoLogo", "-NoProfile", "-NoExit", "-Command", self._PS_BOOT],\
-                prompt
+            return [path, "-NoProfile", "-NoExit"], prompt
 
-        return [_which("cmd.exe") or "cmd.exe", "/Q", "/K", "prompt"], "PS >"
+        return [_which("cmd.exe") or "cmd.exe", "/Q", "/K", "prompt"], self._prompt_for(self.workdir)
 
     def on_mount(self) -> None:
-        log = self.query_one("#term-output-log", RichLog)
         argv, self.shell_prompt = self._shells_for_windows()
-        exe = os.path.basename(argv[0])
-        log.write(Text.from_markup(
-            f"[bold #58a6ff]CMDAI Integrated Terminal[/] [dim]{exe} · persistent session[/]"))
-        log.write(Text.from_markup(f"[dim]Working directory: {self.workdir}[/]\n"))
         self.set_prompt(self.shell_prompt)
         self.call_after_refresh(self._start_shell, argv)
 
     def set_prompt(self, prompt: str) -> None:
         self.shell_prompt = prompt
         try:
-            self.query_one("#term-prompt-prefix", Static).update(prompt)
+            self.query_one("#term-prompt-prefix", Static).update(Text(prompt))
         except Exception:
             pass
+
+    @staticmethod
+    def _single_quote(value: str) -> str:
+        return value.replace("'", "''")
+
+    async def _apply_shell_prompt(self) -> None:
+        if self._proc is None:
+            return
+        exe = os.path.basename(self._argv[0]).lower() if self._argv else ""
+        prompt = self._single_quote(self.shell_prompt)
+        if exe.startswith("bash"):
+            await self._write(f"PS1='{prompt}'\n")
+        elif exe == "cmd.exe":
+            await self._write(f"prompt {self.shell_prompt}\n")
+        else:
+            await self._write(f"function global:prompt {{ '{prompt}' }}\n")
 
     async def _start_shell(self, argv: List[str]) -> None:
 
@@ -277,12 +311,13 @@ class EditorBottomTerminal(Vertical):
         self._pump = asyncio.create_task(self._pump_output())
 
         exe = os.path.basename(argv[0]).lower()
-        if exe.startswith("bash"):
-            await self._write(f"PS1='{self.shell_prompt}'\n")
-        elif exe == "cmd.exe":
-            await self._write(f"prompt {self.shell_prompt}\n")
-        else:
-            await self._write(f"function global:prompt {{ '{self.shell_prompt}' }}\n")
+        if exe in ("powershell.exe", "pwsh.exe"):
+            # Starting without -Command lets PowerShell print its normal
+            # banner (Windows PowerShell 5.1 / copyright), like a regular
+            # terminal window. The setup command is echoed by the shell and
+            # filtered out in `_strip_prompt_echo`.
+            await self._write(self._PS_BOOT + "\n")
+        await self._apply_shell_prompt()
 
     async def _write(self, data: str) -> None:
         if self._proc is None or self._proc.stdin is None:
@@ -307,15 +342,17 @@ class EditorBottomTerminal(Vertical):
                 break
             line = _printable(raw.decode("utf-8", "replace").rstrip("\r\n"))
             if self._sentinel and self._sentinel in line:
+                if line.strip() != self._sentinel:
+                    # The shell echoes the `Write-Output '<sentinel>'`
+                    # command itself; keep waiting for the bare sentinel.
+                    continue
 
-                out = "\n".join(pending)
-                pending = []
                 self._sentinel = None
+                self._pending_echo = None
                 if self._pending_cwd:
-                    self._sync_cwd(out)
+                    await self._sync_cwd("\n".join(pending))
                     self._pending_cwd = None
-                else:
-                    self._flush(out)
+                pending = []
                 continue
 
             echo = self._strip_prompt_echo(line)
@@ -323,21 +360,52 @@ class EditorBottomTerminal(Vertical):
                 continue
             line = echo
 
-            pending.append(line)
-        self._flush("\n".join(pending))
+            if self._pending_echo is not None and line.strip() == self._pending_echo:
+                # The shell echoes the command we just wrote; the UI has
+                # already printed the prompt line for it.
+                self._pending_echo = None
+                continue
+
+            if self._pending_cwd:
+                # `cd` output is the new path, consumed by `_sync_cwd`;
+                # it must not be printed as command output.
+                pending.append(line)
+            else:
+                self._write_line(line)
+        if pending:
+            self._flush("\n".join(pending))
+
+    def _write_line(self, line: str) -> None:
+        log = self.query_one("#term-output-log", RichLog)
+        log.write(_ansi_to_rich(line))
+        self._scroll_to_end()
 
     def _strip_prompt_echo(self, line: str) -> Optional[str]:
 
+        if "function global:prompt" in line or "PS1=" in line:
+            # Prompt setup written to the shell's stdin, echoed back by
+            # PowerShell/bash. It is not terminal output. The line may be
+            # prefixed with the previous prompt, so match the payload
+            # anywhere in the line.
+            return None
+        if line.startswith("PS ") and line.rstrip().endswith(">"):
+            # A bare prompt from the previous directory (printed before the
+            # new prompt function took effect).
+            return None
+        if line.startswith("$OutputEncoding") or "Remove-Module PSReadLine" in line:
+            # Boot command (UTF-8 output + PSReadLine) echoed by PowerShell.
+            return None
         prompt = self.shell_prompt
         if not prompt:
             return line
         bare = line.rstrip()
-        if bare == prompt or bare == prompt.strip():
-            return None
-        if bare.startswith(prompt + " "):
+        if bare == prompt or bare == prompt.rstrip():
             return None
         if bare.startswith(prompt):
-            return bare[len(prompt):].lstrip()
+            rest = bare[len(prompt):].lstrip()
+            if rest.startswith("function global:prompt") or rest.startswith("PS1="):
+                return None
+            return rest
         return line
 
     def _flush(self, text: str) -> None:
@@ -347,29 +415,41 @@ class EditorBottomTerminal(Vertical):
         log = self.query_one("#term-output-log", RichLog)
         for line in text.split("\n"):
             log.write(_ansi_to_rich(line))
+        self._scroll_to_end()
 
-    def _sync_cwd(self, out: str) -> None:
+    def _scroll_to_end(self) -> None:
+        try:
+            self.query_one("#term-scroll", VerticalScroll).scroll_end(animate=False)
+        except Exception:
+            pass
+
+    async def _sync_cwd(self, out: str) -> None:
 
         candidate = out.strip().splitlines()[-1].strip() if out.strip() else ""
         if candidate and os.path.isdir(candidate):
             self.workdir = os.path.abspath(candidate)
+        self.set_prompt(self._prompt_for(self.workdir))
+        await self._apply_shell_prompt()
         self._refresh_cwd_label()
 
     def focus_input(self) -> None:
         self._refresh_cwd_label()
         inp = self.query_one("#term-command-input", Input)
         inp.focus()
+        self.call_after_refresh(self._scroll_to_end)
 
     def write_output(self, text: str) -> None:
 
         log = self.query_one("#term-output-log", RichLog)
         log.write(text)
+        self._scroll_to_end()
 
     def write_run_header(self, display: str) -> None:
 
         log = self.query_one("#term-output-log", RichLog)
         log.write(Text.from_markup(
             f"[bold #3fb950]RUN[/] [dim]{display}[/]"))
+        self._scroll_to_end()
 
     def _short_cwd(self, path: str) -> str:
 
@@ -438,8 +518,12 @@ class EditorBottomTerminal(Vertical):
         self.history_index = len(self.command_history)
 
         log = self.query_one("#term-output-log", RichLog)
-        log.write(Text.from_markup(
-            f"[bold #3fb950]{self.shell_prompt}[/] [bold #e6edf3]{raw_cmd}[/]"))
+        echo = Text()
+        echo.append(self.shell_prompt, style="#e6edf3")
+        echo.append(raw_cmd, style="bold #ffffff")
+        log.write(echo)
+        self._pending_echo = raw_cmd
+        self._scroll_to_end()
 
         if raw_cmd.lower() in ("exit", "quit"):
             self.action_dismiss_terminal()
@@ -455,7 +539,7 @@ class EditorBottomTerminal(Vertical):
         is_cd = raw_cmd.lower().startswith("cd ") or raw_cmd.lower() == "cd"
         if is_cd:
 
-            self._pending_cd = ("", "")
+            self._pending_cwd = ("", "")
             payload = f"{raw_cmd}; $PWD.Path"
         else:
             payload = raw_cmd

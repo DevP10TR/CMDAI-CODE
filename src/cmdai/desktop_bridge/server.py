@@ -48,6 +48,7 @@ from cmdai.core.capabilities import (
 )
 from cmdai.core.checkpoints import CheckpointManager
 from cmdai.core.model_paths import list_gguf_files
+from cmdai.core.path_utils import is_within, normalize_separators
 from cmdai.core.providers import PROVIDERS_CATALOG, load_custom_providers
 from cmdai.core.pty_terminal import get_pty_terminal
 from cmdai.core.sessions import SessionManager, clean_title_from_prompt, format_relative_time
@@ -449,13 +450,11 @@ def _build_providers_payload(settings_mgr: SettingsManager, force_refresh: bool 
 
 
 def _safe_resolve(workdir: Path, rel_path: str) -> Path:
-    clean = (rel_path or "").strip().lstrip("/\\")
+    clean = normalize_separators(rel_path).lstrip("/\\")
     target = (workdir / clean).resolve()
     root_res = workdir.resolve()
-    try:
-        target.relative_to(root_res)
-    except ValueError as exc:
-        raise HTTPException(status_code=403, detail="Path outside workspace root") from exc
+    if not is_within(str(root_res), str(target)):
+        raise HTTPException(status_code=403, detail="Path outside workspace root")
     return target
 
 

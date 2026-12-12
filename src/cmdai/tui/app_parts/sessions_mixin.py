@@ -31,6 +31,7 @@ from ...core.capabilities import (
     normalize_level,
 )
 from ...core.engine import SimpleGGUFLoader
+from ...core.path_utils import normalize_separators
 from ...core.providers import PROVIDERS_CATALOG, stream_chat_completion
 from ...core.resource_limits import (
     build_summarization_payload,
@@ -779,7 +780,8 @@ class SessionsMixin:
             self._turn_snapshots = {}
         if not hasattr(self, "_snapshot_lock"):
             self._snapshot_lock = threading.Lock()
-        full_p = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.workdir, path))
+        clean_path = normalize_separators(path)
+        full_p = os.path.normpath(clean_path if os.path.isabs(clean_path) else os.path.join(self.workdir, clean_path))
         with self._snapshot_lock:
             snap = self._turn_snapshots.setdefault(int(turn_id), {})
             if full_p in snap:
@@ -815,7 +817,12 @@ class SessionsMixin:
         if from_turn > 0 and from_turn in snapshots:
             baseline = snapshots[from_turn]
             # Collect all candidate paths currently in workdir or touched in >= from_turn
-            ignored_dirs = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".cmdai_code_project", ".gemini"}
+            ignored_dirs = {
+                ".git", "node_modules", ".venv", "venv", "__pycache__",
+                ".pytest_cache", ".ruff_cache", ".cmdai_code_project",
+                ".cmdaicode", ".gemini", "models", "cache", "logs", "dist", "build",
+                ".next", "target",
+            }
             current_files = set()
             try:
                 for root, dirs, files in os.walk(self.workdir):
@@ -888,23 +895,51 @@ class SessionsMixin:
             except Exception:
                 pass
 
+        rel_map: Dict[str, str] = {}
         for f in targets:
-            full_p = os.path.join(self.workdir, f) if not os.path.isabs(f) else f
+            clean_f = normalize_separators(f)
+            full_p = os.path.join(self.workdir, clean_f) if not os.path.isabs(clean_f) else clean_f
             rel = self._safe_relpath(full_p)
-            if rel is None:
-                continue
+            if rel is not None:
+                rel_map[rel] = full_p
+
+        if rel_map:
+            tracked_set = set()
             try:
-                check_tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rel], cwd=self.workdir, capture_output=True)
-                if check_tracked.returncode == 0:
-                    res = subprocess.run(["git", "checkout", "HEAD", "--", rel], cwd=self.workdir, capture_output=True)
-                    if res.returncode == 0:
-                        reverted.append(rel)
-                else:
-                    if os.path.exists(full_p):
-                        os.remove(full_p)
-                        reverted.append(rel)
+                ls_res = subprocess.run(
+                    ["git", "ls-files", "--", *list(rel_map.keys())],
+                    cwd=self.workdir,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if ls_res.returncode == 0:
+                    tracked_set = {line.strip() for line in ls_res.stdout.splitlines() if line.strip()}
             except Exception:
                 pass
+
+            tracked_rels = [r for r in rel_map if r in tracked_set]
+            if tracked_rels:
+                try:
+                    res = subprocess.run(
+                        ["git", "checkout", "HEAD", "--", *tracked_rels],
+                        cwd=self.workdir,
+                        capture_output=True,
+                    )
+                    if res.returncode == 0:
+                        reverted.extend(tracked_rels)
+                except Exception:
+                    pass
+
+            for rel, full_p in rel_map.items():
+                if rel not in tracked_set:
+                    try:
+                        if os.path.exists(full_p):
+                            os.remove(full_p)
+                            reverted.append(rel)
+                    except Exception:
+                        pass
 
         if hasattr(self, "_last_modified_files"):
             self._last_modified_files.clear()
@@ -1600,6 +1635,8 @@ class SessionsMixin:
                 sess_time = ""
         self._current_session_time_str = sess_time
         sess_dir = data.get("directory") or data.get("workdir")
+        if sess_dir:
+            sess_dir = normalize_separators(str(sess_dir))
         if sess_dir and os.path.isdir(str(sess_dir)):
             try:
                 new_workdir = os.path.abspath(str(sess_dir))

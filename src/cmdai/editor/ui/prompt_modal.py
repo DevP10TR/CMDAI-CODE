@@ -10,20 +10,22 @@ class PromptOverlay(Vertical):
 
     DEFAULT_CSS = """PromptOverlay {
         layer: overlay;
-        width: auto;
-        height: auto;
+        width: 100%;
+        height: 100%;
         background: transparent;
+        align: center middle;
         display: none;
     }
     PromptOverlay.open {
         display: block;
     }
     #prompt-dialog {
-        width: auto;
+        width: 62;
+        max-width: 90%;
         height: auto;
-        background: #161b22;
-        border: round #30363d;
-        padding: 0 2;
+        background: #0d1117;
+        border: none;
+        padding: 1 2;
     }
     #prompt-head {
         width: 100%;
@@ -31,7 +33,7 @@ class PromptOverlay(Vertical):
     }
     #prompt-title {
         width: 1fr;
-        color: #58a6ff;
+        color: #e6edf3;
         text-style: bold;
     }
 
@@ -44,34 +46,45 @@ class PromptOverlay(Vertical):
         width: 100%;
         height: 1;
         color: #6e7681;
+        margin-bottom: 1;
     }
 
     #prompt-input {
-        width: 52;
-        height: 3;
+        width: 100%;
+        height: 1;
         background: #0d1117;
         color: #e6edf3;
-        border: round #21262d;
+        border: none;
         padding: 0 1;
     }
     #prompt-input:focus {
-        border: round #58a6ff;
+        background: #0d1117;
+        border: none;
+    }
+    #prompt-input .input--cursor {
+        background: #ffffff;
+        color: #0d1117;
     }
 
     #prompt-actions {
         width: 100%;
-        height: 1;
-        align-horizontal: center;
+        height: 2;
+        margin-top: 1;
+        border-top: solid #21262d;
+        padding: 0;
     }
     #prompt-ok {
-        width: 12;
+        width: 100%;
         height: 1;
+        min-height: 1;
         border: none;
-        background: #238636;
-        color: #ffffff;
+        background: #1b3826;
+        color: #7ee787;
+        text-style: bold;
     }
-    #prompt-ok:hover {
-        background: #2ea043;
+    #prompt-ok:hover, #prompt-ok:focus {
+        background: #234730;
+        color: #ffffff;
     }
 """
 
@@ -102,7 +115,7 @@ class PromptOverlay(Vertical):
             yield Static("", id="prompt-target")
             yield Input(id="prompt-input")
             with Horizontal(id="prompt-actions"):
-                yield Button("create", id="prompt-ok")
+                yield Button("Create", id="prompt-ok")
 
     def open(self, title: str, on_submit, placeholder: str = "",
              default_value: str = "", target: str = "") -> None:
@@ -149,18 +162,12 @@ class PromptOverlay(Vertical):
 
     def _reposition(self) -> None:
 
-        dialog = self.query_one("#prompt-dialog")
-
-        w, h = dialog.region.width, dialog.region.height
-        screen_w, screen_h = self.screen.size.width, self.screen.size.height
-        if not w or not h:
-            return
-        self.styles.margin = Spacing(
-            max(0, (screen_h - h) // 2),
-            0,
-            0,
-            max(0, (screen_w - w) // 2),
-        )
+        # The overlay fills the screen and centers its child; the dialog
+        # must not carry margins or it would drift off-center.
+        try:
+            self.query_one("#prompt-dialog").styles.margin = Spacing()
+        except Exception:
+            pass
 
     def is_open(self) -> bool:
         return self.has_class("open")
