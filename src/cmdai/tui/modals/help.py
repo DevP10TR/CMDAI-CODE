@@ -49,6 +49,7 @@ COMMANDS_DOC: Dict[str, str] = {
     "/mcp": "MCP servers status and configuration",
     "/custom": "Create or manage custom slash commands (.cmdaicode/commands/*.md) and hooks",
     "/plugins": "Enable, disable, create or delete local plugins (.cmdaicode/plugins)",
+    "/oauth": "Connect, manage, or remove OAuth provider accounts (Copilot, OpenRouter)",
     "/memory": "View and manage cross-session project memory (.cmdaicode/memory.md)",
     "/rules": "View and edit project instructions (AGENTS.md)",
     "/settings": "Configure application settings",
@@ -218,7 +219,7 @@ HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
     ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),
-    ("Configuration & Engine", ["/settings", "/loader", "/update", "/updatesettings", "/changelog", "/mcp", "/custom", "/plugins", "/exit"]),
+    ("Configuration & Engine", ["/settings", "/loader", "/update", "/updatesettings", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),
     ("Keyboard Shortcuts", list(SHORTCUTS_DOC.keys())),
 ]
 

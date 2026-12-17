@@ -152,7 +152,7 @@ Screen {
     background: #161b22;
     border: none;
     padding: 0;
-    margin-bottom: 1;
+    margin-bottom: 0;
 }
 
 #hero-prompt-input, #hero-prompt-input:focus, #hero-prompt-input.-focus {
@@ -196,9 +196,12 @@ Screen {
 }
 
 #hero-meta-right {
-    width: auto;
+    width: 100%;
+    height: 1;
     color: #484f58;
     text-align: right;
+    margin: 0;
+    padding: 0 1;
 }
 
 /* ═════════════════════════════════════════════════════════════
@@ -736,10 +739,23 @@ HintRow.selected, .cmd-hint.selected {
     color: #ffffff;
 }
 
+#chat-bottom-row {
+    width: 100%;
+    height: 1;
+    margin: 0;
+    padding: 0;
+}
+
+#chat-bottom-row #bottom-status-bar {
+    width: 1fr;
+}
+
 #input-meta-right {
     width: auto;
+    height: 1;
     color: #484f58;
-    text-align: right;
+    text-align: left;
+    margin: 0 1 0 0;
 }
 
 #hero-meta-mic, #input-meta-mic {

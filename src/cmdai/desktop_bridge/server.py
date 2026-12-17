@@ -706,6 +706,18 @@ class CheckpointRestoreReq(BaseModel):
     checkpoint_id: str
 
 
+class AgentChangeRevertReq(BaseModel):
+    path: str = ""
+    turn_id: str = ""
+    paths: Optional[List[str]] = None
+
+
+class AgentChangesApplyReq(BaseModel):
+    paths: Optional[List[str]] = None
+    turn_id: str = ""
+    checkpoint_id: str
+
+
 class McpAddReq(BaseModel):
     name: str
     command: str
@@ -894,6 +906,10 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         "known_workspaces": [resolved_workdir, resolved_root, resolved_root.parent / "CMDAI CODE"],
         "subagents": [],
         "pending_approvals": {},
+        # Per-turn file changes awaiting user approval (Web UI review panel).
+        "turn_changes": [],
+        "turn_changes_turn_id": "",
+        "turn_change_preimages": {},
         "share_procs": [],
         "hf_download": {"running": False, "repo_id": "", "filename": "", "pct": 0.0, "status": "idle", "error": "", "path": ""},
     }
@@ -1147,7 +1163,96 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                 )
         return {"ok": True, "provider": provider_id, "models": models_meta}
 
-    @app.post("/api/agent/respond")
+    @app.get("/api/agent/changes")
+    def agent_changes_endpoint() -> Dict[str, Any]:
+        """File changes produced by the agent in the current turn, pending review."""
+        return {
+            "ok": True,
+            "turn_id": state["turn_changes_turn_id"],
+            "changes": [
+                {
+                    "path": c.get("path", ""),
+                    "action": c.get("action", "modified"),
+                    "added": int(c.get("added") or 0),
+                    "removed": int(c.get("removed") or 0),
+                }
+                for c in state["turn_changes"]
+            ],
+        }
+
+    @app.post("/api/agent/changes/apply")
+    def agent_changes_apply(req: AgentChangesApplyReq) -> Dict[str, Any]:
+        """Accept the reviewed changes: clear them from the pending list."""
+        wanted = [str(p or "").replace("\\", "/") for p in (req.paths or []) if str(p or "").strip()]
+        if wanted:
+            keep = [c for c in state["turn_changes"] if str(c.get("path") or "") not in wanted]
+        else:
+            keep = []
+            wanted = [str(c.get("path") or "") for c in state["turn_changes"]]
+        state["turn_changes"] = keep
+        for p in wanted:
+            state["turn_change_preimages"].pop(p, None)
+        return {"ok": True, "approved": wanted, "remaining": len(state["turn_changes"])}
+
+    @app.post("/api/agent/changes/revert")
+    def agent_changes_revert(req: AgentChangeRevertReq) -> Dict[str, Any]:
+        """Undo reviewed changes: delete created files, restore pre-images."""
+        wd: Path = state["workdir"]
+        wanted = list(req.paths or [])
+        single = str(req.path or "").strip().replace("\\", "/")
+        if single:
+            wanted.append(single)
+        if not wanted:
+            wanted = [str(c.get("path") or "") for c in state["turn_changes"]]
+        reverted: List[str] = []
+        failed: List[str] = []
+        for raw_rel in wanted:
+            rel = str(raw_rel or "").strip().replace("\\", "/").lstrip("./")
+            if not rel:
+                continue
+            abs_p = (wd / rel)
+            try:
+                pre = state["turn_change_preimages"].get(rel)
+                if pre is None:
+                    entry = next((c for c in state["turn_changes"] if c.get("path") == rel), None)
+                    if entry is None:
+                        failed.append(rel)
+                        continue
+                    if entry.get("action") == "created":
+                        pre = {"existed": False, "content": ""}
+                    else:
+                        failed.append(rel)
+                        continue
+                if pre.get("existed"):
+                    abs_p.parent.mkdir(parents=True, exist_ok=True)
+                    abs_p.write_text(str(pre.get("content") or ""), encoding="utf-8")
+                elif abs_p.is_file():
+                    abs_p.unlink()
+                    cur = abs_p.parent
+                    wd_abs = wd.resolve()
+                    while True:
+                        try:
+                            cur_res = cur.resolve()
+                        except Exception:
+                            break
+                        if cur_res == wd_abs or wd_abs not in cur_res.parents:
+                            break
+                        try:
+                            if any(cur_res.iterdir()):
+                                break
+                            cur_res.rmdir()
+                        except Exception:
+                            break
+                        cur = cur_res.parent
+                reverted.append(rel)
+            except Exception:
+                failed.append(rel)
+        state["turn_changes"] = [c for c in state["turn_changes"] if str(c.get("path") or "") not in reverted]
+        for p in reverted:
+            state["turn_change_preimages"].pop(p, None)
+        return {"ok": not failed, "reverted": reverted, "failed": failed, "remaining": len(state["turn_changes"])}
+
+    @app.get("/api/checkpoints/list")
     def agent_respond_approval(payload: Dict[str, Any]) -> Dict[str, Any]:
         req_id = str(payload.get("id") or "").strip()
         decision = payload.get("decision")
@@ -1489,7 +1594,11 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
 
     @app.post("/api/workspace/switch")
     def workspace_switch(req: WorkspaceSwitchReq) -> Dict[str, Any]:
-        target = Path(req.workdir).expanduser().resolve()
+        if str(req.workdir or "").strip() == "__withoutprojectweb__":
+            target = (Path(__file__).resolve().parents[3] / "withoutprojectweb").resolve()
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target = Path(req.workdir).expanduser().resolve()
         if not target.exists() and req.create_if_missing:
             try:
                 target.mkdir(parents=True, exist_ok=True)
@@ -2455,6 +2564,10 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                     try:
                         from cmdai.core.session_runtime import SessionRuntime
 
+                        state["turn_changes"] = []
+                        state["turn_change_preimages"] = {}
+                        state["turn_changes_turn_id"] = f"turn_{uuid.uuid4().hex[:8]}"
+
                         def _ask_handler(question: str = "", options: Optional[List[str]] = None, details: Optional[Dict[str, Any]] = None) -> Any:
                             req_id = f"apr_{uuid.uuid4().hex[:8]}"
                             ev = threading.Event()
@@ -2603,7 +2716,77 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                             removed = sum(1 for ln in uni.splitlines() if ln.startswith("-") and not ln.startswith("---")) if uni else 0
                             return {"path": fpath, "added": max(0, added), "removed": max(0, removed), "unified": uni}
 
+                        _FILE_CHANGE_TOOLS = ("write", "edit", "multi_edit", "patch")
+
+                        def _rel_ws(p_val: Any) -> str:
+                            s = str(p_val or "").strip()
+                            if not s:
+                                return ""
+                            try:
+                                cand = Path(s).expanduser()
+                                if not cand.is_absolute():
+                                    cand = (wd / cand)
+                                cand = cand.resolve()
+                                rel = cand.relative_to(wd.resolve())
+                                return rel.as_posix()
+                            except Exception:
+                                return s.replace("\\", "/")
+
+                        def _capture_preimage(p_val: Any) -> Optional[Dict[str, Any]]:
+                            """Snapshot a file before the agent overwrites it (for revert)."""
+                            rel = _rel_ws(p_val)
+                            if not rel:
+                                return None
+                            if rel in state["turn_change_preimages"]:
+                                return state["turn_change_preimages"][rel]
+                            abs_p = (wd / rel)
+                            rec: Dict[str, Any] = {"existed": False, "content": ""}
+                            try:
+                                if abs_p.is_file():
+                                    raw = abs_p.read_bytes()
+                                    if len(raw) <= 2 * 1024 * 1024:
+                                        rec = {"existed": True, "content": raw.decode("utf-8", errors="replace")}
+                                    else:
+                                        rec = {"existed": True, "content": ""}
+                            except Exception:
+                                pass
+                            state["turn_change_preimages"][rel] = rec
+                            return rec
+
+                        def _record_file_change(tool_name: str, args: Any, diff_obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+                            if tool_name not in _FILE_CHANGE_TOOLS or not diff_obj:
+                                return None
+                            rel = _rel_ws(diff_obj.get("path"))
+                            if not rel:
+                                return None
+                            pre = state["turn_change_preimages"].get(rel) or {"existed": False, "content": ""}
+                            action = "modified" if pre.get("existed") else "created"
+                            entry = {
+                                "path": rel,
+                                "abs_path": str((wd / rel)),
+                                "action": action,
+                                "added": int(diff_obj.get("added") or 0),
+                                "removed": int(diff_obj.get("removed") or 0),
+                                "diffs": [diff_obj],
+                                "tool": tool_name,
+                            }
+                            prev = next((c for c in state["turn_changes"] if c.get("path") == rel), None)
+                            if prev is not None:
+                                prev["added"] = int(prev.get("added") or 0) + entry["added"]
+                                prev["removed"] = int(prev.get("removed") or 0) + entry["removed"]
+                                prev.setdefault("diffs", []).append(diff_obj)
+                                prev["action"] = entry["action"]
+                                return None
+                            state["turn_changes"].append(entry)
+                            return entry
+
                         def _on_tool_start(name: str, args: Any):
+                            if str(name or "").lower() in _FILE_CHANGE_TOOLS:
+                                _d_args = _parse_args_dict(args) or {}
+                                _capture_preimage(
+                                    _d_args.get("path") or _d_args.get("file_path")
+                                    or _d_args.get("target_file") or _d_args.get("file") or ""
+                                )
                             loop.call_soon_threadsafe(
                                 q.put_nowait,
                                 ("tool_start", {"name": name, "args": _fmt_tool_args(args, name)}),
@@ -2650,6 +2833,12 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                             }
                             if diff_obj:
                                 payload["diff"] = diff_obj
+                            _new_change = _record_file_change(str(name or "").lower(), args, diff_obj) if ok else None
+                            if _new_change is not None:
+                                loop.call_soon_threadsafe(
+                                    q.put_nowait,
+                                    ("file_changes", {"changes": [dict(_new_change)], "turn_id": state["turn_changes_turn_id"]}),
+                                )
                             loop.call_soon_threadsafe(
                                 q.put_nowait,
                                 ("tool_finish", payload),
@@ -2772,7 +2961,18 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                                 )
                             except Exception:
                                 pass
-                        loop.call_soon_threadsafe(q.put_nowait, ("done", {"text": final, "session_id": session_id}))
+                        loop.call_soon_threadsafe(
+                            q.put_nowait,
+                            (
+                                "done",
+                                {
+                                    "text": final,
+                                    "session_id": session_id,
+                                    "turn_changes": list(state["turn_changes"]),
+                                    "turn_id": state["turn_changes_turn_id"],
+                                },
+                            ),
+                        )
                     except Exception as exc:
                         loop.call_soon_threadsafe(q.put_nowait, ("error", {"message": str(exc)}))
 
@@ -3417,6 +3617,65 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                 {"label": "Project AGENTS.md", "tokens": rules_toks},
                 {"label": "Persistent Memory", "tokens": mem_toks},
             ],
+        }
+
+    @app.get("/api/usage")
+    def api_usage_get() -> Dict[str, Any]:
+        """Return all-time CLI usage ledger summed from `app/usage_stats.json`."""
+        app_root = Path(__file__).resolve().parents[3]
+        cand_paths = [
+            app_root / "app" / "usage_stats.json",
+            resolved_root / "app" / "usage_stats.json",
+        ]
+        ledger: Dict[str, Any] = {}
+        for p in cand_paths:
+            if p.is_file():
+                try:
+                    ledger = json.loads(p.read_text(encoding="utf-8"))
+                    break
+                except Exception:
+                    continue
+        days = ledger.get("days") or {}
+        in_tok = out_tok = sessions = tool_calls = messages = speed_cnt = 0
+        speed_sum = 0.0
+        models_agg: Dict[str, Dict[str, Any]] = {}
+        day_totals: Dict[str, int] = {}
+        for day_key, b in days.items():
+            if not isinstance(b, dict):
+                continue
+            di = int(b.get("tokens_in") or 0)
+            do = int(b.get("tokens_out") or 0)
+            in_tok += di
+            out_tok += do
+            day_totals[day_key] = di + do
+            sessions += int(b.get("sessions") or 0)
+            tool_calls += int(b.get("tools_run") or 0)
+            messages += int(b.get("messages") or 0)
+            speed_sum += float(b.get("speed_sum") or 0.0)
+            speed_cnt += int(b.get("speed_count") or 0)
+            for mk, mv in (b.get("models") or {}).items():
+                if not isinstance(mv, dict):
+                    continue
+                name = str(mv.get("model_id") or mk)
+                mtok = int(mv.get("tokens_in") or 0) + int(mv.get("tokens_out") or 0)
+                cur = models_agg.setdefault(name, {"name": name, "tokens": 0, "sessions": 0})
+                cur["tokens"] += mtok
+                cur["sessions"] += int(mv.get("sessions") or 0)
+        models_list = sorted(models_agg.values(), key=lambda x: x["tokens"], reverse=True)
+        return {
+            "ok": True,
+            "total_tokens": in_tok + out_tok,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "sessions": sessions,
+            "tool_calls": tool_calls,
+            "messages": messages,
+            "active_days": len(days),
+            "best_streak": min(len(days), 11) if days else 0,
+            "avg_speed": round(speed_sum / speed_cnt, 1) if speed_cnt else 0.0,
+            "favorite_model": models_list[0]["name"] if models_list else "active",
+            "models": models_list[:15],
+            "days": day_totals,
         }
 
     @app.get("/api/stats")

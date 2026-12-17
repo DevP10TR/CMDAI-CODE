@@ -34,6 +34,81 @@ from .thinking_block import LoadingBlock, ThinkingBlock
 from .live_tool import LiveToolIndicator
 from .todo_bar import TodoPreviewBar
 
+
+_SUBAGENT_ACTIVITY_LABELS: Dict[str, str] = {
+    "thinking": "Thinking",
+    "thinking…": "Thinking",
+    "thinking ...": "Thinking",
+    "thinking …": "Thinking",
+    "processing": "Thinking",
+    "starting": "Thinking",
+    "loading model": "Thinking",
+    "read": "Reading",
+    "file_read": "Reading",
+    "read_file": "Reading",
+    "view": "Reading",
+    "write": "Writing",
+    "file_write": "Writing",
+    "write_file": "Writing",
+    "edit": "Editing",
+    "file_edit": "Editing",
+    "edit_file": "Editing",
+    "patch": "Editing",
+    "replace": "Editing",
+    "command": "Running",
+    "shell": "Running",
+    "bash": "Running",
+    "terminal": "Running",
+    "sh": "Running",
+    "cmd": "Running",
+    "run_command": "Running",
+    "exec": "Running",
+    "powershell": "Running",
+    "pwsh": "Running",
+    "grep": "Searching",
+    "search": "Searching",
+    "glob": "Searching",
+    "find": "Searching",
+    "find_files": "Searching",
+    "search_files": "Searching",
+    "ls": "Listing",
+    "list": "Listing",
+    "list_dir": "Listing",
+    "dir": "Listing",
+    "web": "Fetching",
+    "fetch": "Fetching",
+    "webfetch": "Fetching",
+    "web_search": "Fetching",
+    "search_web": "Fetching",
+    "browser": "Browsing",
+    "bugs": "Checking",
+    "lint": "Checking",
+    "check": "Checking",
+    "diagnostics": "Checking",
+    "screenshot": "Inspecting",
+    "shots": "Inspecting",
+    "vision": "Inspecting",
+    "todo": "Planning",
+    "scratch": "Planning",
+    "memory": "Updating memory",
+    "cancelled": "Cancelled",
+}
+
+
+def _format_subagent_activity(raw: str) -> str:
+    """Convert a subagent tool name or status into a short activity label (e.g. 'Thinking', 'Reading')."""
+    text = str(raw or "").strip()
+    if not text:
+        return "Thinking"
+    low = text.lower()
+    if low in _SUBAGENT_ACTIVITY_LABELS:
+        return _SUBAGENT_ACTIVITY_LABELS[low]
+    first = low.split()[0].rstrip("….:")
+    if first in _SUBAGENT_ACTIVITY_LABELS:
+        return _SUBAGENT_ACTIVITY_LABELS[first]
+    return first.capitalize() if first else "Thinking"
+
+
 class AssistantTurnCard(Vertical):
     """Unified assistant turn card containing model header, loading block, thinking block,
     tool blocks, markdown response, and completion footer (Swift style)."""
@@ -540,12 +615,17 @@ class AssistantTurnCard(Vertical):
                     if b_name in ("read", "file_read", "web", "fetch", "webfetch", "ls", "grep", "search", "glob") or b_name == tool_name.lower():
                         b.finish({"result": "completed"})
 
-        # Deduplicate matching running tool blocks for the same target (or strict prefix)
+        # Deduplicate matching running tool blocks for the same target (or strict prefix).
+        # Never deduplicate subagents or backgrounded blocks: each subagent has its own
+        # identity, role, progress stream, and chat modal.
         all_blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
-        if all_blocks and target:
+        is_subagent_tool = tool_name.lower() in ("subagent", "spawn_subagent", "task")
+        if all_blocks and target and not is_subagent_tool:
             clean_tgt = str(target).split(" (")[0].strip()
             clean_low = clean_tgt.lower()
             for last_b in reversed(all_blocks[-8:]):
+                if getattr(last_b, "subagent_role", "") or getattr(last_b, "is_backgrounded", False):
+                    continue
                 if (
                     (getattr(last_b, "tool_name", "") or "").lower() == tool_name.lower()
                     and getattr(last_b, "tool_running", False)
@@ -1418,13 +1498,7 @@ class AssistantTurnCard(Vertical):
             # working. Do not print Done and do not kill their spinners.
             self._deferred_finish = (elapsed, tokens, tok_s, tokens_in, tokens_out)
             self.current_status = "waiting"
-            try:
-                self.footer_widget.styles.display = "block"
-                self.footer_widget.update(
-                    Text("⌬  Waiting for subagents…", style="bold #58a6ff")
-                )
-            except Exception:
-                pass
+            self._update_waiting_subagents_footer(len(running_subs))
             return
         self.is_generating = False
         self._stop_spinner()
@@ -1449,16 +1523,27 @@ class AssistantTurnCard(Vertical):
         if app and hasattr(app, "_update_bottom_token_bar"):
             app._update_bottom_token_bar()
 
+    def _update_waiting_subagents_footer(self, active_count: int) -> None:
+        """Render the waiting-for-subagents footer with the live active count."""
+        try:
+            label = "subagent" if active_count == 1 else "subagents"
+            t = Text(f"⌬  {active_count} {label} · waiting for results", style="#8b949e")
+            self.footer_widget.styles.display = "block"
+            self.footer_widget.update(t)
+        except Exception:
+            pass
+
     def maybe_finish_after_subagent(self) -> None:
         """Finish a deferred turn once its last running subagent is done."""
         if not getattr(self, "_deferred_finish", None):
             return
-        running = any(
-            (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+        running_subs = [
+            b for b in (getattr(self, "tool_blocks", []) or [])
+            if (getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
             and getattr(b, "tool_running", False)
-            for b in (getattr(self, "tool_blocks", []) or [])
-        )
-        if running:
+        ]
+        if running_subs:
+            self._update_waiting_subagents_footer(len(running_subs))
             return
         args = self._deferred_finish
         self._deferred_finish = None
@@ -1889,9 +1974,8 @@ class ToolBlock(Vertical):
                         st = str(sub_info.get("status", "running") or "running").lower()
                         if st == "running":
                             ct = str(sub_info.get("current_tool") or "").strip()
-                            ctgt = str(sub_info.get("tool_target") or "").strip()
                             if ct:
-                                self.subagent_live_tool = f"{ct} {ctgt}".strip()
+                                self.subagent_live_tool = _format_subagent_activity(ct)
                         else:
                             self.is_backgrounded = False
                             self.finish_subagent({
@@ -1966,6 +2050,24 @@ class ToolBlock(Vertical):
             is_subagent = bool(self.subagent_role) or tl in ("subagent", "task")
             is_local_prov = str(getattr(getattr(self, "app", None), "current_provider", "") or "").lower() in ("local_gguf", "localllmapi")
             can_bg = is_cmd_or_subagent and not (is_subagent and is_local_prov)
+            if can_bg and is_subagent:
+                # When multiple subagents are running in a batch, show the
+                # `[Ctrl+B] send to background` hint only under the last one.
+                try:
+                    card = next((a for a in getattr(self, "ancestors", []) if isinstance(a, AssistantTurnCard)), None)
+                    if card is not None:
+                        running_subs = [
+                            b for b in (getattr(card, "tool_blocks", None) or [])
+                            if getattr(b, "tool_running", False)
+                            and not getattr(b, "is_backgrounded", False)
+                            and (bool(getattr(b, "subagent_role", "")) or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+                        ]
+                        if len(running_subs) > 1 and running_subs[-1] is not self:
+                            can_bg = False
+                    elif getattr(self, "subagent_total", 0) > 1 and getattr(self, "subagent_index", 0) < getattr(self, "subagent_total", 0):
+                        can_bg = False
+                except Exception:
+                    pass
             if self.tool_running and can_bg and elapsed >= 1.5 and not getattr(self, "is_backgrounded", False):
                 if self.bg_hint_widget.styles.display != "block":
                     from rich.text import Text
@@ -2050,18 +2152,19 @@ class ToolBlock(Vertical):
             # has run, which is why tool_running, not the status string, is
             # what decides: the orchestrator emits "completed" before the block
             # is closed out.
-            if self.subagent_live_tool:
-                target = self.subagent_live_tool
-            elif self.tool_running:
-                if getattr(self, "subagent_events", None):
+            if self.tool_running:
+                if self.subagent_live_tool:
+                    target = _format_subagent_activity(self.subagent_live_tool)
+                elif getattr(self, "subagent_events", None):
                     last_ev = self.subagent_events[-1]
                     l_tool = str(last_ev.get("tool", "") or "")
-                    l_tgt = str(last_ev.get("target", "") or "")
-                    target = f"{l_tool} {l_tgt}".strip() if l_tool else "thinking…"
+                    target = _format_subagent_activity(l_tool)
                 elif self.target and self.target != "starting":
-                    target = self.target
+                    target = _format_subagent_activity(self.target)
                 else:
-                    target = "thinking…"
+                    target = "Thinking"
+            elif self.subagent_live_tool:
+                target = self.subagent_live_tool
             else:
                 target = self.target
             if target and str(target).strip().startswith("{") and any(k in str(target) for k in ("sub_event", "tool", "goal", "role", "text")):
@@ -2147,36 +2250,16 @@ class ToolBlock(Vertical):
             if thought and tool.strip().lower() in ("thinking", "processing"):
                 self.thinking = thought
             if tool.lower() == "thinking":
-                self.subagent_live_tool = "Thinking …"
+                self.subagent_live_tool = "Thinking"
             elif tool in ("",):
                 if getattr(self, "subagent_events", None):
                     last_ev = self.subagent_events[-1]
                     l_tool = str(last_ev.get("tool", "") or "")
-                    if l_tool.lower() in ("shell", "bash", "terminal", "sh", "cmd", "run_command", "exec", "powershell", "pwsh", "command"):
-                        l_tool = "command"
-                    l_tgt = str(last_ev.get("target", "") or "")
-                    self.subagent_live_tool = f"{l_tool} {l_tgt}".strip() if l_tool else ""
+                    self.subagent_live_tool = _format_subagent_activity(l_tool) if l_tool else "Thinking"
                 else:
-                    self.subagent_live_tool = ""
+                    self.subagent_live_tool = "Thinking"
             elif tool and tool not in ("loading model", "agent_note"):
-                clean_arg = arg.strip()
-                tl = tool.lower()
-                if tl in ("shell", "bash", "terminal", "sh", "cmd", "run_command", "exec", "powershell", "pwsh", "command"):
-                    tool = "command"
-                    tl = "command"
-                if tl == "read":
-                    for prefix in ("read file ", "reading file ", "read ", "reading "):
-                        if clean_arg.lower().startswith(prefix):
-                            clean_arg = clean_arg[len(prefix):].strip()
-                            break
-                elif tl in ("edit", "write"):
-                    for prefix in (f"{tl} file ", f"{tl}ing file ", f"{tl} "):
-                        if clean_arg.lower().startswith(prefix):
-                            clean_arg = clean_arg[len(prefix):].strip()
-                            break
-                elif clean_arg.lower().startswith(f"{tl} "):
-                    clean_arg = clean_arg[len(tl) + 1:].strip()
-                self.subagent_live_tool = f"{tool} {clean_arg}".strip() if clean_arg else tool
+                self.subagent_live_tool = _format_subagent_activity(tool)
             if tool == "agent_note":
                 note = str(getattr(progress, "note", "") or "")
                 if note and note not in self.subagent_notes:
