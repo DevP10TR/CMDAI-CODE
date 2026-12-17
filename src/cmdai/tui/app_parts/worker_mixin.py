@@ -2223,13 +2223,13 @@ class WorkerMixin:
                                 j += 1
 
                             from ...agent.tasks import BackgroundTaskManager
-                            from ...agent.runner import clean_subagent_call
+                            from ...agent.runner import expand_subagent_calls
                             bg_mgr = BackgroundTaskManager.get_instance()
                             if hasattr(self, "agent_runner"):
                                 self.agent_runner.workdir = worker_workdir
                             if hasattr(self, "agent_ctx"):
                                 self.agent_ctx.workdir = worker_workdir
-                            batch = [clean_subagent_call(a) for a in batch]
+                            batch = expand_subagent_calls(batch)
                             if worker_provider == "local_gguf" and completed_subagent_roles:
                                 prev_reports = [
                                     completed_subagent_roles.get(str(c.get("role") or "Subagent").lower(), "")
@@ -2255,7 +2255,7 @@ class WorkerMixin:
                                     self.stats["tools_run"] = worker_stats["tools_run"]
                                 r_name = call_args.get("role") or "Subagent"
                                 g_text = call_args.get("goal") or ""
-                                sid = f"subagent_{turn}_{n}"
+                                sid = f"subagent_{turn}_{idx}_{n}"
                                 call_args["_sid"] = sid
                                 if not call_args.get("workdir"):
                                     call_args["workdir"] = worker_workdir

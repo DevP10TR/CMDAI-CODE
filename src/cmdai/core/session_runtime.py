@@ -359,9 +359,9 @@ class SessionRuntime:
                         idx_tc = j_tc
 
                         from ..agent.tasks import BackgroundTaskManager
-                        from ..agent.runner import clean_subagent_call
+                        from ..agent.runner import expand_subagent_calls
                         bg_mgr = BackgroundTaskManager.get_instance()
-                        batch = [clean_subagent_call(a if isinstance(a, dict) else {}) for a in batch]
+                        batch = expand_subagent_calls([a if isinstance(a, dict) else {} for a in batch])
                         sid_by_role: Dict[str, str] = {}
                         for n_idx, call_args in enumerate(batch, start=1):
                             r_name = str(call_args.get("role") or "Subagent")

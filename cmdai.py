@@ -583,5 +583,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if "acp" in [a.lower() for a in sys.argv[1:3]]:
+        from cmdai.acp import ACPServer
+        ACPServer(workdir=os.getcwd()).serve_stdio()
+        sys.exit(0)
     main()
 

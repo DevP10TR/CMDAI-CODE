@@ -499,9 +499,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                         yield Static("", id="hero-meta-thinking", classes="meta-clickable")
                         yield Static("", id="hero-meta-spacer")
                         yield Static("[#8b949e]● voice[/]", id="hero-meta-mic", classes="meta-clickable")
-                        yield Static(" [dim #6e7681]·[/] ", classes="meta-sep")
-                        rel_work = os.path.basename(self.workdir) or self.workdir
-                        yield Static(f"[dim]{rel_work}[/dim]", id="hero-meta-right")
+                rel_work = os.path.basename(self.workdir) or self.workdir
+                yield Static(f"[dim]{rel_work}[/dim]", id="hero-meta-right")
             yield Static("", id="hero-version")
 
         with Vertical(id="chat-view", classes="hidden"):
@@ -536,9 +535,9 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                         yield Static("", id="input-meta-thinking", classes="meta-clickable")
                         yield Static("", id="input-meta-spacer")
                         yield Static("[#8b949e]● voice[/]", id="input-meta-mic", classes="meta-clickable")
-                        yield Static(" [dim #6e7681]·[/] ", id="input-meta-right-sep", classes="meta-sep")
-                        yield Static("", id="input-meta-right")
-                yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
+                with Horizontal(id="chat-bottom-row"):
+                    yield Static("", id="input-meta-right")
+                    yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
 
 
     def on_mount(self) -> None:

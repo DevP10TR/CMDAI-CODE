@@ -363,6 +363,10 @@ class CMDAIEditorApp(App[None]):
         welcome = self.query_one("#empty-welcome", EmptyEditorWelcome)
         welcome.add_class("hidden")
         diff_pane.add_class("hidden")
+        try:
+            self.query_one("#editor-explorer", EditorExplorer).remove_class("hidden")
+        except Exception:
+            pass
         ta.remove_class("hidden")
 
         ta.text = buf.content
@@ -395,6 +399,10 @@ class CMDAIEditorApp(App[None]):
             bar.close()
         welcome.add_class("hidden")
         ta.add_class("hidden")
+        try:
+            self.query_one("#editor-explorer", EditorExplorer).add_class("hidden")
+        except Exception:
+            pass
         diff_pane.remove_class("hidden")
         if os.path.isdir(abs_p):
             diff_pane.open_root()

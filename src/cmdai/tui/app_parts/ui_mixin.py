@@ -2261,6 +2261,27 @@ class UIMixin:
                 pass
             self._voice_timer = None
 
+    def _voice_wave_glyph(self, level: float) -> str:
+        glyphs = "▂▃▄▅▆▇█"
+        lvl = float(level or 0.0)
+        if lvl < 0.015:
+            return glyphs[0]
+        amp = min(1.0, (lvl - 0.01) * 1.35)
+        idx = min(len(glyphs) - 1, max(1, int(round(amp * (len(glyphs) - 1)))))
+        return glyphs[idx]
+
+    def _voice_wave_width(self, prefix_len: int = 9) -> int:
+        inp = getattr(self, "_voice_target_input", None) or self._active_voice_input()
+        w = 48
+        if inp is not None:
+            try:
+                cw = int(getattr(inp.content_size, "width", 0) or getattr(inp.size, "width", 0) or 0)
+                if cw > 0:
+                    w = cw - prefix_len - 2
+            except Exception:
+                pass
+        return max(16, w)
+
     def _voice_wave_bars(self, level: float, step: int) -> str:
         lvl = float(level or 0.0)
         if lvl < 0.025:
@@ -2281,6 +2302,7 @@ class UIMixin:
         step = int(getattr(self, "_voice_wave_step", 0))
         self._voice_wave_step = step + 1
         spin = ("⌬", "✻")[(step // 3) % 2]
+        mode = getattr(self, "_voice_active_mode", "live")
         if state == "recording":
             rec = getattr(self, "_voice_recorder", None)
             lvl = rec.current_level if rec else 0.0
@@ -2297,6 +2319,24 @@ class UIMixin:
                 if self._voice_silence_elapsed >= 5.0:
                     self._auto_stop_voice_on_silence()
                     return
+
+            if mode == "record":
+                from collections import deque
+                elapsed = int(rec.elapsed_seconds) if rec else 0
+                mm, ss = divmod(elapsed, 60)
+                suffix = f"  ● {mm}:{ss:02d}"
+                target_w = self._voice_wave_width(len(suffix))
+                hist = getattr(self, "_voice_wave_history", None)
+                if hist is None or hist.maxlen != target_w:
+                    old = list(hist) if hist is not None else []
+                    pad = ["▂"] * max(0, target_w - len(old))
+                    hist = deque((pad + old)[-target_w:], maxlen=target_w)
+                    self._voice_wave_history = hist
+                hist.append(self._voice_wave_glyph(lvl))
+                wave_str = "".join(hist)
+                self._set_mic_label("[b #f85149]■[/] [#8b949e]stop[/]")
+                self._set_voice_input_preview(f"{wave_str}{suffix}")
+                return
 
             bars = self._voice_wave_bars(lvl, step)
             self._set_mic_label(f"[b #f85149]■[/] [#8b949e]{bars}[/]")
@@ -2319,7 +2359,7 @@ class UIMixin:
                 self._voice_dirty_audio = False
                 self._run_live_voice_snapshot()
         elif state == "transcribing":
-            self._set_mic_label("[b #f85149]■[/] [#8b949e]▂▂▂▂[/]")
+            self._set_mic_label("[b #d29922]● voice[/]")
             live = str(getattr(self, "_voice_live_text", "") or "")
             if live:
                 self._set_voice_input_preview(f"{live} {spin}")
@@ -2333,7 +2373,14 @@ class UIMixin:
         if inp is None:
             return
         base = str(getattr(self, "_voice_base_text", "") or "")
-        sep = " " if base and not base.endswith((" ", "\n")) else ""
+        is_record_wave = (
+            getattr(self, "_voice_state", "idle") == "recording"
+            and getattr(self, "_voice_active_mode", "live") == "record"
+        )
+        if is_record_wave and base:
+            sep = "" if base.endswith("\n") else "\n"
+        else:
+            sep = " " if base and not base.endswith((" ", "\n")) else ""
         inp.text = f"{base}{sep}{preview}" if preview else base
         try:
             lines = inp.text.splitlines()
@@ -2389,6 +2436,9 @@ class UIMixin:
             self._set_voice_input_preview(clean)
 
     def _auto_stop_voice_on_silence(self) -> None:
+        if getattr(self, "_voice_active_mode", "live") == "record":
+            self.action_toggle_voice_dictation()
+            return
         self._stop_voice_timer()
         rec = getattr(self, "_voice_recorder", None)
         if rec is not None:
@@ -2413,6 +2463,9 @@ class UIMixin:
         self._voice_state = "idle"
         self._voice_has_text = False
         self._set_mic_label("[#8b949e]● voice[/]")
+        inp = getattr(self, "_voice_target_input", None) or self._active_voice_input()
+        if inp is not None:
+            inp.styles.color = None
         self._set_voice_input_preview(kept)
         self._voice_target_input = None
         self._voice_base_text = ""
@@ -2425,6 +2478,8 @@ class UIMixin:
         self._voice_has_text = False
         self._set_mic_label("[#8b949e]● voice[/]")
         inp = getattr(self, "_voice_target_input", None) or self._active_voice_input()
+        if inp is not None:
+            inp.styles.color = None
         base = str(getattr(self, "_voice_base_text", "") or "")
         kept = str(getattr(self, "_voice_live_text", "") or "")
         self._voice_target_input = None
@@ -2460,7 +2515,8 @@ class UIMixin:
             self._voice_recorder = VoiceRecorder()
 
         if state == "idle":
-            from ...core.voice import VoiceRecorder, is_voice_model_ready
+            from collections import deque
+            from ...core.voice import VoiceRecorder, get_effective_voice_mode, is_voice_model_ready
             ready, reason = is_voice_model_ready()
             if not ready:
                 self.notify(reason, title="Voice", severity="warning", timeout=4.0)
@@ -2486,11 +2542,20 @@ class UIMixin:
             self._voice_silence_elapsed = 0.0
             self._voice_dot_step = 0
             self._voice_wave_step = 0
+            self._voice_active_mode = get_effective_voice_mode()
+            init_w = self._voice_wave_width(len("● 0:00  "))
+            self._voice_wave_history = deque(["▂"] * init_w, maxlen=init_w)
             self._voice_req_id = getattr(self, "_voice_req_id", 0) + 1
             self._voice_state = "recording"
-            self._set_mic_label("[b #f85149]■[/] [#8b949e]▂▂▂▂[/]")
-            if not self._voice_base_text:
-                self._set_voice_input_preview("Transcribing...")
+            if self._voice_active_mode == "record":
+                if inp is not None:
+                    inp.styles.color = "#8b949e"
+                self._set_mic_label("[b #f85149]■[/] [#8b949e]stop[/]")
+                self._set_voice_input_preview(f"{''.join(self._voice_wave_history)}  ● 0:00")
+            else:
+                self._set_mic_label("[b #f85149]■[/] [#8b949e]▂▂▂▂[/]")
+                if not self._voice_base_text:
+                    self._set_voice_input_preview("Transcribing...")
             self._stop_voice_timer()
             self._voice_timer = self.set_interval(0.12, self._tick_voice_ui)
             return
@@ -2514,7 +2579,7 @@ class UIMixin:
         self._voice_state = "transcribing"
         self._voice_req_id = getattr(self, "_voice_req_id", 0) + 1
         req_id = self._voice_req_id
-        self._set_mic_label("[b #f85149]■[/] [#8b949e]▂▂▂▂[/]")
+        self._set_mic_label("[b #d29922]● voice[/]")
         if not getattr(self, "_voice_has_text", False):
             self._set_voice_input_preview("Transcribing...")
         self._voice_timer = self.set_interval(0.12, self._tick_voice_ui)
@@ -2550,6 +2615,8 @@ class UIMixin:
         self._set_mic_label("[#8b949e]● voice[/]")
 
         inp = getattr(self, "_voice_target_input", None) or self._active_voice_input()
+        if inp is not None:
+            inp.styles.color = None
         base = str(getattr(self, "_voice_base_text", "") or "")
         final_text = text.strip() if text and text.strip() else str(getattr(self, "_voice_live_text", "") or "")
         self._voice_target_input = None

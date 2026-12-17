@@ -264,6 +264,7 @@ class CommandsMixin:
             "/update": self._cmd_update,
             "/updatesettings": self._cmd_update_settings,
             "/mcp": self._cmd_mcp,
+            "/oauth": self._cmd_oauth,
             "/custom": self._cmd_custom,
             "/plugins": self._cmd_plugins,
             "/memory": self._cmd_memory,
@@ -284,6 +285,11 @@ class CommandsMixin:
             return True
         handler(arg)
         return True
+
+    def _cmd_oauth(self, arg: str = "") -> None:
+        from ..modals.oauth import OAuthModal
+
+        self.push_screen(OAuthModal())
 
     def _ensure_loop_scheduler(self):
         sched = getattr(self, "_loop_scheduler", None)
@@ -2073,7 +2079,7 @@ class CommandsMixin:
                 card.finish_thinking()
             except Exception:
                 pass
-            blk = card.add_tool("subagent", "starting")
+            blk = card.add_tool("subagent", "starting", allow_concurrent=True)
             if blk is not None:
                 if subagent_id:
                     blk.subagent_id = subagent_id
