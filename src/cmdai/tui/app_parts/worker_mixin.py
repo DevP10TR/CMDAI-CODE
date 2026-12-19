@@ -440,6 +440,11 @@ class WorkerMixin:
 
 
     def start_generation(self, user_prompt: str, resume_existing: bool = False) -> None:
+        if not resume_existing and getattr(self, "_current_assistant_card", None) is not None:
+            try:
+                self._current_assistant_card.clear_waiting_footer()
+            except Exception:
+                pass
         self.is_generating = True
         self.abort_requested = False
         try:

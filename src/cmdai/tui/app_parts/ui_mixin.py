@@ -181,6 +181,7 @@ class UIMixin:
 
     def _tick_meta_spinner(self) -> None:
         bg_active = False
+        bg_count = 0
         has_notifs = False
         try:
             from ...agent.tasks import BackgroundTaskManager
@@ -188,8 +189,25 @@ class UIMixin:
             curr_sid = str(getattr(self, "current_session_id", "") or "")
             bg_active = mgr.has_active_background(session_id=curr_sid)
             has_notifs = mgr.has_finished_notifications(session_id=curr_sid)
+            try:
+                bg_count = sum(
+                    1 for t in mgr.list_tasks()
+                    if str(t.get("status") or "").lower() == "running"
+                )
+            except Exception:
+                bg_count = 1 if bg_active else 0
         except Exception:
             pass
+
+        if getattr(self, "_last_bottom_bg_count", None) != bg_count:
+            self._last_bottom_bg_count = bg_count
+            try:
+                from ..widgets.status_bars import BottomStatusBar
+                bar = self._get_cached_meta_widget("#bottom-status-bar", BottomStatusBar)
+                if bar is not None:
+                    bar.set_bg_count(bg_count)
+            except Exception:
+                pass
 
         prev_bg = getattr(self, "_last_bg_active", False)
         self._last_bg_active = bg_active
@@ -330,16 +348,7 @@ class UIMixin:
             disp = _cap(self._display_model_name(self.current_model_id, self.current_provider), 22)
         else:
             disp = _cap(clean_model_name(self.current_model_id), 22)
-        from ...agent.tasks import BackgroundTaskManager
-        bg_mgr = BackgroundTaskManager.get_instance()
-        curr_sid = str(getattr(self, "current_session_id", "") or "")
-        has_bg = bg_mgr.has_active_background(session_id=curr_sid)
-        if has_bg:
-            icon = self.META_MARKERS[self._meta_spinner_idx % len(self.META_MARKERS)]
-            colors = getattr(self, "META_SPIN_COLORS", ["#f0883e"])
-            color = colors[self._meta_spinner_idx % len(colors)]
-            return f"[b {color}]{icon}  [/][bold white]{disp}[/]"
-        elif self.is_generating:
+        if self.is_generating:
             icon = self.META_MARKERS[self._meta_spinner_idx % len(self.META_MARKERS)]
             colors = getattr(self, "META_SPIN_COLORS", ["#58a6ff"])
             color = colors[self._meta_spinner_idx % len(colors)]
@@ -412,10 +421,7 @@ class UIMixin:
                 self._update_static_if_changed("input_think", think_w, "", display="none")
             cancel_w = self._get_cached_meta_widget("#input-meta-right")
             cancel_sep = self._get_cached_meta_widget("#input-meta-right-sep")
-            curr_sid = str(getattr(self, "current_session_id", "") or "")
-            from ...agent.tasks import BackgroundTaskManager
-            has_bg = BackgroundTaskManager.get_instance().has_active_background(session_id=curr_sid)
-            if self.is_generating or has_bg:
+            if self.is_generating:
                 if cancel_sep is not None and cancel_sep.styles.display != "block":
                     cancel_sep.styles.display = "block"
                 armed = time.monotonic() < float(getattr(self, "_esc_cancel_armed_until", 0.0) or 0.0)
@@ -745,13 +751,14 @@ class UIMixin:
             return
 
         turns = []
-        from ..widgets.helpers import is_internal_nudge_text
+        from ..widgets.helpers import extract_text_content, is_internal_nudge_text
         if hasattr(self, "_transcript") and self._transcript:
             for item in self._transcript:
                 if isinstance(item, dict) and item.get("kind") == "user":
-                    prompt = str(item.get("text", "") or "")
-                    if item.get("internal") or is_internal_nudge_text(prompt):
+                    raw_text = item.get("text", "")
+                    if item.get("internal") or is_internal_nudge_text(raw_text):
                         continue
+                    prompt = extract_text_content(raw_text)
                     tid = int(item.get("turn_id", 0) or 0)
                     t_str = str(item.get("time") or "")
                     if not t_str and item.get("timestamp"):

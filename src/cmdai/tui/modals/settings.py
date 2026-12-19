@@ -1128,6 +1128,36 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda step: self._cycle_path("system", "diag_log_level", ["off", "errors", "warning", "debug"], "errors", step),
             },
             {
+                "id": "sys_idle_sleep_enabled",
+                "tab": "system",
+                "group": "Idle & Power",
+                "label": "Idle Sleep Mode",
+                "desc": "Automatically sleep the UI after inactivity while agents and background tasks keep running.",
+                "kind": "bool",
+                "get": lambda: _bool(bool((self.settings.config.get("settings") or {}).get("idle_sleep_enabled", True))),
+                "act": lambda _step: self._act_toggle_idle_sleep(),
+            },
+            {
+                "id": "sys_idle_sleep_minutes",
+                "tab": "system",
+                "group": "Idle & Power",
+                "label": "Sleep After",
+                "desc": "Minutes of inactivity before entering Sleeping Mode.",
+                "kind": "cycle",
+                "get": lambda: f"{int((self.settings.config.get('settings') or {}).get('idle_sleep_minutes', 15) or 15)} min",
+                "act": lambda step: self._act_cycle_idle_sleep_minutes(step),
+            },
+            {
+                "id": "sys_idle_sleep_wake_on_finish",
+                "tab": "system",
+                "group": "Idle & Power",
+                "label": "Wake on Agent Finish",
+                "desc": "Automatically return to chat when the agent finishes while in Sleeping Mode.",
+                "kind": "bool",
+                "get": lambda: _bool(bool((self.settings.config.get("settings") or {}).get("idle_sleep_wake_on_finish", True))),
+                "act": lambda _step: self._act_toggle_idle_wake_on_finish(),
+            },
+            {
                 "id": "sys_launcher",
                 "tab": "system",
                 "group": "Server & Security",
@@ -1182,6 +1212,31 @@ class SettingsModal(ModalScreen[bool]):
     def _act_install_launcher(self) -> None:
         install_global_launcher(silent=False)
         self._status_notice = ("Global CLI launcher installer finished.", "#8b949e")
+
+    def _notify_idle_sleep_changed(self) -> None:
+        refresh = getattr(self.app, "_refresh_idle_sleep_config", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
+
+    def _act_toggle_idle_sleep(self) -> None:
+        self._toggle_bool_path("settings", "idle_sleep_enabled", True)
+        self._notify_idle_sleep_changed()
+
+    def _act_toggle_idle_wake_on_finish(self) -> None:
+        self._toggle_bool_path("settings", "idle_sleep_wake_on_finish", True)
+        self._notify_idle_sleep_changed()
+
+    def _act_cycle_idle_sleep_minutes(self, step: int) -> None:
+        opts = [5, 10, 15, 30, 60]
+        sdict = self.settings.config.setdefault("settings", {})
+        cur = int(sdict.get("idle_sleep_minutes", 15) or 15)
+        idx = opts.index(cur) if cur in opts else opts.index(15)
+        sdict["idle_sleep_minutes"] = opts[(idx + step) % len(opts)]
+        self.settings.save_config()
+        self._notify_idle_sleep_changed()
 
     # ── Keybinds Helpers ─────────────────────────────────────────────────────
 

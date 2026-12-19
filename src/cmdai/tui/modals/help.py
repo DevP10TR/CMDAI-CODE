@@ -53,6 +53,7 @@ COMMANDS_DOC: Dict[str, str] = {
     "/memory": "View and manage cross-session project memory (.cmdaicode/memory.md)",
     "/rules": "View and edit project instructions (AGENTS.md)",
     "/settings": "Configure application settings",
+    "/sleep": "Enter Sleeping Mode (agents and background tasks keep running)",
     "/changelog": "Show GitHub releases changelog",
     "/update": "Pull the latest code",
     "/updatesettings": "Automatic updates: on/off, check interval",
@@ -219,7 +220,7 @@ HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
     ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),
-    ("Configuration & Engine", ["/settings", "/loader", "/update", "/updatesettings", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),
+    ("Configuration & Engine", ["/settings", "/sleep", "/loader", "/update", "/updatesettings", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),
     ("Keyboard Shortcuts", list(SHORTCUTS_DOC.keys())),
 ]
 

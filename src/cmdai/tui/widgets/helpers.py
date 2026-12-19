@@ -228,7 +228,37 @@ INTERNAL_NUDGE_PREFIXES = (
 )
 
 
-def is_internal_nudge_text(text: str) -> bool:
+def extract_text_content(value) -> str:
+    """Normalize a string or list-of-content-blocks into plain text."""
+    if isinstance(value, list):
+        parts = []
+        for part in value:
+            if isinstance(part, dict):
+                t = part.get("text")
+                if t is not None:
+                    parts.append(str(t))
+            elif part is not None:
+                parts.append(str(part))
+        return "\n".join(parts)
+    s = str(value or "")
+    # Also handle stringified Python list-of-dicts like "[{'type': 'text', 'text': '<tool_response>...'}]"
+    s_strip = s.lstrip()
+    if s_strip.startswith("[{") and "'text':" in s_strip:
+        try:
+            import ast
+            parsed = ast.literal_eval(s_strip)
+            if isinstance(parsed, list):
+                return extract_text_content(parsed)
+        except Exception:
+            pass
+    return s
+
+
+def is_internal_nudge_text(text) -> bool:
     """Return True for internal worker nudges that should not appear as user timeline turns."""
-    s = str(text or "").lstrip()
+    s = extract_text_content(text).lstrip()
+    if not s:
+        return False
+    if "<tool_response" in s or "</tool_response>" in s:
+        return True
     return any(s.startswith(p) for p in INTERNAL_NUDGE_PREFIXES)

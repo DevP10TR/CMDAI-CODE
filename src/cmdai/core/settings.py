@@ -86,6 +86,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enable_worktree": False,
         "use_system_keyring": False,
         "hide_context_on_type": True,
+        "idle_sleep_enabled": True,
+        "idle_sleep_minutes": 15,
+        "idle_sleep_wake_on_finish": True,
     },
     "ui": {
         "surface": "pure-black",

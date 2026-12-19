@@ -81,14 +81,17 @@ def run_project_tests(workdir: str, target_file: Optional[str] = None, timeout: 
 
     cmd = runner_info["cmd"]
     try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         proc = subprocess.run(
             cmd,
             cwd=workdir,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=flags,
         )
         passed = (proc.returncode == 0)
         stdout = proc.stdout.strip()
