@@ -12,6 +12,7 @@ from textual.containers import Vertical
 from textual.widgets import Static
 
 from ...agent.render import strip_internal_markup
+from .helpers import SPINNER_INTERVAL, SPINNER_FRAMES
 
 
 class LoadingBlock(Vertical):
@@ -41,7 +42,7 @@ class LoadingBlock(Vertical):
 
     def on_mount(self) -> None:
         self.update_header(live=True)
-        self._timer = self.set_interval(0.08, self.tick)
+        self._timer = self.set_interval(SPINNER_INTERVAL, self.tick)
 
     def tick(self) -> None:
         if not self.is_finished:
@@ -62,7 +63,7 @@ class LoadingBlock(Vertical):
     def update_header(self, live: bool = False) -> None:
         t = Text()
         if live:
-            glyph = ["⌬", "✻"][int(self.elapsed / 0.18) % 2]
+            glyph = SPINNER_FRAMES[int(self.elapsed / SPINNER_INTERVAL) % len(SPINNER_FRAMES)]
             t.append(f"{glyph}  ", style="bold #58a6ff")
             t.append(self.message, style="#8b949e")
             t.append(f"  {self.elapsed:.1f}s", style="dim #8b949e")
@@ -106,13 +107,17 @@ class ThinkingBlock(Vertical):
         if not self.is_finished:
             self.update_header(live=True)
             if self._timer is None:
-                self._timer = self.set_interval(0.1, self.tick)
+                self._timer = self.set_interval(SPINNER_INTERVAL, self.tick)
         else:
             self.update_header(live=False)
 
-    def _update_body(self) -> None:
+    def _update_body(self, force_markdown: bool = False) -> None:
         clean = strip_internal_markup(self.thinking_text, keep_thinking=False).strip()
         if not clean:
+            return
+        self._last_body_render_ts = time.time()
+        if not self.is_finished and not force_markdown and len(clean) > 1200:
+            self.body_widget.update(Text(clean, style="#8b949e"))
             return
         try:
             self.body_widget.update(Markdown(clean))
@@ -125,9 +130,9 @@ class ThinkingBlock(Vertical):
         self.thinking_text += chunk
         self.elapsed = time.time() - self.start_time
         self.update_header(live=True)
-        if self.is_expanded:
-            self._update_body()
         now = time.time()
+        if self.is_expanded and (now - float(getattr(self, "_last_body_render_ts", 0.0) or 0.0) >= 0.25):
+            self._update_body()
         if now - float(getattr(self, "_last_tok_bar_ts", 0.0) or 0.0) >= 0.2:
             self._last_tok_bar_ts = now
             app = getattr(self, "app", None)
@@ -163,7 +168,7 @@ class ThinkingBlock(Vertical):
         elif getattr(self, "elapsed", 0.0) <= 0.0:
             self.elapsed = max(0.001, time.time() - self.start_time)
         self.update_header(live=False)
-        self._update_body()
+        self._update_body(force_markdown=True)
         if not self._user_toggled:
             self.set_expanded(False)
 
@@ -176,7 +181,7 @@ class ThinkingBlock(Vertical):
             return
         t = Text()
         if live:
-            glyph = self.SPINNERS[int(self.elapsed / 0.18) % len(self.SPINNERS)]
+            glyph = self.SPINNERS[int(self.elapsed / SPINNER_INTERVAL) % len(self.SPINNERS)]
             t.append(f"{glyph}  ", style="#58a6ff")
             t.append("Thinking", style="#8b949e")
             t.append(f"  {self.elapsed:.1f}s", style="dim #6e7681")

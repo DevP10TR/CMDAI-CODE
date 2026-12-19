@@ -2042,7 +2042,7 @@ class CommandsMixin:
             self._feedback("Usage: [b]/cmd <command>[/] (e.g. [dim]/cmd dir[/] or [dim]/cmd git status[/])")
 
 
-    def _spawn_terminal_window(self, script_path: str, title: str, *args: str) -> None:
+    def _spawn_terminal_window(self, script_path: str, title: str, *args: str) -> Any:
         import subprocess
         clean_args = [normalize_separators(str(a)).rstrip(os.sep) for a in args if str(a).strip()]
         flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
@@ -2050,7 +2050,7 @@ class CommandsMixin:
         env = os.environ.copy()
         prev_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir
-        subprocess.Popen(
+        return subprocess.Popen(
             [sys.executable, script_path, *clean_args],
             creationflags=flags,
             cwd=self.workdir,
@@ -2119,18 +2119,64 @@ class CommandsMixin:
         return block
 
 
-    def _open_subagent_chat(self, block: Any) -> None:
-        """Push the subagent chat for one marker, with siblings for arrow nav."""
+    def _open_shared_teams_window(self, active_team: str) -> None:
+        """Open TeamWorkspaceModal in the same CMDAI window (in-memory, zero subprocess/JSON overhead)."""
+        from ..modals.team_workspace import TeamWorkspaceModal
+
+        sid = str(getattr(self, "current_session_id", "") or "default")
+        blocks_by_team: Dict[str, List[Any]] = {}
+        card = getattr(self, "_current_assistant_card", None)
+        if card is not None:
+            for tb in (getattr(card, "tool_blocks", None) or []):
+                tnm = str(getattr(tb, "subagent_team", "") or "").strip()
+                if tnm:
+                    blocks_by_team[tnm] = list(getattr(tb, "team_member_blocks", None) or [])
+        self.push_screen(
+            TeamWorkspaceModal(
+                team_name=active_team,
+                session_id=sid,
+                member_blocks=blocks_by_team.get(active_team, []),
+                teams_blocks=blocks_by_team,
+            )
+        )
+
+    def action_open_teams_hub(self) -> None:
+        """Open the shared Teams terminal window (Ctrl+T)."""
+        try:
+            from ...agent.subagents.team_board import TeamBoardRegistry
+
+            sid = str(getattr(self, "current_session_id", "") or "default")
+            boards = TeamBoardRegistry.get_instance().list_session_boards(sid)
+            if not boards:
+                self.notify("No active teams in this session.", title="Teams (Ctrl+T)", timeout=2.0)
+                return
+            self._open_shared_teams_window("All Teams")
+        except Exception as e:
+            self.notify(f"Cannot open Teams Hub: {e}", severity="error")
+
+    def _open_subagent_chat(self, block: Any, siblings_override: Optional[List[Any]] = None) -> None:
+        """Push the subagent chat (or open/switch the shared Teams modal for a team block)."""
+        team_name = str(getattr(block, "subagent_team", "") or "").strip()
+        if team_name and siblings_override is None:
+            try:
+                self._open_shared_teams_window(team_name)
+                return
+            except Exception as e:
+                self.notify(f"Cannot open team window: {e}", severity="error")
+                return
         try:
             from ..modals.subagent_chat import SubagentChatModal
         except Exception as e:
             self.notify(f"Cannot load subagent chat: {e}", severity="error")
             return
         try:
-            card = next((a for a in getattr(block, "ancestors", []) if isinstance(a, AssistantTurnCard)), None)
-            if card is None:
-                card = self._current_assistant_card
-            siblings = [b for b in getattr(card, "tool_blocks", []) if getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task")] if card else []
+            if siblings_override is not None:
+                siblings = list(siblings_override)
+            else:
+                card = next((a for a in getattr(block, "ancestors", []) if isinstance(a, AssistantTurnCard)), None)
+                if card is None:
+                    card = self._current_assistant_card
+                siblings = [b for b in getattr(card, "tool_blocks", []) if getattr(b, "subagent_role", "") or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task")] if card else []
             if not siblings or block not in siblings:
                 siblings = [block]
             try:
@@ -2142,6 +2188,7 @@ class CommandsMixin:
             agents = []
             for b in siblings:
                 b_sid = getattr(b, "subagent_id", "")
+                jsonl_p = str(getattr(b, "stream_jsonl_path", "") or "").strip()
                 b_info = _bg_mgr_chat.get_subagent(b_sid) if b_sid else None
                 res_d = getattr(b, "result_data", {}) or {}
                 if isinstance(res_d, dict) and not b_info and res_d.get("subagent_id"):
@@ -2179,6 +2226,7 @@ class CommandsMixin:
                     if b_info.get("history") and len(b_info["history"]) > len(hsty):
                         hsty = list(b_info["history"])
                 agents.append({
+                    "subagent_id": b_sid,
                     "role": getattr(b, "subagent_role", "") or getattr(b, "target", "") or "Subagent",
                     "goal": getattr(b, "subagent_goal", "") or (b_info.get("task") if b_info else "") or "",
                     "system_prompt": getattr(b, "subagent_system", "") or "",
@@ -2194,6 +2242,7 @@ class CommandsMixin:
                     "error": getattr(b, "error_msg", "") if getattr(b, "has_error", False) else "",
                     "thinking": str(getattr(b, "thinking", "") or (b_info.get("thinking") if b_info else "") or ""),
                     "stream": getattr(b, "subagent_stream", None) or (b_info.get("stream") if b_info else None),
+                    "stream_jsonl_path": jsonl_p,
                 })
             running = bool(getattr(block, "tool_running", False))
             try:
@@ -2228,6 +2277,7 @@ class CommandsMixin:
                 agent_total=len(agents),
                 agents=agents,
                 live_agent=block if running else None,
+                live_agents=siblings,
                 thinking=str(getattr(block, "thinking", "") or ""),
             ))
         except Exception as e:

@@ -25,6 +25,9 @@ from ...agent.render import (
 )
 from ...core.capabilities import clean_model_name
 
+SPINNER_INTERVAL = 0.25
+SPINNER_FRAMES = ["⌬", "✻"]
+
 def get_lexer_for_path(path: str) -> str:
     """Return Pygments lexer name based on file extension."""
     if not path:

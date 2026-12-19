@@ -1,4 +1,5 @@
 import datetime
+import html
 import json
 import os
 import re
@@ -272,16 +273,16 @@ class SessionsMixin:
             )
             if tgt_m:
                 raw_tgt = tgt_m.group(1) or tgt_m.group(2) or ""
-                tl_tgt = raw_tgt.replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
+                tl_tgt = html.unescape(raw_tgt.replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\'))
             else:
                 sub_m = re.search(r'<(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|file|path|dest)>([^<>\r\n]+)', tail, flags=re.IGNORECASE)
                 if sub_m:
-                    tl_tgt = sub_m.group(1).strip()
+                    tl_tgt = html.unescape(sub_m.group(1).strip())
                 else:
                     json_tgt_m = re.search(KEY_PAT + r'\s*:\s*(?:\\?["\']([^"\'\r\n}>]+)(?:\\?["\'])?|([^"\'\s,}>]+))', tail, flags=re.IGNORECASE)
                     if json_tgt_m:
                         raw_tgt = json_tgt_m.group(1) or json_tgt_m.group(2) or ""
-                        tl_tgt = raw_tgt.replace('\\\\', '\\').replace('\\"', '"').replace('\\/', '/').strip('"\'\\')
+                        tl_tgt = html.unescape(raw_tgt.replace('\\\\', '\\').replace('\\"', '"').replace('\\/', '/').strip('"\'\\'))
 
             live_content = ""
             tag_end = fresh.find(">", xml_m.start())
@@ -525,20 +526,33 @@ class SessionsMixin:
                 if first_u:
                     self.session_title = clean_title_from_prompt(first_u)
                     self._update_terminal_title()
-            self.session_manager.save_session(
-                session_id=target_id,
-                messages=self.messages,
-                model_id=self.current_model_id,
-                provider_id=self.current_provider,
-                stats=self.stats,
-                title=self.session_title,
-                transcript=list(self._transcript),
-                workdir=self.workdir,
-                agent_mode=self.agent_mode,
-                named_by_model=getattr(self, "_session_named_by_model", False),
-                todo_list=getattr(self.agent_ctx, "todo_list", None),
-                pending_approval=getattr(self, "_pending_approval_details", None) if getattr(self, "_post_turn_approval_active", False) else None,
-            )
+            payload = {
+                "session_id": target_id,
+                "messages": list(self.messages),
+                "model_id": self.current_model_id,
+                "provider_id": self.current_provider,
+                "stats": dict(self.stats) if isinstance(self.stats, dict) else self.stats,
+                "title": self.session_title,
+                "transcript": list(self._transcript),
+                "workdir": self.workdir,
+                "agent_mode": self.agent_mode,
+                "named_by_model": getattr(self, "_session_named_by_model", False),
+                "todo_list": list(getattr(self.agent_ctx, "todo_list", None) or []) if getattr(self.agent_ctx, "todo_list", None) is not None else None,
+                "pending_approval": dict(getattr(self, "_pending_approval_details", None)) if (getattr(self, "_post_turn_approval_active", False) and isinstance(getattr(self, "_pending_approval_details", None), dict)) else (getattr(self, "_pending_approval_details", None) if getattr(self, "_post_turn_approval_active", False) else None),
+            }
+            lock = getattr(self, "_session_save_lock", None)
+            if lock is None:
+                import threading
+                lock = threading.Lock()
+                self._session_save_lock = lock
+            import threading
+            def _bg_save(mgr=self.session_manager, data=payload, lk=lock):
+                try:
+                    with lk:
+                        mgr.save_session(**data)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_save, daemon=True, name="cmdai-session-save").start()
         except Exception:
             pass
 

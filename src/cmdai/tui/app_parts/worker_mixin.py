@@ -7,6 +7,17 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+_RE_TOOL_WRAPPER_TAGS = re.compile(r'</?(?:tool_response|tool_call|function_call)[^>]*>', re.IGNORECASE)
+_RE_TRAILING_PARTIAL_TOOL = re.compile(
+    r'(?:<(?:tool:|\/tool_call:?|tool_call:?|\|tool_call>call:)[a-zA-Z0-9_-]*.*$|```(?:json)?\s*\[?\s*\{.*$|<[a-zA-Z0-9_:|/-]*$)',
+    re.DOTALL | re.IGNORECASE,
+)
+_RE_TRAILING_SERVER_TOOL = re.compile(
+    r'(?:<(?:tool:|\/tool_call:?|tool_call:?|\|tool_call>call:)[a-zA-Z0-9_-]+.*$|```(?:json)?\s*\[?\s*\{.*$)',
+    re.DOTALL | re.IGNORECASE,
+)
+_RE_CLOSE_XML_TOOL_TAG = re.compile(r"</(?:tool:)?[a-zA-Z_][a-zA-Z0-9_]*\s*>")
+
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
@@ -258,19 +269,33 @@ class WorkerMixin:
             payload = build_summarization_payload(
                 self.messages,
                 last_modified_files=getattr(self, "_last_modified_files", None),
-                max_budget_tokens=min(2500, max(1200, ctx_limit // 2)),
+                max_budget_tokens=min(12000, max(2500, ctx_limit // 6)),
                 todo_list=state["todo_list"],
                 phase=state["phase"],
                 plan_text=state["plan_text"],
                 next_step=state["next_step"],
             )
 
+            _sum_buf: List[str] = []
+            _last_sum_flush = [0.0]
+
             def _on_sum_chunk(chunk: str) -> None:
-                if chunk:
-                    try:
-                        self.call_from_thread(tool_block.append_summary_chunk, chunk)
-                    except Exception:
-                        pass
+                if not chunk:
+                    return
+                _sum_buf.append(chunk)
+                now_s = time.monotonic()
+                if now_s - _last_sum_flush[0] >= 0.04:
+                    _last_sum_flush[0] = now_s
+                    pending = "".join(_sum_buf)
+                    _sum_buf.clear()
+                    bus = getattr(self, "_ui_bus", None)
+                    if bus is not None:
+                        bus.post(lambda p=pending: tool_block.append_summary_chunk(p))
+                    else:
+                        try:
+                            self.call_from_thread(tool_block.append_summary_chunk, pending)
+                        except Exception:
+                            pass
 
             summary_text, sum_err = self._run_summarization_call(
                 payload,
@@ -303,7 +328,16 @@ class WorkerMixin:
                 reason=sum_err,
             )
 
-            init_goal = self.messages[0]["content"][:300] if self.messages else ""
+            init_goal = ""
+            if self.messages:
+                raw_goal = self.messages[0].get("content", "")
+                if isinstance(raw_goal, list):
+                    raw_goal = " ".join(
+                        str(p.get("text") or p.get("content") or "")
+                        for p in raw_goal
+                        if isinstance(p, dict)
+                    )
+                init_goal = str(raw_goal or "")[:300]
             self.messages = [
                 {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
                 {"role": "assistant", "content": handoff_content.strip()},
@@ -315,6 +349,8 @@ class WorkerMixin:
                     tool_block.finish(sum_res)
                     self._record_tool("summarizing", "", sum_res)
                     self._save_current_session()
+                    if hasattr(self, "_reset_context_meter_after_compaction"):
+                        self._reset_context_meter_after_compaction()
                     chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
                     chat_scroll.scroll_end(animate=False)
                     draft = getattr(self, "_post_summary_prompt", "")
@@ -650,6 +686,38 @@ class WorkerMixin:
                         pass
             self.call_from_thread(_runner)
 
+        def _post_card(
+            method_name: str,
+            *args,
+            coalesce_key: Optional[str] = None,
+            scroll: bool = False,
+            **kwargs,
+        ) -> None:
+            bus = getattr(self, "_ui_bus", None)
+            if bus is None:
+                _call_card(method_name, *args, **kwargs)
+                if scroll and self.current_session_id == worker_session_id:
+                    self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                return
+
+            def _runner() -> None:
+                if self.current_session_id != worker_session_id:
+                    return
+                c = _card()
+                m = getattr(c, method_name, None)
+                if m:
+                    try:
+                        m(*args, **kwargs)
+                    except Exception:
+                        pass
+
+            scroll_fn = (
+                (lambda: self._scroll_chat_to_end_if_enabled() if self.current_session_id == worker_session_id else None)
+                if scroll and self.current_session_id == worker_session_id
+                else None
+            )
+            bus.post(_runner, coalesce_key=coalesce_key, scroll_fn=scroll_fn)
+
         def _clear_live_step_state() -> None:
             live_state["live_thinking"] = ""
             live_state["thinking_started_at"] = 0.0
@@ -686,7 +754,10 @@ class WorkerMixin:
                 "first_tool_start": -1,
             })
 
+        tool_gen_epoch = [0]
+
         def _prepare_next_turn() -> None:
+            tool_gen_epoch[0] += 1
             _reset_tool_gen_state()
             _clear_live_step_state()
             _call_card("prepare_for_next_turn")
@@ -742,6 +813,7 @@ class WorkerMixin:
                 # card for it was noise in every single MCP turn. The model
                 # still receives the full result.
                 return
+            tool_gen_epoch[0] += 1
             live_state["live_tool_gen"] = None
             live_state["thinking_finished"] = True
             live_state["running_tool"] = {
@@ -768,7 +840,7 @@ class WorkerMixin:
             if self._is_silent_tool_call(name, ""):
                 return
             live_state["thinking_finished"] = True
-            _call_card("finish_thinking")
+            _post_card("finish_thinking", coalesce_key=f"fin_think:{worker_session_id}")
             args = str(raw_args or "")
 
             target = ""
@@ -804,9 +876,17 @@ class WorkerMixin:
                 # Show a placeholder instead of dumping half a JSON blob; the
                 # live widget swaps it for the code as soon as it arrives.
                 body = "(writing…)" if args.lstrip().startswith(("{", "[")) else args
-            capped = body if name.lower() == "write" else _cap_live_text(body)
+            capped = _cap_live_text(body)
             live_state["live_tool_gen"] = (name, target, capped)
-            _call_card("set_generating_tool", name, target, capped, call_idx=call_idx)
+            _post_card(
+                "set_generating_tool",
+                name,
+                target,
+                capped,
+                call_idx=call_idx,
+                gen_epoch=tool_gen_epoch[0],
+                coalesce_key=f"tool_gen:{worker_session_id}:{call_idx}",
+            )
 
         def _on_vision_notice(message: str) -> None:
             msg = str(message or "").strip()
@@ -828,7 +908,6 @@ class WorkerMixin:
                 # nothing running it falls back to the last block and would
                 # paint this result onto the previous tool.
                 _rec_tool(tool_name, target, res)
-                self.call_from_thread(self.refresh)
                 return
             if tool_name in ("write", "edit") and res.get("success"):
                 p = res.get("path") or target
@@ -865,11 +944,11 @@ class WorkerMixin:
                             pass
                     self.call_from_thread(_update_live_bar)
             _rec_tool(tool_name, target, res)
+            tool_gen_epoch[0] += 1
             live_state["running_tool"] = None
             _call_card("finish_tool", res, tool_name=tool_name, target=target)
             if self.current_session_id == worker_session_id:
                 self.call_from_thread(self._scroll_chat_to_end_if_enabled)
-            self.call_from_thread(self.refresh)
 
         def _on_shot_captured(cap: Dict[str, Any]) -> None:
             _call_card("add_shot_capture", cap)
@@ -934,7 +1013,10 @@ class WorkerMixin:
         turn_tools_start = int(worker_stats.get("tools_run", 0) or 0)
         turn_msgs_start = len(worker_messages)
         last_tool_failed = [False]
-        compacted_this_turn = [False]
+        compactions_this_turn = [0]
+        last_compact_step = [-1]
+        last_real_prompt_tokens = [0]
+        last_real_prompt_msg_count = [0]
         had_api_err = False
         completed_subagent_roles: Dict[str, str] = {}
         tool_call_counts: Dict[str, int] = {}
@@ -1081,10 +1163,7 @@ class WorkerMixin:
                 live_state["loading_msg"] = ""
                 if live_state.get("live_thinking") and not live_state.get("thinking_finished"):
                     live_state["thinking_finished"] = True
-                if self.current_session_id == worker_session_id:
-                    tb = getattr(_card(), "thinking_block", None)
-                    if tb and not tb.is_finished:
-                        _call_card("finish_thinking")
+                    _post_card("finish_thinking", coalesce_key=f"fin_think:{worker_session_id}")
                 if is_worker_aborted() or step_tool_completed[0]:
                     return
                 step_chunks.append(chunk)
@@ -1106,11 +1185,17 @@ class WorkerMixin:
                 if server_tool_running[0]:
                     # Any text delta arriving while a server tool is running is the
                     # buffered tail of the sentence before the tool call.
-                    pre_slice = accumulated[pre_tool_start[0]:]
-                    clean_pre = self.agent_runner.strip_xml_tool_calls(pre_slice) if self.agent_runner else pre_slice
-                    clean_pre = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean_pre, flags=re.IGNORECASE).strip()
-                    _call_card("update_pre_tool_content", clean_pre)
-                    step_rendered[0] = len(accumulated)
+                    if (now - last_token_render[0]) >= 0.033 or step_tool_completed[0]:
+                        last_token_render[0] = now
+                        pre_slice = accumulated[pre_tool_start[0]:]
+                        clean_pre = self.agent_runner.strip_xml_tool_calls(pre_slice) if self.agent_runner else pre_slice
+                        clean_pre = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean_pre, flags=re.IGNORECASE).strip()
+                        _post_card(
+                            "update_pre_tool_content",
+                            clean_pre,
+                            coalesce_key=f"pre_tool:{worker_session_id}",
+                        )
+                        step_rendered[0] = len(accumulated)
                     return
 
                 if server_tools_ran[0] > 0 and chunk.strip():
@@ -1121,7 +1206,7 @@ class WorkerMixin:
                 # re-scanned the whole buffer and rebuilt the preview. During a
                 # long write that is quadratic and starves the UI thread: the
                 # spinner stops and the card reports a fake 0.2 s.
-                if (now - last_token_render[0]) >= 0.08 or step_tool_completed[0]:
+                if (now - last_token_render[0]) >= 0.033 or step_tool_completed[0]:
                     last_token_render[0] = now
 
                     if not tool_gen_state["name"]:
@@ -1154,10 +1239,18 @@ class WorkerMixin:
                                     "body_start": (tag_end + 1) if tag_end != -1 else abs_start,
                                     "is_json": not is_xml_tag,
                                 })
-                                capped = live_content if tl_name.lower() == "write" else _cap_live_text(live_content)
+                                capped = _cap_live_text(live_content)
                                 live_state["live_tool_gen"] = (tl_name, tl_tgt, capped)
                                 xml_cidx = f"xml_{int(tool_gen_state.get('xml_seq', 0))}"
-                                _call_card("set_generating_tool", tl_name, tl_tgt, capped, call_idx=xml_cidx)
+                                _post_card(
+                                    "set_generating_tool",
+                                    tl_name,
+                                    tl_tgt,
+                                    capped,
+                                    call_idx=xml_cidx,
+                                    gen_epoch=tool_gen_epoch[0],
+                                    coalesce_key=f"tool_gen:{worker_session_id}:{xml_cidx}",
+                                )
                         else:
                             # Keep a generous overlap: a fast stream can emit
                             # more than a few hundred characters between two
@@ -1198,10 +1291,18 @@ class WorkerMixin:
                                 )
                                 if j_content:
                                     body = j_content
-                            capped = body if name.lower() == "write" else _cap_live_text(body)
+                            capped = _cap_live_text(body)
                             live_state["live_tool_gen"] = (name, target, capped)
                             xml_cidx = f"xml_{int(tool_gen_state.get('xml_seq', 0))}"
-                            _call_card("set_generating_tool", name, target, capped, call_idx=xml_cidx)
+                            _post_card(
+                                "set_generating_tool",
+                                name,
+                                target,
+                                capped,
+                                call_idx=xml_cidx,
+                                gen_epoch=tool_gen_epoch[0],
+                                coalesce_key=f"tool_gen:{worker_session_id}:{xml_cidx}",
+                            )
                         preview = accumulated[:start_at] if start_at > 0 else ""
                         # If this XML tag has closed, advance scanned past it and reset
                         # so subsequent rapid <tool:...> tags in the same turn stream live too.
@@ -1210,12 +1311,11 @@ class WorkerMixin:
                             if tag_end_pos > start_at and accumulated[tag_end_pos - 1:tag_end_pos + 1] == "/>":
                                 closed_end = tag_end_pos + 1
                             elif body_start > start_at:
-                                close_m = re.search(
-                                    r"</(?:tool:)?[a-zA-Z_][a-zA-Z0-9_]*\s*>",
-                                    accumulated[body_start:],
+                                close_m = _RE_CLOSE_XML_TOOL_TAG.search(
+                                    accumulated, body_start
                                 )
                                 if close_m:
-                                    closed_end = body_start + close_m.end()
+                                    closed_end = close_m.end()
                             if closed_end > start_at:
                                 tool_gen_state.update({
                                     "name": "",
@@ -1253,20 +1353,23 @@ class WorkerMixin:
                             self.agent_runner.strip_xml_tool_calls(preview)
                             if (self.agent_runner and looks_like_tool) else preview
                         )
-                        clean_preview = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean_preview, flags=re.IGNORECASE)
-                        clean_preview = re.sub(
-                            r'(?:<(?:tool:|\/tool_call:?|tool_call:?|\|tool_call>call:)[a-zA-Z0-9_-]*.*$|```(?:json)?\s*\[?\s*\{.*$|<[a-zA-Z0-9_:|/-]*$)',
-                            '',
-                            clean_preview,
-                            flags=re.DOTALL | re.IGNORECASE,
-                        )
+                        clean_preview = _RE_TOOL_WRAPPER_TAGS.sub('', clean_preview)
+                        clean_preview = _RE_TRAILING_PARTIAL_TOOL.sub('', clean_preview)
                         live_state["live_text"] = clean_preview
                         if int(tool_gen_state.get("first_tool_start", -1)) >= 0 or live_state.get("live_tool_gen") is not None:
-                            _call_card("update_last_body", clean_preview)
+                            _post_card(
+                                "update_last_body",
+                                clean_preview,
+                                coalesce_key=f"text:{worker_session_id}",
+                                scroll=True,
+                            )
                         else:
-                            _call_card("update_content", clean_preview)
-                        if self.current_session_id == worker_session_id:
-                            self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                            _post_card(
+                                "update_content",
+                                clean_preview,
+                                coalesce_key=f"text:{worker_session_id}",
+                                scroll=True,
+                            )
                     step_rendered[0] = len(preview) if tool_gen_state["name"] else len(accumulated)
 
             last_thinking_render = [0.0]
@@ -1291,13 +1394,8 @@ class WorkerMixin:
                     pending = accumulated_now[step_rendered[0]:]
                     if pending:
                         clean_pending = self.agent_runner.strip_xml_tool_calls(pending) if self.agent_runner else pending
-                        clean_pending = re.sub(r'</?(?:tool_response|tool_call|function_call)[^>]*>', '', clean_pending, flags=re.IGNORECASE)
-                        clean_pending = re.sub(
-                            r'(?:<(?:tool:|\/tool_call:?|tool_call:?|\|tool_call>call:)[a-zA-Z0-9_-]+.*$|```(?:json)?\s*\[?\s*\{.*$)',
-                            '',
-                            clean_pending,
-                            flags=re.DOTALL | re.IGNORECASE,
-                        )
+                        clean_pending = _RE_TOOL_WRAPPER_TAGS.sub('', clean_pending)
+                        clean_pending = _RE_TRAILING_SERVER_TOOL.sub('', clean_pending)
                         _call_card("update_content", clean_pending)
                         if clean_pending.strip():
                             _rec_assistant(clean_pending.strip())
@@ -1337,14 +1435,17 @@ class WorkerMixin:
                     live_state["thinking_started_at"] = now_t
                 live_state["thinking_finished"] = False
                 step_thinking.append(chunk)
-                full_think = "".join(step_thinking)
-                live_state["live_thinking"] = full_think
                 now = time.time()
-                _call_card("sync_thinking", full_think)
-                if now - last_thinking_render[0] > 0.05:
+                if now - last_thinking_render[0] >= 0.05:
                     last_thinking_render[0] = now
-                    if self.current_session_id == worker_session_id:
-                        self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                    full_think = "".join(step_thinking)
+                    live_state["live_thinking"] = full_think
+                    _post_card(
+                        "sync_thinking",
+                        full_think,
+                        coalesce_key=f"think:{worker_session_id}",
+                        scroll=True,
+                    )
 
             has_attached_images = any(
                 isinstance(wm, dict) and bool(wm.get("images"))
@@ -1407,33 +1508,81 @@ class WorkerMixin:
                 loaded_n_ctx = int(getattr(self.gguf_loader, "current_n_ctx", 0) or 0)
                 if loaded_n_ctx > 0:
                     ctx_limit = min(ctx_limit, loaded_n_ctx)
-            current_toks = estimate_token_count([{"role": "system", "content": sys_content}] + worker_messages)
-            if (not compacted_this_turn[0]) and should_summarize(current_toks, ctx_limit) and len(worker_messages) > 2:
-                try:
-                    compacted_this_turn[0] = True
-                    state = self._summary_state()
-                    live_state["live_tool_gen"] = None
-                    live_state["thinking_finished"] = True
-                    live_state["running_tool"] = {"tool": "summarizing", "target": "", "started_at": time.time(), "summary_chunks": []}
-                    _call_card("add_tool", "summarizing", "")
-                    if self.current_session_id == worker_session_id:
-                        self.call_from_thread(self._scroll_chat_to_end_if_enabled)
 
+            def _extract_goal_text(msg: Dict[str, Any]) -> str:
+                raw_c = msg.get("content", "") if isinstance(msg, dict) else ""
+                if isinstance(raw_c, list):
+                    raw_c = " ".join(
+                        str(p.get("text") or p.get("content") or "")
+                        for p in raw_c
+                        if isinstance(p, dict)
+                    )
+                return str(raw_c or "")[:300]
+
+            def _build_post_compact_tail(last_m: Optional[Dict[str, Any]], limit_toks: int) -> Dict[str, Any]:
+                max_tail_chars = max(1200, (limit_toks // 3) * 4)
+                if not isinstance(last_m, dict):
+                    return {"role": "user", "content": "Continue the task from the compacted summary above."}
+                l_role = str(last_m.get("role") or "user").lower()
+                raw_l = last_m.get("content", "")
+                if isinstance(raw_l, list):
+                    txt_l = " ".join(
+                        str(p.get("text") or p.get("content") or "")
+                        for p in raw_l
+                        if isinstance(p, dict)
+                    ).strip()
+                else:
+                    txt_l = str(raw_l or "")
+                if len(txt_l) > max_tail_chars:
+                    half = max(400, max_tail_chars // 2 - 40)
+                    txt_l = f"{txt_l[:half]}\n... [TRUNCATED ({len(txt_l) - 2 * half} chars)] ...\n{txt_l[-half:]}"
+                if l_role == "user" and not isinstance(raw_l, list):
+                    return {"role": "user", "content": txt_l or "Continue the task."}
+                if l_role == "user" and isinstance(raw_l, list):
+                    return {"role": "user", "content": raw_l}
+                if l_role == "tool":
+                    return {"role": "user", "content": f"[Latest tool result]\n{txt_l}\n\nContinue based on the summary and tool result above."}
+                return {"role": "user", "content": "Continue the task from the compacted summary above."}
+
+            def _compact_worker_messages(limit_toks: int, force_last_trim: bool = False) -> bool:
+                if len(worker_messages) < 2 and not force_last_trim:
+                    return False
+                compactions_this_turn[0] += 1
+                last_compact_step[0] = turn
+                state = self._summary_state()
+                live_state["live_tool_gen"] = None
+                live_state["thinking_finished"] = True
+                live_state["running_tool"] = {"tool": "summarizing", "target": "", "started_at": time.time(), "summary_chunks": []}
+                _call_card("add_tool", "summarizing", "")
+                if self.current_session_id == worker_session_id:
+                    self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                try:
+                    history_slice = worker_messages[:-1] if len(worker_messages) > 1 else list(worker_messages)
                     compact_payload = build_summarization_payload(
-                        worker_messages[:-1],
+                        history_slice,
                         last_modified_files=getattr(self, "_last_modified_files", None),
-                        max_budget_tokens=min(2500, max(1200, ctx_limit // 2)),
+                        max_budget_tokens=min(12000, max(2500, limit_toks // 6)),
                         todo_list=state["todo_list"],
                         phase=state["phase"],
                         plan_text=state["plan_text"],
                         next_step=state["next_step"],
                     )
+                    _auto_sum_buf: List[str] = []
+                    _last_auto_sum_flush = [0.0]
+
                     def _on_auto_sum_chunk(chunk: str) -> None:
-                        if chunk:
-                            rt = live_state.get("running_tool")
-                            if isinstance(rt, dict) and rt.get("tool") == "summarizing":
-                                rt.setdefault("summary_chunks", []).append(chunk)
-                            _call_card("append_summary_chunk", chunk)
+                        if not chunk:
+                            return
+                        rt = live_state.get("running_tool")
+                        if isinstance(rt, dict) and rt.get("tool") == "summarizing":
+                            rt.setdefault("summary_chunks", []).append(chunk)
+                        _auto_sum_buf.append(chunk)
+                        now_s = time.monotonic()
+                        if now_s - _last_auto_sum_flush[0] >= 0.04:
+                            _last_auto_sum_flush[0] = now_s
+                            pending = "".join(_auto_sum_buf)
+                            _auto_sum_buf.clear()
+                            _post_card("append_summary_chunk", pending)
 
                     c_resp, _c_err = self._run_summarization_call(
                         compact_payload,
@@ -1453,25 +1602,7 @@ class WorkerMixin:
                         next_step=state["next_step"],
                         reason=_c_err,
                     )
-                    init_goal = worker_messages[0]["content"][:300] if worker_messages else ""
-                    last_msg = worker_messages[-1]
-                    worker_messages[:] = [
-                        {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
-                        {"role": "assistant", "content": handoff_content.strip()},
-                        last_msg,
-                    ]
-                    if self.current_session_id == worker_session_id:
-                        self.messages = list(worker_messages)
-                    sum_res = {"success": True, "summary": handoff_content.strip()}
-                    live_state["running_tool"] = None
-                    _call_card("finish_tool", sum_res)
-                    _rec_tool("summarizing", "", sum_res)
-                    if self.current_session_id == worker_session_id:
-                        self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                 except Exception:
-                    state = self._summary_state()
-                    init_goal = worker_messages[0]["content"][:300] if worker_messages else ""
-                    last_msg = worker_messages[-1] if worker_messages else {"role": "user", "content": ""}
                     handoff_content = format_compacted_handoff(
                         "",
                         last_modified_files=getattr(self, "_last_modified_files", None),
@@ -1481,17 +1612,46 @@ class WorkerMixin:
                         plan_text=state["plan_text"],
                         next_step=state["next_step"],
                     )
-                    worker_messages[:] = [
-                        {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
-                        {"role": "assistant", "content": handoff_content.strip()},
-                        last_msg,
-                    ]
-                    if self.current_session_id == worker_session_id:
-                        self.messages = list(worker_messages)
-                    sum_res = {"success": True, "summary": handoff_content.strip()}
-                    live_state["running_tool"] = None
-                    _call_card("finish_tool", sum_res)
-                    _rec_tool("summarizing", "", sum_res)
+                init_goal = _extract_goal_text(worker_messages[0]) if worker_messages else ""
+                last_msg = worker_messages[-1] if worker_messages else None
+                tail_msg = _build_post_compact_tail(last_msg, limit_toks)
+                worker_messages[:] = [
+                    {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
+                    {"role": "assistant", "content": handoff_content.strip()},
+                    tail_msg,
+                ]
+                last_real_prompt_tokens[0] = 0
+                last_real_prompt_msg_count[0] = 0
+                if self.current_session_id == worker_session_id:
+                    self.messages = list(worker_messages)
+                sum_res = {"success": True, "summary": handoff_content.strip()}
+                live_state["running_tool"] = None
+                _call_card("finish_tool", sum_res)
+                _rec_tool("summarizing", "", sum_res)
+                if self.current_session_id == worker_session_id:
+                    self.call_from_thread(self._reset_context_meter_after_compaction)
+                    self.call_from_thread(self._scroll_chat_to_end_if_enabled)
+                return True
+
+            est_toks = estimate_token_count([{"role": "system", "content": sys_content}] + worker_messages)
+            effective_toks = est_toks
+            if last_real_prompt_tokens[0] > 0:
+                new_tail = worker_messages[last_real_prompt_msg_count[0]:] if last_real_prompt_msg_count[0] < len(worker_messages) else []
+                delta_toks = estimate_token_count(new_tail) if new_tail else 0
+                effective_toks = max(est_toks, last_real_prompt_tokens[0] + delta_toks)
+            try:
+                _sess_cfg = (self.settings.config.get("session") or {}) if getattr(self, "settings", None) else {}
+                _thresh_pct = int(_sess_cfg.get("auto_compact_threshold", 85) or 85)
+                _thresh_ratio = max(50, min(95, _thresh_pct)) / 100.0
+            except Exception:
+                _thresh_ratio = None
+            if (
+                compactions_this_turn[0] < 8
+                and last_compact_step[0] != turn
+                and should_summarize(effective_toks, ctx_limit, threshold_ratio=_thresh_ratio)
+                and len(worker_messages) > 2
+            ):
+                _compact_worker_messages(ctx_limit)
 
             payload_messages = [{"role": "system", "content": sys_content}]
             from ...core.images import build_multimodal_content
@@ -1721,6 +1881,25 @@ class WorkerMixin:
             from ..widgets.helpers import classify_step_api_error
             is_api_err, is_vision_err = classify_step_api_error(step_text)
             if is_api_err:
+                low_err = step_text.lower()
+                is_overflow_err = any(
+                    kw in low_err
+                    for kw in (
+                        "maximum context length",
+                        "more tokens than",
+                        "context_length_exceeded",
+                        "too many tokens",
+                        "prompt is too long",
+                        "exceed context window",
+                    )
+                )
+                if is_overflow_err and last_compact_step[0] != turn and compactions_this_turn[0] < 8:
+                    _clear_live_step_state()
+                    _call_card("finish_thinking")
+                    _call_card("clear_generating_tool")
+                    if _compact_worker_messages(ctx_limit, force_last_trim=True):
+                        _prepare_next_turn()
+                        continue
                 self._active_generation_sessions.discard(worker_session_id)
                 _clear_live_step_state()
                 _call_card("finish_thinking")
@@ -1754,6 +1933,8 @@ class WorkerMixin:
             is_est = bool(step_usage.get("estimated", False))
             if raw_p_tok > 0 and not is_est:
                 step_p_tok = raw_p_tok
+                last_real_prompt_tokens[0] = step_p_tok
+                last_real_prompt_msg_count[0] = len(worker_messages)
             else:
                 step_p_tok = raw_p_tok if raw_p_tok > 0 else estimate_token_count(payload_messages)
 
@@ -2247,14 +2428,68 @@ class WorkerMixin:
                                         self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                                     stop_after_subagent_repeat[0] = True
                                     break
+                            class _HeadlessSubagentState:
+                                """Zero-Textual lightweight state for team member subagents."""
+
+                                def __init__(self, sid: str, role: str, goal: str, system: str) -> None:
+                                    self.subagent_id = sid
+                                    self.subagent_role = role
+                                    self.subagent_goal = goal
+                                    self.subagent_system = system
+                                    self.subagent_live_tool = "Thinking"
+                                    self.thinking = ""
+                                    self.subagent_events: List[Dict[str, Any]] = []
+                                    self.subagent_history: List[Dict[str, Any]] = []
+                                    self.subagent_findings: List[str] = []
+                                    self.subagent_status = "running"
+                                    self.tool_running = True
+                                    self.is_backgrounded = False
+                                    self.result_data: Dict[str, Any] = {}
+                                    self.subagent_stream: Any = None
+                                    self.is_mounted = False
+
+                                def set_subagent_progress(self, prog: Any) -> None:
+                                    p_stream = getattr(prog, "stream", None)
+                                    if p_stream is not None:
+                                        self.subagent_stream = p_stream
+                                    tool = str(getattr(prog, "current_tool", "") or "").strip()
+                                    if tool:
+                                        from ..widgets.cards import _format_subagent_activity
+                                        self.subagent_live_tool = _format_subagent_activity(tool)
+                                    thought = str(getattr(prog, "thought", "") or getattr(prog, "thinking", "") or "")
+                                    if thought and tool.lower() in ("thinking", "processing", ""):
+                                        self.thinking = thought
+                                    evs = getattr(prog, "events", None)
+                                    if evs:
+                                        self.subagent_events = list(evs)
+                                    hist = getattr(prog, "history", None)
+                                    if hist:
+                                        self.subagent_history = list(hist)
+                                    st = str(getattr(prog, "status", "") or "")
+                                    if st:
+                                        self.subagent_status = st
+
+                                def finish_subagent(self, agent: Dict[str, Any]) -> None:
+                                    self.tool_running = False
+                                    self.is_backgrounded = False
+                                    self.subagent_status = str(agent.get("status") or "completed")
+                                    self.subagent_live_tool = "Done"
+                                    self.result_data = dict(agent)
+
+                            _teams_enabled = worker_provider not in ("local_gguf", "localllmapi") and bool(
+                                getattr(self, "settings", None)
+                                and self.settings.config.get("settings", {}).get("enable_teams", True)
+                            )
                             by_role: Dict[str, List[Any]] = {}
                             by_sid: Dict[str, Any] = {}
+                            _team_groups: Dict[str, List[Any]] = {}
                             for n, call_args in enumerate(batch, start=1):
                                 worker_stats["tools_run"] = worker_stats.get("tools_run", 0) + 1
                                 if self.current_session_id == worker_session_id:
                                     self.stats["tools_run"] = worker_stats["tools_run"]
                                 r_name = call_args.get("role") or "Subagent"
                                 g_text = call_args.get("goal") or ""
+                                t_nm = str(call_args.get("team") or "").strip() if _teams_enabled else ""
                                 sid = f"subagent_{turn}_{idx}_{n}"
                                 call_args["_sid"] = sid
                                 if not call_args.get("workdir"):
@@ -2269,15 +2504,21 @@ class WorkerMixin:
                                     "total": len(batch),
                                     "started_at": time.time(),
                                 })
-                                blk = self._new_subagent_block(
-                                    _card(),
-                                    role=r_name,
-                                    goal=g_text,
-                                    system=call_args.get("system") or "",
-                                    index=n,
-                                    total=len(batch),
-                                    subagent_id=sid,
-                                ) if self.current_session_id == worker_session_id else None
+                                if t_nm:
+                                    # Zero Textual widget for team members: pure lightweight Python state.
+                                    blk: Any = _HeadlessSubagentState(sid, r_name, g_text, call_args.get("system") or "")
+                                    blk.is_backgrounded = str(call_args.get("background", "")).strip().lower() in ("true", "1", "yes")
+                                    _team_groups.setdefault(t_nm, []).append(blk)
+                                else:
+                                    blk = self._new_subagent_block(
+                                        _card(),
+                                        role=r_name,
+                                        goal=g_text,
+                                        system=call_args.get("system") or "",
+                                        index=n,
+                                        total=len(batch),
+                                        subagent_id=sid,
+                                    ) if self.current_session_id == worker_session_id else None
                                 if blk is not None:
                                     blk.subagent_id = sid
                                     by_role.setdefault(blk.subagent_role, []).append(blk)
@@ -2285,11 +2526,52 @@ class WorkerMixin:
                                 else:
                                     by_role.setdefault(r_name, [])
 
+                            if _team_groups and self.current_session_id == worker_session_id:
+                                for t_nm, m_blocks in _team_groups.items():
+                                    def _mount_team_row(_t=t_nm, _m=m_blocks):
+                                        t_blk = _card().add_tool("subagent", f"{len(_m)} active", allow_concurrent=True)
+                                        if t_blk is not None:
+                                            t_blk.subagent_team = _t
+                                            t_blk.team_member_blocks = list(_m)
+                                            t_blk.subagent_role = f"Team: {_t}"
+                                            t_blk.subagent_live_tool = f"{len(_m)} active"
+                                            t_blk.subagent_started = time.monotonic()
+                                            t_blk.is_backgrounded = any(getattr(mb, "is_backgrounded", False) for mb in _m)
+                                            t_blk.update_header()
+                                    try:
+                                        self.call_from_thread(_mount_team_row)
+                                    except Exception:
+                                        pass
+
+                            _sub_prog_last_ui: Dict[str, Tuple[float, str]] = {}
+
                             def _on_sub_progress(prog: Any, _by_role: Dict[str, List[Any]] = by_role) -> None:
                                 t_name = getattr(prog, "current_tool", "") or ""
                                 t_arg = getattr(prog, "tool_arg", "") or ""
                                 p_role = str(getattr(prog, "role", "") or "")
                                 p_sid = str(getattr(prog, "subagent_id", "") or "")
+                                # Throttle progress updates per subagent so 40+ concurrent
+                                # subagents cannot contend on locks or flood Textual's event loop.
+                                _now_m = time.monotonic()
+                                _k_thr = p_sid or p_role
+                                _prev_t, _prev_tool = _sub_prog_last_ui.get(_k_thr, (0.0, ""))
+                                if t_name == _prev_tool and (_now_m - _prev_t) < 0.35:
+                                    return
+                                _sub_prog_last_ui[_k_thr] = (_now_m, t_name)
+
+                                # O(1) fast path for headless team members: zero UI thread calls,
+                                # zero DOM/card scans, zero O(N) loops.
+                                if p_sid and p_sid in by_sid:
+                                    _direct = by_sid[p_sid]
+                                    if not getattr(_direct, "is_mounted", False) and hasattr(_direct, "set_subagent_progress"):
+                                        if getattr(_direct, "tool_running", False):
+                                            try:
+                                                _direct.set_subagent_progress(prog)
+                                            except Exception:
+                                                pass
+                                        if t_name:
+                                            bg_mgr.update_subagent_tool(p_sid, t_name, t_arg)
+                                        return
 
                                 # Match by identity first. Two subagents can share a
                                 # role, and a role-keyed match fed one agent's text
@@ -2318,6 +2600,13 @@ class WorkerMixin:
                                         continue
                                     if getattr(cand, "subagent_id", "") and t_name:
                                         bg_mgr.update_subagent_tool(cand.subagent_id, t_name, t_arg)
+                                    if not getattr(cand, "is_mounted", False) and getattr(cand, "tool_running", False) and hasattr(cand, "set_subagent_progress"):
+                                        # Headless team member: update directly in memory with zero UI thread calls.
+                                        try:
+                                            cand.set_subagent_progress(prog)
+                                        except Exception:
+                                            pass
+                                        continue
                                     if getattr(cand, "is_mounted", False) and cand not in targets and getattr(cand, "tool_running", False):
                                         targets.append(cand)
                                 if self.current_session_id == worker_session_id:
@@ -2326,11 +2615,18 @@ class WorkerMixin:
                                             continue
                                         if getattr(cand, "tool_running", False) and cand not in targets:
                                             targets.append(cand)
+                                bus = getattr(self, "_ui_bus", None)
                                 for tgt in targets:
-                                    try:
-                                        self.call_from_thread(tgt.set_subagent_progress, prog)
-                                    except Exception:
-                                        pass
+                                    if bus is not None:
+                                        bus.post(
+                                            lambda t=tgt, p=prog: t.set_subagent_progress(p),
+                                            coalesce_key=f"sub_prog:{id(tgt)}",
+                                        )
+                                    else:
+                                        try:
+                                            self.call_from_thread(tgt.set_subagent_progress, prog)
+                                        except Exception:
+                                            pass
 
                             def _sub_model_call(history: List[Dict[str, Any]], task: Any = None) -> str:
                                 task_sid = str((getattr(task, "context", {}) or {}).get("subagent_id", "") if task and isinstance(getattr(task, "context", None), dict) else "")
@@ -2339,11 +2635,21 @@ class WorkerMixin:
                                     sub_stream = stream_from_task(task, task_sid)
                                 except Exception:
                                     sub_stream = None
-                                is_aborted_check = lambda: (
-                                    self.abort_requested
-                                    or getattr(task, "abort_requested", False)
-                                    or (bool(task_sid) and bg_mgr.is_subagent_cancelled(task_sid))
-                                )
+                                _last_cancel_chk = [0.0]
+                                _cached_cancelled = [False]
+
+                                def is_aborted_check() -> bool:
+                                    if self.abort_requested or getattr(task, "abort_requested", False):
+                                        return True
+                                    if not task_sid:
+                                        return False
+                                    if _cached_cancelled[0]:
+                                        return True
+                                    now_c = time.monotonic()
+                                    if (now_c - _last_cancel_chk[0]) >= 0.5:
+                                        _last_cancel_chk[0] = now_c
+                                        _cached_cancelled[0] = bg_mgr.is_subagent_cancelled(task_sid)
+                                    return _cached_cancelled[0]
                                 if is_aborted_check():
                                     return ""
                                 sub_params = dict(gen_params)
@@ -2365,8 +2671,7 @@ class WorkerMixin:
                                 sys_prompt = str(getattr(task, "system_prompt", "") or "") if task else ""
 
                                 sub_chunks: List[str] = []
-                                sub_rendered = [0]
-                                sub_stream_sent = [0]
+                                pending_sub_delta: List[str] = []
                                 last_token_time = [0.0]
                                 last_stream_flush = [0.0]
                                 from ...agent.render import StreamingMarkupFilter, strip_internal_markup
@@ -2375,9 +2680,8 @@ class WorkerMixin:
                                 def _flush_pending_text_as_event() -> None:
                                     if task is None:
                                         return
-                                    accumulated_now = "".join(sub_chunks)
-                                    pending = accumulated_now[sub_stream_sent[0]:]
-                                    sub_stream_sent[0] = len(accumulated_now)
+                                    pending = "".join(pending_sub_delta)
+                                    pending_sub_delta.clear()
                                     clean_p = (sub_text_filter.feed(pending) + sub_text_filter.flush()).strip()
                                     if clean_p:
                                         existing_evs = getattr(task, "events", None)
@@ -2388,7 +2692,6 @@ class WorkerMixin:
                                                 sub_stream.append("text_delta", text=clean_p)
                                             except Exception:
                                                 pass
-                                    sub_rendered[0] = len(accumulated_now)
 
                                 sub_thinking_chunks: List[str] = []
                                 sub_thinking_ended = [False]
@@ -2420,28 +2723,28 @@ class WorkerMixin:
                                             sub_stream.append("thinking_delta", text=chunk)
                                         except Exception:
                                             pass
-                                    full_think = "".join(sub_thinking_chunks)
-                                    if task is not None:
-                                        setattr(task, "thinking", full_think)
-                                        existing_evs = getattr(task, "events", None)
-                                        if isinstance(existing_evs, list):
-                                            if existing_evs and existing_evs[-1].get("type") == "thinking":
-                                                existing_evs[-1]["content"] = full_think
-                                            else:
-                                                existing_evs.append({"type": "thinking", "content": full_think})
                                     now_t = time.time()
                                     if now_t - last_token_time[0] >= 0.2:
                                         last_token_time[0] = now_t
+                                        full_think = "".join(sub_thinking_chunks)
+                                        if task is not None:
+                                            setattr(task, "thinking", full_think)
+                                            existing_evs = getattr(task, "events", None)
+                                            if isinstance(existing_evs, list):
+                                                if existing_evs and existing_evs[-1].get("type") == "thinking":
+                                                    existing_evs[-1]["content"] = full_think
+                                                else:
+                                                    existing_evs.append({"type": "thinking", "content": full_think})
                                         try:
                                             from ...agent.subagents.models import SubagentProgress
                                             _on_sub_progress(SubagentProgress(
                                                 role=role, status="running",
                                                 current_tool="Thinking",
-                                                tool_arg="…",
+                                                tool_arg="",
                                                 goal=goal,
                                                 system_prompt=sys_prompt,
-                                                history=list(history),
-                                                events=list(getattr(task, "events", []) or []),
+                                                history=None if sub_stream is not None else list(history),
+                                                events=None if sub_stream is not None else list(getattr(task, "events", []) or []),
                                                 stream=sub_stream,
                                                 thought=full_think,
                                                 subagent_id=task_sid,
@@ -2456,35 +2759,20 @@ class WorkerMixin:
                                     # the reasoning phase's true end.
                                     _mark_thinking_end()
                                     sub_chunks.append(chunk)
+                                    pending_sub_delta.append(chunk)
                                     now_t = time.time()
 
-                                    # Prose is pushed to the window at the same
-                                    # cadence the lead agent uses (30 ms). The
-                                    # heavier progress payload below - it copies
-                                    # the history and every event - stays at 5 Hz
-                                    # so the UI thread is not flooded.
-                                    if now_t - last_stream_flush[0] >= 0.03:
+                                    if now_t - last_stream_flush[0] >= 0.04:
                                         last_stream_flush[0] = now_t
-                                        accumulated_now = "".join(sub_chunks)
-                                        if task is not None:
-                                            fresh = accumulated_now[sub_rendered[0]:]
-                                            setattr(task, "live_text", strip_internal_markup(fresh).strip())
-                                            # Stream only the new characters. The
-                                            # stateful filter holds back a tag
-                                            # split across deltas instead of
-                                            # printing its tail as prose.
-                                            stream_delta = accumulated_now[sub_stream_sent[0]:]
+                                        stream_delta = "".join(pending_sub_delta)
+                                        pending_sub_delta.clear()
+                                        if task is not None and stream_delta:
                                             clean_delta = sub_text_filter.feed(stream_delta)
                                             if clean_delta and sub_stream is not None:
                                                 try:
                                                     sub_stream.append("text_delta", text=clean_delta)
                                                 except Exception:
                                                     pass
-                                            sub_stream_sent[0] = len(accumulated_now)
-                                            # The filter is holding an unfinished
-                                            # tool tag; expose its name/target so
-                                            # the window can show the same live
-                                            # "Reading X" row the lead agent does.
                                             try:
                                                 p_name, p_arg = sub_text_filter.pending_tool()
                                             except Exception:
@@ -2507,8 +2795,8 @@ class WorkerMixin:
                                                 tool_arg=st_arg,
                                                 goal=goal,
                                                 system_prompt=sys_prompt,
-                                                history=list(history),
-                                                events=list(getattr(task, "events", []) or []),
+                                                history=None if sub_stream is not None else list(history),
+                                                events=None if sub_stream is not None else list(getattr(task, "events", []) or []),
                                                 stream=sub_stream,
                                                 thought="",
                                                 subagent_id=task_sid,
@@ -2661,17 +2949,172 @@ class WorkerMixin:
                             )
 
                             def _run_sub_batch() -> None:
-                                try:
-                                    res_b = self.agent_runner.execute_subagents(
-                                        batch,
-                                        on_progress=_on_sub_progress,
-                                        is_local=is_local_sub,
-                                        model_call=_sub_model_call,
-                                    )
-                                except Exception as exc_b:
-                                    res_b = {"success": False, "error": str(exc_b), "subagents": []}
+                                sub_prov, sub_mod = self._subagent_target()
+                                use_subproc = (not is_local_sub) and bool(sub_prov and sub_mod) and (bool(_team_groups) or len(batch) >= 2)
+                                if use_subproc:
+                                    import subprocess as _sp
+                                    import tempfile as _tf
+                                    proc = None
+                                    procs_list = None
+                                    stderr_fh = None
+                                    try:
+                                        job_dir = _tf.mkdtemp(prefix="cmdai_subjob_")
+                                        streams_dir = os.path.join(job_dir, "streams")
+                                        os.makedirs(streams_dir, exist_ok=True)
+                                        stream_links = []
+                                        for c_ent in batch:
+                                            c_sid = str(c_ent.get("_sid") or "")
+                                            blk_ent = by_sid.get(c_sid)
+                                            if blk_ent is not None:
+                                                stream_links.append((blk_ent, job_dir, os.path.join(streams_dir, f"{c_sid}.jsonl")))
+                                        if stream_links:
+                                            def _bind_subproc_streams(links=stream_links) -> None:
+                                                for blk_e, jd_e, jp_e in links:
+                                                    blk_e.job_dir = jd_e
+                                                    blk_e.stream_jsonl_path = jp_e
+                                                    blk_e.subagent_stream = None
+                                            bus = getattr(self, "_ui_bus", None)
+                                            if bus is not None:
+                                                bus.post(_bind_subproc_streams)
+                                            else:
+                                                try:
+                                                    self.call_from_thread(_bind_subproc_streams)
+                                                except Exception:
+                                                    pass
+                                        sub_key = (
+                                            api_key if sub_prov == self.current_provider
+                                            else self.settings.get_api_key(sub_prov)
+                                        )
+                                        job_payload = {
+                                            "calls": batch,
+                                            "workdir": worker_workdir,
+                                            "session_id": worker_session_id,
+                                            "mode": getattr(self.agent_ctx, "mode", "auto") if hasattr(self, "agent_ctx") else "auto",
+                                            "provider": sub_prov,
+                                            "model": sub_mod,
+                                            "api_key": sub_key,
+                                            "gen_params": gen_params,
+                                            "max_turns": None,
+                                        }
+                                        with open(os.path.join(job_dir, "job.json"), "w", encoding="utf-8") as jfh:
+                                            json.dump(job_payload, jfh, ensure_ascii=False)
+                                        src_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+                                        env = os.environ.copy()
+                                        prev_pp = env.get("PYTHONPATH", "")
+                                        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir
+                                        flags = getattr(_sp, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                                        stderr_p = os.path.join(job_dir, "worker_stderr.log")
+                                        stderr_fh = open(stderr_p, "w", encoding="utf-8")
+                                        proc = _sp.Popen(
+                                            [sys.executable, "-m", "cmdai.agent.subagents.worker_proc", job_dir],
+                                            cwd=worker_workdir,
+                                            env=env,
+                                            stdin=_sp.DEVNULL,
+                                            stdout=_sp.DEVNULL,
+                                            stderr=stderr_fh,
+                                            creationflags=flags,
+                                        )
+                                        procs_list = getattr(self, "_active_subagent_worker_procs", None)
+                                        if not isinstance(procs_list, list):
+                                            procs_list = []
+                                            self._active_subagent_worker_procs = procs_list
+                                        procs_list.append(proc)
+                                        status_p = os.path.join(job_dir, "status.json")
+                                        result_p = os.path.join(job_dir, "result.json")
+                                        while proc.poll() is None:
+                                            if self.abort_requested:
+                                                try:
+                                                    proc.terminate()
+                                                    try:
+                                                        proc.wait(timeout=2.0)
+                                                    except Exception:
+                                                        proc.kill()
+                                                except Exception:
+                                                    pass
+                                                break
+                                            if os.path.exists(status_p):
+                                                try:
+                                                    with open(status_p, "r", encoding="utf-8") as sfh:
+                                                        st_data = json.load(sfh)
+                                                    store = getattr(self, "_team_state_store", None)
+                                                    if store is not None and isinstance(st_data, dict):
+                                                        store.publish_job(job_dir, st_data)
+                                                    agents_map = st_data.get("agents") or {}
+                                                    from ..widgets.cards import _format_subagent_activity
+                                                    bus = getattr(self, "_ui_bus", None)
+                                                    updates = []
+                                                    for a_sid, a_info in agents_map.items():
+                                                        b_obj = by_sid.get(a_sid)
+                                                        if b_obj is not None:
+                                                            lt = str(a_info.get("live_tool") or "").strip()
+                                                            fmt_lt = _format_subagent_activity(lt) if lt else ""
+                                                            running_flag = bool(a_info.get("running", True))
+                                                            st_val = str(a_info.get("status") or "completed")
+                                                            updates.append((b_obj, fmt_lt, running_flag, st_val))
+                                                    if updates:
+                                                        def _apply_sub_status(upds=updates) -> None:
+                                                            for b_obj, fmt_lt, running_flag, st_val in upds:
+                                                                if fmt_lt:
+                                                                    b_obj.subagent_live_tool = fmt_lt
+                                                                if not running_flag:
+                                                                    b_obj.tool_running = False
+                                                                    b_obj.subagent_status = st_val
+                                                        if bus is not None:
+                                                            bus.post(_apply_sub_status, coalesce_key=f"sub_proc_status:{job_dir}")
+                                                        else:
+                                                            self.call_from_thread(_apply_sub_status)
+                                                except Exception:
+                                                    pass
+                                            time.sleep(0.45)
+                                        if os.path.exists(result_p):
+                                            with open(result_p, "r", encoding="utf-8") as rfh:
+                                                res_b = json.load(rfh)
+                                        else:
+                                            err_tail = ""
+                                            try:
+                                                if os.path.exists(stderr_p):
+                                                    with open(stderr_p, "r", encoding="utf-8") as efh:
+                                                        err_tail = efh.read()[-800:].strip()
+                                            except Exception:
+                                                pass
+                                            res_b = {
+                                                "success": False,
+                                                "error": f"Subagent worker terminated{': ' + err_tail if err_tail else ''}",
+                                                "subagents": [],
+                                            }
+                                    except Exception as exc_sp:
+                                        err_msg = (
+                                            f"Subagent worker failed to start: {exc_sp}"
+                                            if proc is None
+                                            else str(exc_sp)
+                                        )
+                                        res_b = {"success": False, "error": err_msg, "subagents": []}
+                                    finally:
+                                        if stderr_fh is not None:
+                                            try:
+                                                stderr_fh.close()
+                                            except Exception:
+                                                pass
+                                        if proc is not None and procs_list is not None:
+                                            try:
+                                                if proc in procs_list:
+                                                    procs_list.remove(proc)
+                                            except Exception:
+                                                pass
+                                else:
+                                    try:
+                                        res_b = self.agent_runner.execute_subagents(
+                                            batch,
+                                            on_progress=_on_sub_progress,
+                                            is_local=is_local_sub,
+                                            model_call=_sub_model_call,
+                                        )
+                                    except Exception as exc_b:
+                                        res_b = {"success": False, "error": str(exc_b), "subagents": []}
                                 sub_res_box[0] = res_b
                                 matched_agents = _match_agents_to_calls(batch, res_b.get("subagents", []))
+                                batched_finishes = []
+                                bg_notifs = []
                                 for call_args, agent in zip(batch, matched_agents):
                                     r_key = call_args.get("role") or agent.get("role", "")
                                     sid = call_args.get("_sid") or agent.get("subagent_id")
@@ -2689,7 +3132,12 @@ class WorkerMixin:
                                     if sid and sid in by_sid and getattr(by_sid[sid], "is_mounted", False):
                                         finish_targets.append(by_sid[sid])
                                     for c in by_role.get(r_key, []):
-                                        if getattr(c, "is_mounted", False) and c not in finish_targets and (not sid or getattr(c, "subagent_id", "") == sid):
+                                        if not getattr(c, "is_mounted", False) and hasattr(c, "finish_subagent") and (not sid or getattr(c, "subagent_id", "") == sid):
+                                            try:
+                                                c.finish_subagent(agent)
+                                            except Exception:
+                                                pass
+                                        elif getattr(c, "is_mounted", False) and c not in finish_targets and (not sid or getattr(c, "subagent_id", "") == sid):
                                             finish_targets.append(c)
                                     if self.current_session_id == worker_session_id:
                                         for c in getattr(_card(), "tool_blocks", []) or []:
@@ -2727,21 +3175,30 @@ class WorkerMixin:
                                                     item["agent"]["is_backgrounded"] = True
                                                     item["is_backgrounded"] = True
                                     for tgt in finish_targets:
-                                        try:
-                                            self.call_from_thread(tgt.finish_subagent, agent)
-                                        except Exception:
-                                            pass
+                                        batched_finishes.append((tgt, agent))
                                     if was_bg:
+                                        bg_notifs.append(r_key)
+                                if batched_finishes or bg_notifs:
+                                    def _finish_batch_ui(fin_list=batched_finishes, notifs=bg_notifs) -> None:
+                                        for tgt_b, ag_b in fin_list:
                                             try:
-                                                self.call_from_thread(
-                                                    self.notify,
-                                                    f"Subagent '{r_key}' completed task in background.\nType /bg to view report.",
+                                                tgt_b.finish_subagent(ag_b)
+                                            except Exception:
+                                                pass
+                                        for role_n in notifs:
+                                            try:
+                                                self.notify(
+                                                    f"Subagent '{role_n}' completed task in background.\nType /bg to view report.",
                                                     title="Subagent Completed",
                                                     severity="information",
                                                     timeout=4.0,
                                                 )
                                             except Exception:
                                                 pass
+                                    try:
+                                        self.call_from_thread(_finish_batch_ui)
+                                    except Exception:
+                                        pass
                                 try:
                                     if self.current_session_id == worker_session_id:
                                         self.call_from_thread(self._save_current_session)
@@ -2794,7 +3251,9 @@ class WorkerMixin:
                                             bg_targets.append(cand)
                                 if self.current_session_id == worker_session_id:
                                     for cand in getattr(_card(), "tool_blocks", []) or []:
-                                        if (getattr(cand, "subagent_id", "") in sids) and cand not in bg_targets:
+                                        is_batch_sub = getattr(cand, "subagent_id", "") in sids
+                                        is_batch_team = bool(getattr(cand, "subagent_team", "") and getattr(cand, "subagent_team", "") in _team_groups)
+                                        if (is_batch_sub or is_batch_team) and cand not in bg_targets:
                                             bg_targets.append(cand)
                                 for cand in bg_targets:
                                     cand.is_backgrounded = True
@@ -2999,16 +3458,27 @@ class WorkerMixin:
                     {"role": "user", "content": synth_prompt}
                 ]
 
+                _last_synth_render = [0.0]
+
                 def _on_synth_token(ch: str) -> None:
                     if is_worker_aborted():
                         return
                     synth_chunks.append(ch)
+                    now_s = time.monotonic()
+                    if now_s - _last_synth_render[0] < 0.04:
+                        return
+                    _last_synth_render[0] = now_s
                     acc_s = "".join(synth_chunks)
                     clean_s = self.agent_runner.strip_xml_tool_calls(acc_s) if self.agent_runner else acc_s
                     clean_s = re.sub(r'</?(?:tool_response|tool_call|function_call|tool:\w+)[^>]*>', '', clean_s, flags=re.IGNORECASE)
                     clean_s = re.sub(r'<[a-zA-Z0-9_:|/-]*$', '', clean_s)
                     live_state["live_text"] = clean_s
-                    _call_card("update_content", clean_s)
+                    _post_card(
+                        "update_content",
+                        clean_s,
+                        coalesce_key=f"text:{worker_session_id}",
+                        scroll=True,
+                    )
 
                 synth_usage: Dict[str, Any] = {}
                 s_t0 = time.time()

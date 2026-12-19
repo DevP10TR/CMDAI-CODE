@@ -61,9 +61,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
     },
     "permissions_by_mode": {
-        "auto": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "allow", "edit": "allow"},
-        "plan": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "deny", "edit": "deny"},
-        "code": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "ask", "edit": "ask"},
+        "auto": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "ask", "edit": "ask", "command": "ask"},
+        "plan": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "ask", "edit": "ask", "command": "ask"},
+        "code": {"read": "allow", "ls": "allow", "glob": "allow", "search": "allow", "write": "ask", "edit": "ask", "command": "ask"},
     },
     "server": {
         "enabled": True,
@@ -82,6 +82,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "confirm_exit": False,
         "auto_copy_selection": True,
         "enable_thinking_animation": True,
+        "enable_teams": True,
+        "enable_worktree": False,
         "use_system_keyring": False,
         "hide_context_on_type": True,
     },
@@ -415,6 +417,51 @@ class SettingsManager:
             os.replace(tmp_p, self._SHARED_STORE_PATH)
         except Exception:
             pass
+
+    def get_mode_permission_preset(self, mode: str) -> str:
+        m = str(mode or "auto").lower()
+        presets = self.config.get("mode_permission_presets") or {}
+        if isinstance(presets, dict) and str(presets.get(m, "") or "").lower() == "custom":
+            return "custom"
+        by_mode = self.config.get("permissions_by_mode") or {}
+        m_dict = by_mode.get(m) if isinstance(by_mode, dict) else None
+        if not isinstance(m_dict, dict) or not m_dict:
+            return "partial"
+        tools = ("read", "ls", "glob", "search", "write", "edit", "command")
+        vals = {t: str(m_dict.get(t, "ask" if (m == "plan" or t in ("write", "edit", "command")) else "allow")).lower() for t in tools}
+        if all(v == "allow" for v in vals.values()):
+            return "bypass"
+        if all(v == "ask" for v in vals.values()):
+            return "ask all"
+        if (
+            all(vals[t] == "allow" for t in ("read", "ls", "glob", "search"))
+            and all(vals[t] == "ask" for t in ("write", "edit", "command"))
+        ):
+            return "partial"
+        return "custom"
+
+    def set_mode_permission_preset(self, mode: str, preset: str) -> None:
+        m = str(mode or "auto").lower()
+        p = str(preset or "partial").lower()
+        if p not in ("partial", "bypass", "ask all", "custom"):
+            p = "partial"
+        self.config.setdefault("mode_permission_presets", {})[m] = p
+        if p != "custom":
+            by_mode = self.config.setdefault("permissions_by_mode", {})
+            m_dict = by_mode.setdefault(m, {})
+            for t in ("read", "ls", "glob", "search", "write", "edit", "command"):
+                if p == "bypass":
+                    m_dict[t] = "allow"
+                elif p == "ask all":
+                    m_dict[t] = "ask"
+                else:
+                    m_dict[t] = "allow" if t in ("read", "ls", "glob", "search") else "ask"
+            active_mode = str((self.config.get("agent") or {}).get("mode") or "auto").lower()
+            if m == active_mode:
+                perms = self.config.setdefault("permissions", {})
+                for t, val in m_dict.items():
+                    perms[t] = val
+        self.save_config()
 
     def save_config(self, deleted_api_key: str = "") -> bool:
         try:

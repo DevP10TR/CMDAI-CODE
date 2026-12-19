@@ -300,6 +300,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         Binding("alt+up", "edit_queued_prompt", "Edit Queued Prompt", show=False, priority=True),
         Binding("alt+t", "toggle_tools", "Toggle Tools", show=False, priority=True),
         Binding("ctrl+b", "send_to_background", "Send to Background", show=False, priority=True),
+        Binding("ctrl+t", "open_teams_hub", "Teams & Cross-Team Messages", show=False, priority=True),
         Binding("alt+b", "open_background_tasks", "Background Tasks", show=False, priority=True),
         Binding("f2", "toggle_voice_dictation", "Voice Dictation", show=False, priority=True),
         Binding("f3", "open_sessions", "Sessions", show=False, priority=True),
@@ -316,16 +317,19 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
     ASK_TIMEOUT = 180.0
     META_MARKERS = ["⌬", "✻"]
     THINKING_MARKERS = ["⌬", "✻"]
-    # CMDAI's own two-glyph spinner, made visible with a soft colour pulse
-    # instead of replacing it with another client's braille frames.
-    # Blue-only palette: no purple/pink anywhere in the model bar spinner.
-    META_SPIN_COLORS = ["#58a6ff", "#388bfd", "#58a6ff", "#79c0ff"]
+    # Solid blue palette: no pulsing or brightening on the input/meta spinner.
+    META_SPIN_COLORS = ["#58a6ff"]
     _MENTION_SKIP_DIRS = {
         ".git", ".hg", ".svn", "__pycache__", "node_modules", "venv", ".venv",
         "env", "dist", "build", "target", ".mypy_cache", ".pytest_cache",
         ".ruff_cache", "models", "logs", "cache", ".freebuff",
     }
 
+
+    def _drain_ui_bus(self) -> None:
+        bus = getattr(self, "_ui_bus", None)
+        if bus is not None:
+            bus.drain()
 
     @property
     def is_generating(self) -> bool:
@@ -417,6 +421,11 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._pending_approval_details: Optional[Dict[str, Any]] = None
         self._prompt_queues: Dict[str, List[str]] = {}
         self._meta_spinner_timer = None
+        from .ui_bus import UIUpdateBus, TeamStateStore
+        self._ui_bus = UIUpdateBus()
+        self._team_state_store = TeamStateStore()
+        self._ui_bus_timer = None
+        self._ui_thread_id: int = threading.get_ident()
 
         self.system_prompt: str = self._build_base_system_prompt()
 
@@ -580,7 +589,10 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._refresh_capabilities()
         self.apply_configured_keybinds()
         self._update_meta_bars()
-        self._meta_spinner_timer = self.set_interval(0.16, self._tick_meta_spinner)
+        from .widgets.helpers import SPINNER_INTERVAL
+        self._ui_thread_id = threading.get_ident()
+        self._meta_spinner_timer = self.set_interval(SPINNER_INTERVAL, self._tick_meta_spinner)
+        self._ui_bus_timer = self.set_interval(0.033, self._drain_ui_bus)
         try:
             self.screen_change_signal.subscribe(self, lambda _s: self._sync_modal_visibility())
         except Exception:

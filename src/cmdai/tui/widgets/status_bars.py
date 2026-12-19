@@ -439,17 +439,21 @@ class TimelineRail(Vertical):
             super().__init__()
             self.direction = direction
 
+    _WINDOW_SIZE = 5
+
     def __init__(self, **kwargs):
         super().__init__(classes="hidden", **kwargs)
         self._turns: List[Dict[str, Any]] = []
         self._active_turn_idx: Optional[int] = None
+        self._window_start: int = 0
 
     def compose(self) -> ComposeResult:
         yield TimelineArrow("▲", direction="up", id="timeline-arrow-up")
-        yield VerticalScroll(id="timeline-dots-container", classes="timeline-dots-scroll")
+        yield Vertical(id="timeline-dots-container", classes="timeline-dots-scroll")
         yield TimelineArrow("▼", direction="down", id="timeline-arrow-down")
 
     def update_turns(self, turns: List[Dict[str, Any]], active_turn_idx: Optional[int] = None) -> None:
+        prev_total = len(self._turns)
         self._turns = list(turns)
         total = len(self._turns)
         if active_turn_idx is not None and 0 <= active_turn_idx < total:
@@ -458,6 +462,11 @@ class TimelineRail(Vertical):
             self._active_turn_idx = total - 1
         else:
             self._active_turn_idx = None
+
+        max_start = max(0, total - self._WINDOW_SIZE)
+        if total > prev_total or self._window_start > max_start:
+            # Pin to the latest 5 turns when new turns arrive
+            self._window_start = max_start
 
         if total <= 1:
             self.add_class("hidden")
@@ -471,7 +480,7 @@ class TimelineRail(Vertical):
     def set_active_turn_idx(self, turn_idx: int) -> None:
         self._active_turn_idx = turn_idx
         try:
-            container = self.query_one("#timeline-dots-container", VerticalScroll)
+            container = self.query_one("#timeline-dots-container", Vertical)
             for dot in container.children:
                 if isinstance(dot, TimelineDot) and not getattr(dot, "_pruning", False):
                     dot.set_active(dot.turn_idx == turn_idx)
@@ -480,49 +489,87 @@ class TimelineRail(Vertical):
 
     def rebuild_dots(self) -> None:
         try:
-            container = self.query_one("#timeline-dots-container", VerticalScroll)
+            container = self.query_one("#timeline-dots-container", Vertical)
         except Exception:
             return
 
         total = len(self._turns)
+        max_start = max(0, total - self._WINDOW_SIZE)
+        self._window_start = max(0, min(self._window_start, max_start))
+        visible_indices = list(range(self._window_start, min(total, self._window_start + self._WINDOW_SIZE)))
         active_idx = self._active_turn_idx if self._active_turn_idx is not None else (total - 1 if total > 0 else None)
 
         dots = [d for d in container.children if isinstance(d, TimelineDot) and not getattr(d, "_pruning", False)]
-
-        while len(dots) > total:
+        while len(dots) > len(visible_indices):
             excess = dots.pop()
             excess.remove()
 
-        for idx in range(min(len(dots), total)):
-            dot = dots[idx]
-            t = self._turns[idx]
-            dot.turn_idx = idx
-            dot.turn_id = int(t.get("turn_id", idx + 1))
-            dot.prompt_text = str(t.get("text", "") or t.get("prompt", "") or "")
-            dot.time_str = str(t.get("time", "") or "")
-            dot.index = idx + 1
-            dot.total = total
-            dot.set_active(idx == active_idx)
-            dot._build_tooltip()
-
-        new_dots = []
-        for idx in range(len(dots), total):
+        for slot_i, idx in enumerate(visible_indices):
             t = self._turns[idx]
             tid = int(t.get("turn_id", idx + 1))
             prompt = str(t.get("text", "") or t.get("prompt", "") or "")
             t_str = str(t.get("time", "") or "")
             is_active = (idx == active_idx)
-            new_dots.append(TimelineDot(
-                turn_idx=idx,
-                turn_id=tid,
-                prompt_text=prompt,
-                index=idx + 1,
-                total=total,
-                time_str=t_str,
-                is_active=is_active
-            ))
-        if new_dots:
-            container.mount(*new_dots)
+            if slot_i < len(dots):
+                dot = dots[slot_i]
+                dot.turn_idx = idx
+                dot.turn_id = tid
+                dot.prompt_text = prompt
+                dot.time_str = t_str
+                dot.index = idx + 1
+                dot.total = total
+                dot.set_active(is_active)
+                dot._build_tooltip()
+            else:
+                container.mount(TimelineDot(
+                    turn_idx=idx,
+                    turn_id=tid,
+                    prompt_text=prompt,
+                    index=idx + 1,
+                    total=total,
+                    time_str=t_str,
+                    is_active=is_active,
+                ))
+        self._update_arrow_visibility()
+
+    def _update_arrow_visibility(self) -> None:
+        """Show ▲ only when older turns exist above, ▼ only when newer turns exist below; hide both if <=5."""
+        try:
+            up_arrow = self.query_one("#timeline-arrow-up", TimelineArrow)
+            down_arrow = self.query_one("#timeline-arrow-down", TimelineArrow)
+            total = len(self._turns)
+            if total <= self._WINDOW_SIZE:
+                up_arrow.styles.display = "none"
+                down_arrow.styles.display = "none"
+                return
+            above = self._window_start
+            below = max(0, total - (self._window_start + self._WINDOW_SIZE))
+            up_arrow.styles.display = "block" if above > 0 else "none"
+            down_arrow.styles.display = "block" if below > 0 else "none"
+            if above > 0:
+                up_arrow.tooltip = f"{above} above"
+            if below > 0:
+                down_arrow.tooltip = f"{below} below"
+        except Exception:
+            pass
+
+    def _shift_window(self, delta: int) -> None:
+        total = len(self._turns)
+        if total <= self._WINDOW_SIZE:
+            return
+        max_start = max(0, total - self._WINDOW_SIZE)
+        new_start = max(0, min(self._window_start + delta, max_start))
+        if new_start != self._window_start:
+            self._window_start = new_start
+            self.rebuild_dots()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._shift_window(-1)
+        event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self._shift_window(1)
+        event.stop()
 
     @on(TimelineDot.Selected)
     def _on_dot_selected(self, msg: TimelineDot.Selected) -> None:
@@ -533,7 +580,7 @@ class TimelineRail(Vertical):
     @on(TimelineArrow.Clicked)
     def _on_arrow_clicked(self, msg: TimelineArrow.Clicked) -> None:
         msg.stop()
-        self.post_message(self.ScrollRequested(msg.direction))
+        self._shift_window(-3 if msg.direction == "up" else 3)
 
 
 class BottomStatusBar(Horizontal):
@@ -696,7 +743,7 @@ class BottomStatusBar(Horizontal):
 
         if self._anim_timer is None:
             try:
-                self._anim_timer = self.set_interval(0.065, self._tick_anim)
+                self._anim_timer = self.set_interval(0.08, self._tick_anim)
             except Exception:
                 self._displayed_str = self._target_str
                 self._render_counter()
