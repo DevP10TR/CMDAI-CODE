@@ -217,6 +217,7 @@ def clean_subagent_call(raw: Any) -> Dict[str, str]:
     if not system:
         system = f"You are the autonomous {role} subagent."
 
+    team_name = str(raw.get("team") or raw.get("group") or "").strip()[:48]
     res = dict(raw)
     res.update({
         "name": role,
@@ -226,6 +227,7 @@ def clean_subagent_call(raw: Any) -> Dict[str, str]:
         "system": system,
         "system_prompt": system,
         "background": "true" if is_bg_true else "false",
+        "team": team_name,
     })
     return res
 
@@ -288,7 +290,7 @@ def expand_subagent_calls(raw_calls: List[Any]) -> List[Dict[str, Any]]:
 
             if isinstance(sub_list, list):
                 parent_defaults: Dict[str, Any] = {}
-                for inherit_key in ("background", "worktree", "workdir"):
+                for inherit_key in ("background", "worktree", "workdir", "team", "group"):
                     if inherit_key in unpacked and unpacked[inherit_key] is not None and unpacked[inherit_key] != "":
                         parent_defaults[inherit_key] = unpacked[inherit_key]
                 for sub in sub_list:
@@ -972,6 +974,42 @@ class AgentRunner:
             body = (match.group(3) or "").strip()
             attrs = _parse_attrs(attrs_str)
             _normalize_attrs(tool_name, attrs, body)
+            raw_matches.append((match.start(), match.end(), tool_name, attrs))
+
+        # DeepSeek DSML syntax: <｜DSML｜invoke name="read" ...> or malformed < | DSML | invoke name="read path="src/player.js" />">
+        dsml_invoke_pattern = re.compile(
+            r'<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s+([^>]+)>(.*?)(?:</\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|$)',
+            re.DOTALL | re.IGNORECASE,
+        )
+        dsml_param_pattern = re.compile(
+            r'<\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s*>',
+            re.DOTALL | re.IGNORECASE,
+        )
+        for match in dsml_invoke_pattern.finditer(text):
+            if _inside_inline_code(match.start()):
+                continue
+            open_tag_body = (match.group(1) or "").strip()
+            inner_body = (match.group(2) or "").strip()
+            nm_m = re.search(r'\bname\s*=\s*["\']?([^\s"\'/>]+)', open_tag_body, re.IGNORECASE)
+            if not nm_m:
+                continue
+            base_name = nm_m.group(1).strip().lower()
+            if base_name.startswith("tool:"):
+                base_name = base_name[5:]
+            tool_name = _NORM_NAMES.get(base_name, base_name)
+            attrs: Dict[str, str] = {}
+            # Parse all key="value" attributes from the remainder of the opening tag
+            # (handles malformed DeepSeek forms like: name="read path="src/player.js" />")
+            rest_tag = open_tag_body[nm_m.end():].lstrip('"\' ').rstrip('/>"\' ')
+            if rest_tag:
+                attrs.update(_parse_attrs(rest_tag))
+            for pm in dsml_param_pattern.finditer(inner_body):
+                pk = pm.group(1).strip().lower()
+                pv = pm.group(2).strip()
+                if pk.startswith("tool:"):
+                    continue
+                attrs[pk] = pv
+            _normalize_attrs(tool_name, attrs, "")
             raw_matches.append((match.start(), match.end(), tool_name, attrs))
 
         body_pattern = re.compile(
@@ -2104,7 +2142,7 @@ class AgentRunner:
         """
         from .subagents.models import SubagentTask
         from .subagents.orchestrator import SUBAGENT_AVAILABLE_TOOLS, SubagentOrchestrator
-        from .subagents.team_board import TeamBoard
+        from .subagents.team_board import TeamBoard, TeamBoardRegistry
         from .tools import AgentContext
 
         calls = expand_subagent_calls(calls or [])
@@ -2115,23 +2153,49 @@ class AgentRunner:
             self.workdir = self.ctx.workdir
         mode = getattr(self.ctx, "mode", "auto")
         orch = SubagentOrchestrator(engine=None)
-        shared_board = TeamBoard() if len(calls) > 1 else None
+
+        # Teams are available ONLY on API models and when enabled in settings.
+        teams_allowed = not bool(is_local)
+        if teams_allowed:
+            try:
+                from ..core.settings import SettingsManager
+                teams_allowed = bool(
+                    SettingsManager().config.get("settings", {}).get("enable_teams", True)
+                )
+            except Exception:
+                teams_allowed = True
+
+        session_id = str(getattr(self.ctx, "session_id", "") or "default")
+        registry = TeamBoardRegistry.get_instance()
+        ungrouped_count = sum(1 for c in calls if not (teams_allowed and str(c.get("team") or "").strip()))
+        default_shared_board = TeamBoard() if (teams_allowed and ungrouped_count > 1) else None
         tasks: List[SubagentTask] = []
 
         for raw in calls:
             role = raw["role"]
             goal = raw["goal"]
             system = raw["system"]
+            team_name = str(raw.get("team") or "").strip() if teams_allowed else ""
+            if team_name:
+                task_board: Optional[TeamBoard] = registry.get_or_create(session_id, team_name)
+                task_board.register_member(role)
+            else:
+                task_board = default_shared_board
+                if task_board is not None:
+                    task_board.register_member(role)
             call_workdir = normalize_separators(raw.get("workdir") or self.workdir)
             wt_path = ""
             wt_branch = ""
             wt_name = ""
             wt_flag = raw.get("worktree")
-            # Like Claude Code's isolation: worktree: every subagent runs in its
-            # own temporary branch by default. A caller can still opt out with
-            # worktree=false (for a non-git workspace or a truly read-only run).
+            # Worktrees are opt-in via settings (`enable_worktree`, default False) or explicit `worktree=true`.
+            # Collaborative teams share the workspace and serialize conflicting writes via per-file locks.
             if wt_flag is None:
-                use_wt = True
+                try:
+                    from ..core.settings import SettingsManager
+                    use_wt = bool(SettingsManager().config.get("settings", {}).get("enable_worktree", False))
+                except Exception:
+                    use_wt = False
             else:
                 use_wt = str(wt_flag).strip().lower() not in ("false", "0", "no", "off")
             if use_wt:
@@ -2145,7 +2209,7 @@ class AgentRunner:
                         wt_name = str(wt_res.get("name") or "")
                 except Exception:
                     pass
-            task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", "")}
+            task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", ""), "team": team_name}
             try:
                 from .subagents.stream import SubagentStream
                 task_ctx["stream"] = SubagentStream(str(raw.get("_sid") or ""))
@@ -2164,7 +2228,7 @@ class AgentRunner:
                 # falls back to SUBAGENT_AVAILABLE_TOOLS when tools is empty.
                 tools=list(SUBAGENT_AVAILABLE_TOOLS),
                 context=task_ctx,
-                team_board=shared_board,
+                team_board=task_board,
             )
             tasks.append(task)
 

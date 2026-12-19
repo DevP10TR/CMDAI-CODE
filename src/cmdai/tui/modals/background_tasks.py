@@ -117,14 +117,53 @@ class BackgroundTasksModal(ModalScreen[None]):
         prev_idx = ol.highlighted if preserve_highlight else 0
         saved_scroll_y = getattr(ol, "scroll_y", 0) if preserve_highlight else 0
 
-        # Collect only currently running background processes and subagents
+        # Map running subagent_ids -> team name from active ToolBlocks / TeamBoardRegistry
+        sid_to_team: Dict[str, str] = {}
+        try:
+            for b in self.app.query("ToolBlock"):
+                t_nm = str(getattr(b, "subagent_team", "") or "").strip()
+                if t_nm:
+                    for mb in (getattr(b, "team_member_blocks", None) or []):
+                        m_sid = str(getattr(mb, "subagent_id", "") or "")
+                        if m_sid:
+                            sid_to_team[m_sid] = t_nm
+        except Exception:
+            pass
+
+        # Collect only currently running background processes, teams, and standalone subagents
         self._all_items = []
         for t in self.mgr.list_tasks():
             if t.get("running"):
                 self._all_items.append({"type": "process", "data": t})
+
+        team_buckets: Dict[str, Dict[str, Any]] = {}
+        standalone_subs: List[Dict[str, Any]] = []
         for s in self.mgr.list_subagents():
-            if str(s.get("status", "")).lower() == "running":
-                self._all_items.append({"type": "subagent", "data": s})
+            if str(s.get("status", "")).lower() != "running":
+                continue
+            sid = str(s.get("subagent_id", "") or "")
+            t_nm = str(s.get("team") or sid_to_team.get(sid) or "").strip()
+            if t_nm:
+                bkt = team_buckets.setdefault(t_nm, {
+                    "team": t_nm,
+                    "elapsed": 0.0,
+                    "member_ids": [],
+                    "roles": [],
+                    "status": "running",
+                })
+                bkt["elapsed"] = max(float(bkt["elapsed"]), float(s.get("elapsed", 0) or 0))
+                if sid:
+                    bkt["member_ids"].append(sid)
+                r_nm = str(s.get("role") or "").strip()
+                if r_nm and r_nm not in bkt["roles"]:
+                    bkt["roles"].append(r_nm)
+            else:
+                standalone_subs.append(s)
+
+        for t_data in team_buckets.values():
+            self._all_items.append({"type": "team", "data": t_data})
+        for s in standalone_subs:
+            self._all_items.append({"type": "subagent", "data": s})
 
         # Apply search filter
         q = self.search_query
@@ -136,6 +175,8 @@ class BackgroundTasksModal(ModalScreen[None]):
                 d = it["data"]
                 if it["type"] == "process":
                     haystack = f"{d.get('cmd', '')} {d.get('task_id', '')} {d.get('status', '')}".lower()
+                elif it["type"] == "team":
+                    haystack = f"team {d.get('team', '')} {' '.join(d.get('roles') or [])}".lower()
                 else:
                     haystack = f"{d.get('role', '')} {d.get('task', '')} {d.get('subagent_id', '')} {d.get('status', '')}".lower()
                 if q in haystack:
@@ -151,7 +192,23 @@ class BackgroundTasksModal(ModalScreen[None]):
         for idx, item in enumerate(self._filtered_items):
             icon = self.SPINNER_FRAMES[self._spin_idx % len(self.SPINNER_FRAMES)]
             color = "#f0883e"
-            if item["type"] == "process":
+            if item["type"] == "team":
+                d = item["data"]
+                elapsed = f"{float(d.get('elapsed', 0) or 0):.1f}s"
+                t_snip = str(d.get("team", "") or "Team").strip()
+                if len(t_snip) > 18:
+                    t_snip = t_snip[:16] + ".."
+                cnt = len(d.get("member_ids") or [])
+                badge = f"[b #f0883e]{icon}  [/]"
+                title_fmt = f"[bold white]Team: {t_snip:<18}[/]"
+                time_fmt = f"[dim]{elapsed:<7}[/]"
+                status_fmt = f"[#58a6ff]{cnt} active[/]"
+                row = f"{badge}{title_fmt} {time_fmt} {status_fmt}".rstrip()
+                t_row = Text.from_markup(row)
+                t_row.no_wrap = True
+                t_row.truncate(76, overflow="ellipsis")
+                ol.add_option(Option(t_row))
+            elif item["type"] == "process":
                 t = item["data"]
                 elapsed = f"{t.get('elapsed', 0)}s"
                 cmd_snip = str(t.get("cmd", "") or "").strip().replace("\n", " ")
@@ -243,6 +300,12 @@ class BackgroundTasksModal(ModalScreen[None]):
         item = item_override or self._selected_item()
         if not item:
             return
+        if item["type"] == "team":
+            t_name = str(item["data"].get("team") or "").strip()
+            self.dismiss(None)
+            if t_name and hasattr(self.app, "_open_shared_teams_window"):
+                self.app.call_after_refresh(self.app._open_shared_teams_window, t_name)
+            return
         if item["type"] == "process":
             tid = item["data"]["task_id"]
             t = self.mgr.get_task(tid)
@@ -316,6 +379,28 @@ class BackgroundTasksModal(ModalScreen[None]):
     def action_kill_selected(self) -> None:
         item = self._selected_item()
         if not item:
+            return
+        if item["type"] == "team":
+            t_name = str(item["data"].get("team") or "").strip()
+            for sid in (item["data"].get("member_ids") or []):
+                self.mgr.cancel_subagent(sid)
+            try:
+                cs = self.app.query_one("#chat-scroll")
+                for b in cs.query("ToolBlock"):
+                    if str(getattr(b, "subagent_team", "") or "").strip() == t_name:
+                        for mb in (getattr(b, "team_member_blocks", None) or []):
+                            mb.tool_running = False
+                            mb._stop_spinner()
+                            mb.subagent_status = "cancelled"
+                            mb.subagent_live_tool = "Cancelled"
+                        b.tool_running = False
+                        b._stop_spinner()
+                        b.subagent_status = "cancelled"
+                        b.subagent_live_tool = ""
+                        b.update_header()
+            except Exception:
+                pass
+            self.refresh_list(preserve_highlight=True)
             return
         if item["type"] == "process":
             tid = item["data"]["task_id"]

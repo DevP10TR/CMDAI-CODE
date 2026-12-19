@@ -194,8 +194,9 @@ class UIMixin:
         prev_bg = getattr(self, "_last_bg_active", False)
         self._last_bg_active = bg_active
 
-        if bg_active or getattr(self, "is_generating", False):
+        if bg_active or prev_bg != bg_active or has_notifs:
             try:
+                subagents_cache = None
                 for b in self.query(ToolBlock):
                     if getattr(b, "tool_running", False):
                         b_sid = str(getattr(b, "subagent_id", "") or "")
@@ -203,7 +204,9 @@ class UIMixin:
                         if b_sid or b_r:
                             s_info = mgr.get_subagent(b_sid) if b_sid else None
                             if not b_sid and not s_info and b_r:
-                                s_info = next((s for s in mgr.list_subagents() if s.get("role", "").lower() == b_r.lower()), None)
+                                if subagents_cache is None:
+                                    subagents_cache = mgr.list_subagents()
+                                s_info = next((s for s in subagents_cache if s.get("role", "").lower() == b_r.lower()), None)
                             if s_info and str(s_info.get("status", "")).lower() in ("finished", "completed", "failed"):
                                 res_sum = str(s_info.get("result", "") or s_info.get("summary", "") or "")
                                 b.finish_subagent({
@@ -217,6 +220,35 @@ class UIMixin:
                                 b.update_header()
             except Exception:
                 pass
+        elif getattr(self, "is_generating", False):
+            card = getattr(self, "_current_assistant_card", None)
+            blocks = getattr(card, "tool_blocks", None) if card is not None else None
+            if blocks:
+                try:
+                    subagents_cache = None
+                    for b in blocks:
+                        if getattr(b, "tool_running", False):
+                            b_sid = str(getattr(b, "subagent_id", "") or "")
+                            b_r = str(getattr(b, "subagent_role", "") or "")
+                            if b_sid or b_r:
+                                s_info = mgr.get_subagent(b_sid) if b_sid else None
+                                if not b_sid and not s_info and b_r:
+                                    if subagents_cache is None:
+                                        subagents_cache = mgr.list_subagents()
+                                    s_info = next((s for s in subagents_cache if s.get("role", "").lower() == b_r.lower()), None)
+                                if s_info and str(s_info.get("status", "")).lower() in ("finished", "completed", "failed"):
+                                    res_sum = str(s_info.get("result", "") or s_info.get("summary", "") or "")
+                                    b.finish_subagent({
+                                        "subagent_id": b_sid or s_info.get("subagent_id", ""),
+                                        "role": b_r or s_info.get("role", "Subagent"),
+                                        "status": "completed" if str(s_info.get("status")).lower() != "failed" else "failed",
+                                        "goal": s_info.get("task", ""),
+                                        "summary": res_sum,
+                                        "elapsed": float(s_info.get("elapsed", 0.0) or 0.0),
+                                    })
+                                    b.update_header()
+                except Exception:
+                    pass
 
         running_sids = set(str(s) for s in (getattr(self, "_active_generation_sessions", set()) or set()) if s)
         if self.is_generating or bg_active:
@@ -225,7 +257,11 @@ class UIMixin:
                 running_sids.add(curr_sid)
 
         if self.is_generating or bg_active or running_sids:
-            self._meta_spinner_idx = (self._meta_spinner_idx + 1) % 8
+            bus = getattr(self, "_ui_bus", None)
+            if bus is not None and bus.is_under_pressure():
+                return
+            markers = getattr(self, "META_MARKERS", ["⌬", "✻"])
+            self._meta_spinner_idx = (self._meta_spinner_idx + 1) % max(1, len(markers))
             self._update_meta_bars()
             if prev_bg != bg_active and self._current_assistant_card is not None:
                 try:
@@ -233,11 +269,13 @@ class UIMixin:
                 except Exception:
                     pass
             try:
-                tabs_bar = self.query_one("#session-tabs-bar", SessionTabsBar)
-                if not tabs_bar.has_class("hidden"):
-                    markers = getattr(self, "META_MARKERS", ["⌬", "✻"])
-                    frame = markers[(self._meta_spinner_idx // 4) % len(markers)]
-                    tabs_bar.update_running_states(running_sids, frame=frame)
+                tabs_bar = self._get_cached_meta_widget("#session-tabs-bar", SessionTabsBar)
+                if tabs_bar is not None and not tabs_bar.has_class("hidden"):
+                    frame = markers[self._meta_spinner_idx % len(markers)]
+                    tabs_state = (frozenset(running_sids), frame)
+                    if getattr(self, "_last_tabs_running_state", None) != tabs_state:
+                        self._last_tabs_running_state = tabs_state
+                        tabs_bar.update_running_states(running_sids, frame=frame)
             except Exception:
                 pass
         else:
@@ -249,12 +287,15 @@ class UIMixin:
                         self._current_assistant_card.update_header()
                     except Exception:
                         pass
-            try:
-                tabs_bar = self.query_one("#session-tabs-bar", SessionTabsBar)
-                if not tabs_bar.has_class("hidden"):
-                    tabs_bar.update_running_states(set(), frame="⌬")
-            except Exception:
-                pass
+            idle_state = (frozenset(), "⌬")
+            if getattr(self, "_last_tabs_running_state", None) != idle_state:
+                try:
+                    tabs_bar = self._get_cached_meta_widget("#session-tabs-bar", SessionTabsBar)
+                    if tabs_bar is not None and not tabs_bar.has_class("hidden"):
+                        self._last_tabs_running_state = idle_state
+                        tabs_bar.update_running_states(set(), frame="⌬")
+                except Exception:
+                    pass
             if self.in_chat_mode and has_notifs:
                 if getattr(self, "_post_turn_approval_active", False):
                     # Do not auto-dismiss approval bar or start generation while user has pending file approval!
@@ -322,65 +363,91 @@ class UIMixin:
         return f"[b #58a6ff]{level}[/]"
 
 
+    def _get_cached_meta_widget(self, selector: str, cls=Static):
+        cache = getattr(self, "_meta_widget_cache", None)
+        if cache is None:
+            cache = {}
+            self._meta_widget_cache = cache
+        w = cache.get(selector)
+        if w is not None and getattr(w, "is_mounted", False):
+            return w
+        try:
+            w = self.query_one(selector, cls)
+            cache[selector] = w
+            return w
+        except Exception:
+            cache.pop(selector, None)
+            return None
+
+    def _update_static_if_changed(self, key: str, widget: Optional[Static], text: str, display: Optional[str] = None) -> None:
+        if widget is None:
+            return
+        vals = getattr(self, "_meta_last_vals", None)
+        if vals is None:
+            vals = {}
+            self._meta_last_vals = vals
+        if display is not None and widget.styles.display != display:
+            widget.styles.display = display
+        if vals.get(key) != text:
+            vals[key] = text
+            widget.update(text)
+
     def _update_meta_bars(self) -> None:
         left_markup = self._get_meta_left_text()
         mode_markup = self._get_meta_mode_text()
         thinking_markup = self._get_meta_thinking_text()
 
         try:
-            self.query_one("#input-meta-left", Static).update(left_markup)
-            self.query_one("#input-meta-mode", Static).update(mode_markup)
-            think_w = self.query_one("#input-meta-thinking", Static)
-            think_sep = self.query_one("#input-meta-thinking-sep", Static)
+            self._update_static_if_changed("input_left", self._get_cached_meta_widget("#input-meta-left"), left_markup)
+            self._update_static_if_changed("input_mode", self._get_cached_meta_widget("#input-meta-mode"), mode_markup)
+            think_w = self._get_cached_meta_widget("#input-meta-thinking")
+            think_sep = self._get_cached_meta_widget("#input-meta-thinking-sep")
             if thinking_markup:
-                think_sep.styles.display = "block"
-                think_w.styles.display = "block"
-                think_w.update(thinking_markup)
+                if think_sep is not None and think_sep.styles.display != "block":
+                    think_sep.styles.display = "block"
+                self._update_static_if_changed("input_think", think_w, thinking_markup, display="block")
             else:
-                think_sep.styles.display = "none"
-                think_w.styles.display = "none"
-                think_w.update("")
-            cancel_w = self.query_one("#input-meta-right", Static)
-            try:
-                cancel_sep = self.query_one("#input-meta-right-sep", Static)
-            except Exception:
-                cancel_sep = None
+                if think_sep is not None and think_sep.styles.display != "none":
+                    think_sep.styles.display = "none"
+                self._update_static_if_changed("input_think", think_w, "", display="none")
+            cancel_w = self._get_cached_meta_widget("#input-meta-right")
+            cancel_sep = self._get_cached_meta_widget("#input-meta-right-sep")
             curr_sid = str(getattr(self, "current_session_id", "") or "")
             from ...agent.tasks import BackgroundTaskManager
             has_bg = BackgroundTaskManager.get_instance().has_active_background(session_id=curr_sid)
             if self.is_generating or has_bg:
                 if cancel_sep is not None and cancel_sep.styles.display != "block":
                     cancel_sep.styles.display = "block"
-                if cancel_w.styles.display != "block":
-                    cancel_w.styles.display = "block"
-                cancel_w.update("[dim]esc: cancel[/dim]")
+                armed = time.monotonic() < float(getattr(self, "_esc_cancel_armed_until", 0.0) or 0.0)
+                cancel_markup = "[bold #d29922]esc: cancel[/]" if armed else "[dim]esc: cancel[/dim]"
+                self._update_static_if_changed("input_cancel", cancel_w, cancel_markup, display="block")
             else:
+                self._esc_cancel_armed_until = 0.0
                 if cancel_sep is not None and cancel_sep.styles.display != "none":
                     cancel_sep.styles.display = "none"
-                if cancel_w.styles.display != "none":
-                    cancel_w.styles.display = "none"
-                cancel_w.update("")
+                self._update_static_if_changed("input_cancel", cancel_w, "", display="none")
         except Exception:
             pass
         self._update_bottom_token_bar()
 
-        try:
-            rel_work = os.path.basename(self.workdir) or self.workdir
-            self.query_one("#hero-meta-left", Static).update(left_markup)
-            self.query_one("#hero-meta-mode", Static).update(mode_markup)
-            hero_think = self.query_one("#hero-meta-thinking", Static)
-            hero_sep = self.query_one("#hero-meta-thinking-sep", Static)
-            if thinking_markup:
-                hero_sep.styles.display = "block"
-                hero_think.styles.display = "block"
-                hero_think.update(thinking_markup)
-            else:
-                hero_sep.styles.display = "none"
-                hero_think.styles.display = "none"
-                hero_think.update("")
-            self.query_one("#hero-meta-right", Static).update(f"[dim]{rel_work}[/dim]")
-        except Exception:
-            pass
+        if not getattr(self, "in_chat_mode", False):
+            try:
+                rel_work = os.path.basename(self.workdir) or self.workdir
+                self._update_static_if_changed("hero_left", self._get_cached_meta_widget("#hero-meta-left"), left_markup)
+                self._update_static_if_changed("hero_mode", self._get_cached_meta_widget("#hero-meta-mode"), mode_markup)
+                hero_think = self._get_cached_meta_widget("#hero-meta-thinking")
+                hero_sep = self._get_cached_meta_widget("#hero-meta-thinking-sep")
+                if thinking_markup:
+                    if hero_sep is not None and hero_sep.styles.display != "block":
+                        hero_sep.styles.display = "block"
+                    self._update_static_if_changed("hero_think", hero_think, thinking_markup, display="block")
+                else:
+                    if hero_sep is not None and hero_sep.styles.display != "none":
+                        hero_sep.styles.display = "none"
+                    self._update_static_if_changed("hero_think", hero_think, "", display="none")
+                self._update_static_if_changed("hero_right", self._get_cached_meta_widget("#hero-meta-right"), f"[dim]{rel_work}[/dim]")
+            except Exception:
+                pass
         try:
             if hasattr(self, "_refresh_queue_bar"):
                 self._refresh_queue_bar()
@@ -749,12 +816,24 @@ class UIMixin:
         if cur_sid and cur_sid not in self._open_session_ids:
             self._open_session_ids.append(cur_sid)
 
-        # Clean dead sessions that are no longer valid
+        # Clean dead sessions that are no longer valid using cached titles/index
         active_sids = getattr(self, "_active_generation_sessions", set())
+        title_cache = getattr(self, "_tab_title_cache", None)
+        if title_cache is None:
+            title_cache = {}
+            self._tab_title_cache = title_cache
+        if cur_sid:
+            title_cache[cur_sid] = self.session_title or "New session"
+
         valid_open = []
         for sid in self._open_session_ids:
-            if sid == cur_sid or sid in active_sids or self.session_manager.load_session(sid) is not None:
+            if sid == cur_sid or sid in active_sids or sid in title_cache:
                 valid_open.append(sid)
+            else:
+                s_data = self.session_manager.load_session(sid)
+                if s_data is not None:
+                    title_cache[sid] = s_data.get("title") or "New session"
+                    valid_open.append(sid)
         self._open_session_ids = valid_open or ([cur_sid] if cur_sid else [])
 
         if len(self._open_session_ids) <= 1:
@@ -770,11 +849,7 @@ class UIMixin:
             if sid == cur_sid:
                 t = self.session_title or "New session"
             else:
-                try:
-                    s_data = self.session_manager.load_session(sid) or {}
-                    t = s_data.get("title") or "New session"
-                except Exception:
-                    t = "New session"
+                t = title_cache.get(sid) or "New session"
             is_running = (sid in active_sids) or (sid == cur_sid and bool(getattr(self, "is_generating", False)))
             tabs_data.append({"session_id": sid, "title": t, "is_running": is_running})
 
@@ -1061,12 +1136,28 @@ class UIMixin:
             pass
 
 
+    def _scroll_chat_end_immediate(self) -> None:
+        try:
+            if not getattr(self, "auto_scroll_enabled", False):
+                return
+            cs = self.query_one("#chat-scroll", VerticalScroll)
+            try:
+                cs.scroll_end(animate=False, immediate=True)
+            except TypeError:
+                cs.scroll_end(animate=False)
+        except Exception:
+            pass
+
     def _mark_scrolled_down(self, cs, target_y: Optional[float] = None) -> None:
         try:
             if self._chat_is_at_bottom(cs, target_y):
                 self.auto_scroll_enabled = True
                 self._last_user_scroll_time = 0.0
                 self._set_follow_hint(False)
+                try:
+                    self.call_after_refresh(self._scroll_chat_end_immediate)
+                except Exception:
+                    pass
             else:
                 self.auto_scroll_enabled = False
                 self._last_user_scroll_time = time.time()
@@ -1087,6 +1178,8 @@ class UIMixin:
             # Pull the dock up by one row while the hint is visible, so the
             # hint occupies the existing gap instead of adding a second line.
             self.query_one("#bottom-dock").set_class(visible, "jump-visible")
+            if not visible and getattr(self, "auto_scroll_enabled", False):
+                self.call_after_refresh(self._scroll_chat_end_immediate)
         except Exception:
             pass
 
@@ -1158,13 +1251,21 @@ class UIMixin:
                 target = max(0.0, base + delta)
             else:
                 try:
-                    target = min(float(cs.max_scroll_y), base + delta)
+                    max_y = float(cs.max_scroll_y)
+                    target = min(max_y, base + delta)
                 except Exception:
+                    max_y = None
                     target = base + delta
-            try:
-                cs.scroll_to(y=target, animate=False, immediate=True)
-            except TypeError:
-                cs.scroll_relative(y=delta, animate=False)
+            if not is_up and max_y is not None and (base + delta) >= (max_y - 1.5):
+                try:
+                    cs.scroll_end(animate=False, immediate=True)
+                except TypeError:
+                    cs.scroll_end(animate=False)
+            else:
+                try:
+                    cs.scroll_to(y=target, animate=False, immediate=True)
+                except TypeError:
+                    cs.scroll_relative(y=delta, animate=False)
         except Exception:
             pass
         if not is_up:
@@ -1293,6 +1394,35 @@ class UIMixin:
             return
         self._chat_scroll_by(3, is_up=False)
 
+    def on_paste(self, event: events.Paste) -> None:
+        """Forward pastes (including Windows Terminal 'Paste anyway' after focus blip) to active AutoExpandingInput."""
+        if len(self.screen_stack) > 1:
+            return
+        target_inp = None
+        focused = getattr(self, "focused", None)
+        if isinstance(focused, AutoExpandingInput):
+            target_inp = focused
+        else:
+            primary_id = "#prompt-input" if getattr(self, "in_chat_mode", False) else "#hero-prompt-input"
+            fallback_id = "#hero-prompt-input" if primary_id == "#prompt-input" else "#prompt-input"
+            for wid in (primary_id, fallback_id):
+                try:
+                    cand = self.query_one(wid, AutoExpandingInput)
+                    if cand is not None:
+                        target_inp = cand
+                        break
+                except Exception:
+                    continue
+        if target_inp is not None and hasattr(target_inp, "enqueue_paste"):
+            try:
+                if focused is not target_inp:
+                    target_inp.focus()
+            except Exception:
+                pass
+            target_inp.enqueue_paste(event.text or "")
+            event.prevent_default()
+            event.stop()
+
 
     def action_toggle_tools(self) -> None:
         try:
@@ -1407,22 +1537,131 @@ class UIMixin:
         self.exit(0)
 
 
+    def _disarm_esc_cancel(self) -> None:
+        if time.monotonic() >= float(getattr(self, "_esc_cancel_armed_until", 0.0) or 0.0):
+            self._esc_cancel_armed_until = 0.0
+            self._update_meta_bars()
+
+    def _perform_full_cancel(self) -> int:
+        """Stop active generation, background teams/subagents, worker procs, and timers."""
+        self._esc_cancel_armed_until = 0.0
+        self._last_escape_time = 0.0
+        self.abort_requested = True
+        curr_sid = str(getattr(self, "current_session_id", "") or "")
+
+        active_info = getattr(self, "_active_generation_data", {}).get(curr_sid)
+        if isinstance(active_info, dict):
+            active_info["abort_requested"] = True
+        self.is_generating = False
+        try:
+            active_sids = getattr(self, "_active_generation_sessions", None)
+            if isinstance(active_sids, set) and curr_sid:
+                active_sids.discard(curr_sid)
+        except Exception:
+            pass
+
+        # Terminate and kill any active subprocess worker_proc instances
+        procs_list = getattr(self, "_active_subagent_worker_procs", None)
+        if isinstance(procs_list, list):
+            for _wp in list(procs_list):
+                try:
+                    if _wp.poll() is None:
+                        _wp.terminate()
+                        try:
+                            _wp.wait(timeout=0.6)
+                        except Exception:
+                            _wp.kill()
+                except Exception:
+                    pass
+            procs_list.clear()
+
+        num_cancelled = 0
+        try:
+            from ...agent.subagents.team_board import TeamBoardRegistry
+            from ...agent.tasks import BackgroundTaskManager
+            TeamBoardRegistry.get_instance().clear_session(curr_sid or "default")
+            bg_m = BackgroundTaskManager.get_instance()
+            num_cancelled = bg_m.cancel_all_for_session(curr_sid)
+        except Exception:
+            pass
+
+            if self._current_assistant_card:
+                self._current_assistant_card.abort_requested = True
+                try:
+                    w_timer = getattr(self._current_assistant_card, "_waiting_spin_timer", None)
+                    if w_timer is not None:
+                        w_timer.stop()
+                        self._current_assistant_card._waiting_spin_timer = None
+                except Exception:
+                    pass
+                try:
+                    self._current_assistant_card.abort()
+                except Exception:
+                    try:
+                        self.call_from_thread(self._current_assistant_card.abort)
+                    except Exception:
+                        pass
+
+        # Close any active headless browser / CDP session so it doesn't keep running
+        try:
+            from ...browser import engine as _browser_eng_mod
+            eng = getattr(_browser_eng_mod, "_ENGINE_SINGLETON", None)
+            if eng is not None:
+                eng.close()
+        except Exception:
+            pass
+
+        # Freeze all running ToolBlocks & team member blocks so timers stop immediately
+        try:
+            cs = self.query_one("#chat-scroll", VerticalScroll)
+            for b in cs.query(ToolBlock):
+                for mb in (getattr(b, "team_member_blocks", None) or []):
+                    if getattr(mb, "tool_running", False):
+                        mb.tool_running = False
+                        mb._stop_spinner()
+                        mb.subagent_status = "cancelled"
+                        mb.subagent_live_tool = "Cancelled"
+                        mb.update_header()
+                if getattr(b, "tool_running", False):
+                    if getattr(b, "subagent_role", "") or getattr(b, "subagent_team", ""):
+                        b.tool_running = False
+                        b._stop_spinner()
+                        b.subagent_status = "cancelled"
+                        b.subagent_live_tool = "Cancelled"
+                        b.update_header()
+                    else:
+                        b.finish({"error": "cancelled"})
+        except Exception:
+            pass
+
+        self._update_meta_bars()
+        self._hide_hints()
+        return num_cancelled
+
     def action_handle_interrupt(self) -> None:
         try:
-            if self.is_generating:
-                self.abort_requested = True
-                curr_sid = str(getattr(self, "current_session_id", "") or "")
-                active_info = getattr(self, "_active_generation_data", {}).get(curr_sid)
-                if isinstance(active_info, dict):
-                    active_info["abort_requested"] = True
-                if self._current_assistant_card:
-                    self._current_assistant_card.abort_requested = True
-                    try:
-                        self._current_assistant_card.abort()
-                    except Exception:
-                        self.call_from_thread(self._current_assistant_card.abort)
+            curr_sid = str(getattr(self, "current_session_id", "") or "")
+            has_bg = False
+            try:
+                from ...agent.tasks import BackgroundTaskManager
+                has_bg = BackgroundTaskManager.get_instance().has_active_background(session_id=curr_sid)
+            except Exception:
+                pass
+            has_procs = bool(getattr(self, "_active_subagent_worker_procs", None))
+            has_running_tools = False
+            try:
+                has_running_tools = any(
+                    getattr(b, "tool_running", False)
+                    for b in self.query_one("#chat-scroll", VerticalScroll).query(ToolBlock)
+                )
+            except Exception:
+                pass
+            if self.is_generating or has_bg or has_procs or has_running_tools:
+                num_cancelled = self._perform_full_cancel()
                 if getattr(self, "_queue_send_now_sid", None):
                     self.notify("Sending queued prompt…", title="Queue", timeout=1.5)
+                elif num_cancelled > 0:
+                    self.notify(f"Generation and {num_cancelled} background task(s) cancelled.", title="Cancelled", timeout=2.5)
                 else:
                     self.notify("Generation cancelled (Ctrl+C)", title="Cancelled", timeout=2.0)
                 return
@@ -1562,39 +1801,25 @@ class UIMixin:
         has_active_bg = bg_mgr.has_active_background(session_id=self.current_session_id)
 
         if self.is_generating or has_active_bg:
-            self.abort_requested = True
-            curr_sid = str(getattr(self, "current_session_id", "") or "")
-            active_info = getattr(self, "_active_generation_data", {}).get(curr_sid)
-            if isinstance(active_info, dict):
-                active_info["abort_requested"] = True
-            self.is_generating = False
-            self._last_escape_time = 0.0
-            if self._current_assistant_card:
-                self._current_assistant_card.abort_requested = True
-                self._current_assistant_card.abort()
-            num_cancelled = bg_mgr.cancel_all_for_session(self.current_session_id)
-            try:
-                cs = self.query_one("#chat-scroll", VerticalScroll)
-                for b in cs.query(ToolBlock):
-                    if getattr(b, "tool_running", False):
-                        b.tool_running = False
-                        b._stop_spinner()
-                        if getattr(b, "subagent_role", ""):
-                            b.subagent_status = "cancelled"
-                            b.subagent_live_tool = "Cancelled"
-                        b.update_header()
-            except Exception:
-                pass
-            self._update_meta_bars()
-            self._hide_hints()
-            if num_cancelled > 0:
-                self.notify(f"Generation and {num_cancelled} background task(s) cancelled.", severity="warning", timeout=2.5)
+            now_m = time.monotonic()
+            armed_until = float(getattr(self, "_esc_cancel_armed_until", 0.0) or 0.0)
+            if now_m < armed_until:
+                num_cancelled = self._perform_full_cancel()
+                if num_cancelled > 0:
+                    self.notify(f"Generation and {num_cancelled} background task(s) cancelled.", severity="warning", timeout=2.5)
+                else:
+                    self.notify("Generation cancelled.", severity="warning", timeout=2.0)
+                try:
+                    self.set_focus(self.query_one("#prompt-input", AutoExpandingInput))
+                except Exception:
+                    pass
             else:
-                self.notify("Generation cancelled.", severity="warning", timeout=2.0)
-            try:
-                self.set_focus(self.query_one("#prompt-input", AutoExpandingInput))
-            except Exception:
-                pass
+                self._esc_cancel_armed_until = now_m + 2.5
+                self._update_meta_bars()
+                try:
+                    self.set_timer(2.6, self._disarm_esc_cancel)
+                except Exception:
+                    pass
             return
 
         self._last_escape_time = 0.0
@@ -1707,6 +1932,23 @@ class UIMixin:
         nt, tc, th = UIMixin._split_msg_chars(m)
         return nt + tc + th
 
+    @staticmethod
+    def _slice_messages_from_last_summary(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Return messages starting from the most recent summarizing/compaction boundary."""
+        if not msgs:
+            return []
+        last_sum_idx = -1
+        for i, m in enumerate(msgs):
+            if not isinstance(m, dict):
+                continue
+            if m.get("is_summary") or m.get("compacted_summary"):
+                last_sum_idx = i
+                continue
+            c = str(m.get("content", "") or "")
+            if c.startswith(("[Context Summary", "[Compacted Context", "## Context Summary", "## Conversation Summary")):
+                last_sum_idx = i
+        return msgs[last_sum_idx:] if last_sum_idx > 0 else msgs
+
     def _update_bottom_token_bar(self, extra_draft_text: str = "", force: bool = False) -> None:
         """Update the 1-row BottomStatusBar token counter & workdir without layout thrashing."""
         if not force and not extra_draft_text:
@@ -1732,9 +1974,10 @@ class UIMixin:
             pinned = getattr(self, "pinned_files", {}) or {}
             card = getattr(self, "_current_assistant_card", None)
             w_msgs = getattr(card, "_worker_messages", None) if (card is not None and getattr(self, "is_generating", False)) else None
-            msgs = w_msgs if isinstance(w_msgs, list) and w_msgs else (getattr(self, "messages", []) or [])
+            raw_msgs = w_msgs if isinstance(w_msgs, list) and w_msgs else (getattr(self, "messages", []) or [])
+            msgs = self._slice_messages_from_last_summary(raw_msgs)
             last_msg_len = self._msg_char_len(msgs[-1]) if msgs else 0
-            cache_key = (id(msgs), len(msgs), last_msg_len, len(pinned), len(sys_str))
+            cache_key = (id(raw_msgs), len(raw_msgs), len(msgs), last_msg_len, len(pinned), len(sys_str))
             if getattr(self, "_tok_base_cache_key", None) != cache_key:
                 sys_t = max(0, len(sys_str) // 4)
                 pin_t = sum(max(0, len(str(v or "")) // 4) for v in pinned.values())
@@ -1761,41 +2004,40 @@ class UIMixin:
                     live_chars += len(lt_txt)
                 live_stream_t = max(0, live_chars // 4)
 
+            # Historical turns (and pre-summarizing DOM cards on session reopen) are
+            # already represented in `msgs`; only count in-flight tool widgets on
+            # the currently generating card (thinking is ephemeral and not sent
+            # in the next turn's context, so don't inflate and then drop).
+            self._tok_dom_hist_tool_chars = 0
+            self._tok_dom_hist_think_chars = 0
+            cur_epoch = int(getattr(self, "_context_compaction_epoch", 0) or 0)
             card_tool_chars = 0
-            card_think_chars = 0
-            seen_cards = set()
-            seen_tbs = set()
-            try:
-                from ..widgets.cards import AssistantTurnCard
-                from ..widgets.thinking_block import ThinkingBlock
-                cs = self.query_one("#chat-scroll")
-                for c in cs.query(AssistantTurnCard):
-                    seen_cards.add(id(c))
-                    for blk in (getattr(c, "tool_blocks", None) or []):
-                        card_tool_chars += int(getattr(blk, "_token_chars", 0) or 0)
-                for tb in cs.query(ThinkingBlock):
-                    seen_tbs.add(id(tb))
-                    card_think_chars += len(str(getattr(tb, "thinking_text", "") or ""))
-            except Exception:
-                pass
-            if card is not None and id(card) not in seen_cards:
+            if card is not None and getattr(self, "is_generating", False):
+                c_epoch = getattr(card, "_compaction_epoch", cur_epoch)
                 for blk in (getattr(card, "tool_blocks", None) or []):
+                    b_epoch = getattr(blk, "_compaction_epoch", c_epoch)
+                    if b_epoch is not None and int(b_epoch) != cur_epoch:
+                        continue
                     card_tool_chars += int(getattr(blk, "_token_chars", 0) or 0)
-                try:
-                    from ..widgets.thinking_block import ThinkingBlock
-                    for tb in card.query(ThinkingBlock):
-                        if id(tb) not in seen_tbs:
-                            seen_tbs.add(id(tb))
-                            card_think_chars += len(str(getattr(tb, "thinking_text", "") or ""))
-                except Exception:
-                    pass
-                tb_cur = getattr(card, "thinking_block", None)
-                if tb_cur is not None and id(tb_cur) not in seen_tbs:
-                    card_think_chars += len(str(getattr(tb_cur, "thinking_text", "") or ""))
 
             tool_t = max(int(getattr(self, "_tok_msg_tool_tokens", 0)), card_tool_chars // 4)
-            think_t = max(int(getattr(self, "_tok_msg_think_tokens", 0)), card_think_chars // 4)
-            total_t = int(getattr(self, "_tok_non_tool_tokens", 0)) + tool_t + think_t + draft_t + live_stream_t
+            think_t = int(getattr(self, "_tok_msg_think_tokens", 0))
+            base_total = int(getattr(self, "_tok_non_tool_tokens", 0)) + tool_t + think_t + live_stream_t
+
+            curr_sid = str(getattr(self, "current_session_id", "") or "")
+            floor_key = (curr_sid, cur_epoch)
+            prev_floor = getattr(self, "_tok_monotonic_floor", None)
+            if not msgs:
+                self._tok_monotonic_floor = (floor_key, 0)
+            elif isinstance(prev_floor, tuple) and prev_floor[0] == floor_key:
+                if base_total < prev_floor[1]:
+                    base_total = prev_floor[1]
+                else:
+                    self._tok_monotonic_floor = (floor_key, base_total)
+            else:
+                self._tok_monotonic_floor = (floor_key, base_total)
+
+            total_t = base_total + draft_t
 
             phase = str(getattr(self, "_orch_phase", "plan") or "plan")
             lim_key = (
@@ -1814,7 +2056,7 @@ class UIMixin:
                 self._tok_max_ctx_cache = (lim_key, max_ctx)
             else:
                 max_ctx = lim_cache[1]
-            thresh = int(sess_cfg.get("auto_compact_threshold", 97) or 97)
+            thresh = int(sess_cfg.get("auto_compact_threshold", 85) or 85)
             fmt_mode = str(ui_cfg.get("token_bar_format", "short") or "short")
             st = getattr(self, "stats", {}) or {}
             bar.set_workdir(getattr(self, "workdir", ""))
@@ -1830,7 +2072,24 @@ class UIMixin:
         except Exception:
             pass
 
+    def _reset_context_meter_after_compaction(self) -> None:
+        """Advance compaction epoch and force-refresh the bottom context usage meter."""
+        self._context_compaction_epoch = int(getattr(self, "_context_compaction_epoch", 0) or 0) + 1
+        self._tok_base_cache_key = None
+        self._tok_monotonic_floor = None
+        self._tok_dom_hist_tool_chars = 0
+        self._tok_dom_hist_think_chars = 0
+        self._tok_dom_scan_at = 0.0
+        self._update_bottom_token_bar(force=True)
+
     def _on_todo_updated(self, steps: List[str]) -> None:
+        ui_tid = getattr(self, "_ui_thread_id", None)
+        if ui_tid is not None and threading.get_ident() != ui_tid:
+            try:
+                self.call_from_thread(self._on_todo_updated, list(steps))
+            except Exception:
+                pass
+            return
         try:
             todo_bar = self.query_one("#todo-preview-bar", TodoPreviewBar)
             todo_bar.update_steps(steps)
@@ -2110,31 +2369,35 @@ class UIMixin:
 
 
     def _workspace_files(self) -> List[str]:
-        """Project-relative posix paths, cached briefly.
-
-        The cache is what keeps typing usable: without it every keystroke
-        after `@` would walk the whole tree.
-        """
+        """Project-relative posix paths, refreshed off-thread so `@` never blocks UI."""
         now = time.time()
         if self._file_cache and now - self._file_cache_at < 5.0:
             return self._file_cache
-        found: List[str] = []
-        try:
-            for root, dirs, files in os.walk(self.workdir):
-                dirs[:] = [d for d in dirs
-                           if d not in self._MENTION_SKIP_DIRS and not d.startswith(".")]
-                rel_root = os.path.relpath(root, self.workdir)
-                for name in files:
-                    rel = name if rel_root == "." else os.path.join(rel_root, name)
-                    found.append(rel.replace("\\", "/"))
-                if len(found) >= 4000:
-                    break
-        except Exception:
-            pass
-        found.sort()
-        self._file_cache = found
-        self._file_cache_at = now
-        return found
+        if not getattr(self, "_file_cache_refreshing", False):
+            self._file_cache_refreshing = True
+            workdir = self.workdir
+            skip_dirs = self._MENTION_SKIP_DIRS
+
+            def _scan_bg() -> None:
+                found: List[str] = []
+                try:
+                    for root, dirs, files in os.walk(workdir):
+                        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
+                        rel_root = os.path.relpath(root, workdir)
+                        for name in files:
+                            rel = name if rel_root == "." else os.path.join(rel_root, name)
+                            found.append(rel.replace("\\", "/"))
+                        if len(found) >= 4000:
+                            break
+                except Exception:
+                    pass
+                found.sort()
+                self._file_cache = found
+                self._file_cache_at = time.time()
+                self._file_cache_refreshing = False
+
+            threading.Thread(target=_scan_bg, daemon=True).start()
+        return self._file_cache or []
 
 
     def _match_workspace_files(self, query: str, limit: int = 8) -> List[str]:

@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, List, Optional
 from rich.text import Text
 
@@ -242,49 +243,58 @@ def render_tool_header(
         glyph = spinner_frame or "●"
         dot_style = "bold #f59e0b" if is_background else "bold #58a6ff"
         time_style = "#f59e0b" if is_background else "#58a6ff"
+        is_team = t_name.startswith("Team:")
         text.append(f"{glyph}  ", style=dot_style)
         text.append(f"{t_name}", style="bold #e6edf3")
         if is_background:
-            text.append(" · ", style="dim #8b949e")
+            text.append("  ·  " if is_team else " · ", style="dim #8b949e")
             text.append(" background ", style="bold #21262d on #f59e0b")
             if should_show_time:
-                text.append(f" {elapsed_str}", style=time_style)
+                sep = "  ·  " if is_team else " "
+                text.append(f"{sep}{elapsed_str}", style=time_style)
         elif should_show_time:
-            text.append(f"  {elapsed_str}", style=time_style)
+            sep = "  ·  " if is_team else "  "
+            text.append(f"{sep}{elapsed_str}", style=time_style)
         if summary_line:
-            if is_background:
-                text.append(" · ", style="dim #8b949e")
+            if is_background or is_team:
+                text.append("  ·  " if is_team else " · ", style="dim #8b949e")
                 text.append(f"{summary_line}", style="#c9d1d9")
             else:
                 text.append(f" {summary_line}", style="#c9d1d9")
     elif is_expanded:
         glyph = "○  "
+        is_team = t_name.startswith("Team:")
         text.append(glyph, style="#8b949e")
         text.append(f"{t_name}", style="bold #8b949e")
         if is_background:
-            text.append(" · ", style="dim #6e7681")
+            text.append("  ·  " if is_team else " · ", style="dim #6e7681")
             text.append(" background ", style="bold #21262d on #8b949e")
             if should_show_time:
-                text.append(f" {elapsed_str}", style="dim #8b949e")
+                sep = "  ·  " if is_team else " "
+                text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         elif should_show_time:
-            text.append(f"  {elapsed_str}", style="dim #8b949e")
+            sep = "  ·  " if is_team else "  "
+            text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         if summary_line:
-            if is_background:
-                text.append(" · ", style="dim #6e7681")
+            if is_background or is_team:
+                text.append("  ·  " if is_team else " · ", style="dim #6e7681")
                 text.append(f"{summary_line}", style="#8b949e")
             else:
                 text.append(f" {summary_line}", style="#8b949e")
     else:
         glyph = "●  "
+        is_team = t_name.startswith("Team:")
         text.append(glyph, style="#8b949e")
         text.append(f"{t_name}", style="bold #8b949e")
         if is_background:
-            text.append(" · ", style="dim #6e7681")
+            text.append("  ·  " if is_team else " · ", style="dim #6e7681")
             text.append(" background ", style="bold #21262d on #8b949e")
             if should_show_time:
-                text.append(f" {elapsed_str}", style="dim #8b949e")
+                sep = "  ·  " if is_team else " "
+                text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         elif should_show_time:
-            text.append(f"  {elapsed_str}", style="dim #8b949e")
+            sep = "  ·  " if is_team else "  "
+            text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         if summary_line:
             if is_background:
                 text.append(" · ", style="dim #6e7681")
@@ -428,6 +438,12 @@ _TAG_PREFIXES = (
     "/task",
     "channel",
     "|channel",
+    "｜dsml｜",
+    "|dsml|",
+    "dsml",
+    "/｜dsml｜",
+    "/|dsml|",
+    "/dsml",
     "!",
     "?",
 )
@@ -458,6 +474,34 @@ def _tag_end(tail: str) -> int:
     if low.startswith("<|tool_response"):
         end = low.find("<tool_response|>")
         return end + len("<tool_response|>") if end >= 0 else -1
+    if low.startswith("<｜dsml｜") or low.startswith("<|dsml|") or low.startswith("<dsml") or low.startswith("</dsml"):
+        for tag_name in ("function_calls", "invoke", "parameter"):
+            if (
+                low.startswith(f"<｜dsml｜{tag_name}")
+                or low.startswith(f"<|dsml|{tag_name}")
+                or low.startswith(f"<dsml{tag_name}")
+                or low.startswith(f"<dsml {tag_name}")
+            ):
+                close = -1
+                for marker in (
+                    f"</｜dsml｜{tag_name}>",
+                    f"</|dsml|{tag_name}>",
+                    f"</dsml{tag_name}>",
+                    f"</dsml {tag_name}>",
+                ):
+                    idx = low.find(marker)
+                    if idx >= 0 and (close < 0 or idx < close):
+                        close = idx
+                if close >= 0:
+                    gt = tail.find(">", close)
+                    return gt + 1 if gt >= 0 else -1
+                if tag_name != "function_calls":
+                    self_close = low.find("/>")
+                    if self_close >= 0 and "<｜dsml｜parameter" not in low[:self_close] and "<|dsml|parameter" not in low[:self_close]:
+                        return self_close + 2
+                return -1
+        gt = tail.find(">")
+        return gt + 1 if gt >= 0 else -1
     if (
         low.startswith("<tool:")
         or low.startswith("<tool_call")
@@ -479,6 +523,13 @@ def _tag_end(tail: str) -> int:
     return gt + 1 if gt >= 0 else -1
 
 
+_DSML_BLOCK_RE = re.compile(
+    r"<\s*[｜|]?\s*DSML\s*[｜|]?\s*(?:function_calls|invoke|parameter)\b[\s\S]*?</\s*[｜|]?\s*DSML\s*[｜|]?\s*(?:function_calls|invoke|parameter)\s*>",
+    re.IGNORECASE,
+)
+_DSML_TAG_RE = re.compile(r"</?\s*[｜|]?\s*DSML\b[^>]*>", re.IGNORECASE)
+
+
 def strip_internal_markup(text: str, keep_thinking: bool = False) -> str:
     """Remove the model's XML tool protocol from prose.
 
@@ -490,6 +541,8 @@ def strip_internal_markup(text: str, keep_thinking: bool = False) -> str:
     if not text:
         return ""
     clean = str(text)
+    clean = _DSML_BLOCK_RE.sub("", clean)
+    clean = _DSML_TAG_RE.sub("", clean)
     clean = _PIPE_TOOL_BLOCK_RE.sub("", clean)
     clean = _TOOL_BLOCK_RE.sub("", clean)
     clean = _TOOL_TAG_RE.sub("", clean)

@@ -531,22 +531,38 @@ def tool_search(
         except re.error:
             compiled_re = None
 
-    def _line_matches(line_str: str) -> bool:
-        if query in line_str:
-            return True
-        if compiled_re is not None and compiled_re.search(line_str):
-            return True
-        return False
+    def _match_span(line_str: str) -> Optional[Tuple[int, int]]:
+        idx = line_str.find(query) if query else -1
+        if idx != -1:
+            return (idx, idx + len(query))
+        if compiled_re is not None:
+            m = compiled_re.search(line_str)
+            if m is not None:
+                return m.span()
+        return None
+
+    def _snippet_around(line_str: str, span: Tuple[int, int], max_len: int = 300) -> str:
+        s = line_str.strip()
+        if len(s) <= max_len:
+            return s
+        center = (span[0] + span[1]) // 2
+        half = max_len // 2
+        start = max(0, min(center - half, len(s) - max_len))
+        end = start + max_len
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(s) else ""
+        return f"{prefix}{s[start:end]}{suffix}"
 
     def _scan_file(file_path: str, acc: List[Dict[str, Any]]) -> None:
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as file_obj:
                 for line_num, line in enumerate(file_obj, 1):
-                    if _line_matches(line):
+                    span = _match_span(line)
+                    if span is not None:
                         acc.append({
                             "file": ctx.rel_path(file_path),
                             "line": line_num,
-                            "content": line.strip(),
+                            "content": _snippet_around(line, span),
                         })
                         if len(acc) >= 50:
                             break
@@ -558,10 +574,17 @@ def tool_search(
         if os.path.isfile(full_path):
             _scan_file(full_path, results)
         else:
-            ignored = {".git", "node_modules", ".venv", "__pycache__", ".cmdai_code_project", ".cmdaicode", ".cmdai"}
+            ignored = {
+                ".git", "node_modules", ".venv", "__pycache__",
+                ".cmdai_code_project", ".cmdaicode", ".cmdai",
+                "dist", "build", "out", ".next", ".nuxt", "target", "coverage",
+            }
             for root, dirs, files in os.walk(full_path):
                 dirs[:] = [d for d in dirs if d not in ignored]
                 for f in files:
+                    low_f = f.lower()
+                    if low_f.endswith((".min.js", ".min.css", ".map")):
+                        continue
                     _scan_file(os.path.join(root, f), results)
                     if len(results) >= 50:
                         break

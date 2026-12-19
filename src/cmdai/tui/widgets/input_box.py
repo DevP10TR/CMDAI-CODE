@@ -4,6 +4,7 @@ import difflib
 import json
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
@@ -105,15 +106,134 @@ class AutoExpandingInput(TextArea):
 
     def _handle_multiline_paste(self, text: str) -> None:
         lines = text.splitlines()
-        count = len(lines)
-        tag = f"[pasted {count} lines]"
+        count = max(1, len(lines))
+        unit = "line" if count == 1 else "lines"
+        tag = f"[pasted {count} {unit}]"
         idx = 2
         while tag in self._pasted_chunks and self._pasted_chunks[tag] != text:
-            tag = f"[pasted {count} lines #{idx}]"
+            tag = f"[pasted {count} {unit} #{idx}]"
             idx += 1
         self._pasted_chunks[tag] = text
         self.insert(tag)
         self._update_auto_height()
+
+    def _attach_text_file(self, file_path: str) -> Optional[str]:
+        try:
+            if not os.path.isfile(file_path):
+                return None
+            if os.path.getsize(file_path) > 5 * 1024 * 1024:
+                return None
+            with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except Exception:
+            return None
+        base = os.path.basename(file_path) or "file"
+        tag = f"[file: {base}]"
+        idx = 2
+        while tag in self._pasted_chunks and self._pasted_chunks[tag] != content:
+            tag = f"[file: {base} #{idx}]"
+            idx += 1
+        self._pasted_chunks[tag] = content
+        self.insert(f"{tag} ")
+        self._update_auto_height()
+        return tag
+
+    @staticmethod
+    def _read_os_clipboard() -> tuple[List[str], str]:
+        """Return (copied_file_paths, clipboard_text) from OS clipboard without 5 KiB terminal limits."""
+        files: List[str] = []
+        text = ""
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                shell32 = ctypes.windll.shell32
+                user32.OpenClipboard.argtypes = [wintypes.HWND]
+                user32.OpenClipboard.restype = wintypes.BOOL
+                user32.CloseClipboard.argtypes = []
+                user32.CloseClipboard.restype = wintypes.BOOL
+                user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+                user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+                user32.GetClipboardData.argtypes = [wintypes.UINT]
+                user32.GetClipboardData.restype = wintypes.HANDLE
+                kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalLock.restype = ctypes.c_void_p
+                kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalUnlock.restype = wintypes.BOOL
+                shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+                shell32.DragQueryFileW.restype = wintypes.UINT
+                if user32.OpenClipboard(None):
+                    try:
+                        if user32.IsClipboardFormatAvailable(15):  # CF_HDROP
+                            h_drop = user32.GetClipboardData(15)
+                            if h_drop:
+                                cnt = shell32.DragQueryFileW(h_drop, 0xFFFFFFFF, None, 0)
+                                for i in range(min(cnt, 20)):
+                                    ln = shell32.DragQueryFileW(h_drop, i, None, 0)
+                                    buf = ctypes.create_unicode_buffer(ln + 1)
+                                    shell32.DragQueryFileW(h_drop, i, buf, ln + 1)
+                                    if buf.value:
+                                        files.append(buf.value)
+                        if not files and user32.IsClipboardFormatAvailable(13):  # CF_UNICODETEXT
+                            h_txt = user32.GetClipboardData(13)
+                            if h_txt:
+                                ptr = kernel32.GlobalLock(h_txt)
+                                if ptr:
+                                    try:
+                                        text = ctypes.wstring_at(ptr)
+                                    finally:
+                                        kernel32.GlobalUnlock(h_txt)
+                    finally:
+                        user32.CloseClipboard()
+            except Exception:
+                pass
+        if not files and not text:
+            try:
+                import pyperclip
+                text = pyperclip.paste() or ""
+            except Exception:
+                pass
+        return files, text
+
+    def _handle_pasted_payload(self, pasted: str, files: Optional[List[str]] = None) -> bool:
+        from ...core.images import grab_clipboard_image_to_temp, is_image_file_path
+
+        if files:
+            handled = False
+            for fp in files:
+                img_p = is_image_file_path(fp)
+                if img_p:
+                    self._attach_image_path(img_p)
+                    handled = True
+                elif self._attach_text_file(fp):
+                    handled = True
+            if handled:
+                return True
+
+        img_path = is_image_file_path(pasted)
+        if img_path:
+            self._attach_image_path(img_path)
+            return True
+
+        cand_path = pasted.strip().strip('"').strip("'")
+        if cand_path and "\n" not in cand_path and len(cand_path) < 400 and os.path.isfile(cand_path):
+            if self._attach_text_file(cand_path):
+                return True
+
+        if not pasted.strip():
+            clip_img = grab_clipboard_image_to_temp()
+            if clip_img:
+                self._attach_image_path(clip_img)
+                return True
+
+        lines = pasted.splitlines()
+        if len(lines) >= 4 or (len(lines) >= 3 and len(pasted) > 80) or len(pasted) > 500:
+            self._handle_multiline_paste(pasted)
+            return True
+        return False
 
     def render_line(self, y: int):
         strip = super().render_line(y)
@@ -121,7 +241,7 @@ class AutoExpandingInput(TextArea):
         from rich.style import Style
         from textual.strip import Strip
 
-        badge_pattern = re.compile(r"(\[pasted \d+ lines(?: #\d+)?\]|\[image \d+\])")
+        badge_pattern = re.compile(r"(\[pasted \d+ lines?(?: #\d+)?\]|\[file: [^\]]+\]|\[image \d+\])")
         mention_pattern = re.compile(r"(@[a-zA-Z0-9_\-\./\\]+)")
         badge_style = Style(color="#79c0ff", bgcolor="#1f3a5f", bold=True)
         image_badge_style = badge_style
@@ -136,7 +256,7 @@ class AutoExpandingInput(TextArea):
                 new_segments.append(seg)
                 continue
 
-            if "[pasted " in text or "[image " in text:
+            if "[pasted " in text or "[file: " in text or "[image " in text:
                 parts = badge_pattern.split(text)
                 for part in parts:
                     if not part:
@@ -175,27 +295,49 @@ class AutoExpandingInput(TextArea):
             return Strip(new_segments, strip.cell_length)
         return strip
 
-    def on_paste(self, event: events.Paste) -> None:
-        pasted = event.text or ""
-        from ...core.images import grab_clipboard_image_to_temp, is_image_file_path
-        img_path = is_image_file_path(pasted)
-        if img_path:
-            event.prevent_default()
-            event.stop()
-            self._attach_image_path(img_path)
+    def _flush_paste_chunks(self) -> None:
+        self._paste_coalesce_timer = None
+        buf = list(getattr(self, "_paste_coalesce_buf", []) or [])
+        self._paste_coalesce_buf = []
+        if not buf:
             return
-        if not pasted.strip():
-            clip_img = grab_clipboard_image_to_temp()
-            if clip_img:
-                event.prevent_default()
-                event.stop()
-                self._attach_image_path(clip_img)
-                return
-        lines = pasted.splitlines()
-        if len(lines) >= 4 or (len(lines) >= 3 and len(pasted) > 80):
-            event.prevent_default()
-            event.stop()
-            self._handle_multiline_paste(pasted)
+        now = time.monotonic()
+        combined = "".join(buf)
+        norm_combined = combined.replace("\r\n", "\n").replace("\r", "\n")
+        last_ts, last_clip = getattr(self, "_last_clip_paste", (0.0, ""))
+        if last_clip and (now - float(last_ts or 0.0)) < 0.5 and norm_combined and norm_combined in last_clip:
+            return
+        files, clip = self._read_os_clipboard()
+        norm_clip = (clip or "").replace("\r\n", "\n").replace("\r", "\n")
+        if norm_clip and len(norm_clip) > len(norm_combined) and (
+            not norm_combined.strip() or norm_clip.startswith(norm_combined[:40])
+        ):
+            combined = clip
+            self._last_clip_paste = (now, norm_clip)
+        if not self._handle_pasted_payload(combined, files=files):
+            self.insert(combined)
+            self._update_auto_height()
+
+    def enqueue_paste(self, text: str) -> None:
+        """Coalesce rapid Paste events (e.g. Windows Terminal >5 KiB 'Paste anyway' chunks)."""
+        if not hasattr(self, "_paste_coalesce_buf"):
+            self._paste_coalesce_buf = []
+        self._paste_coalesce_buf.append(str(text or ""))
+        timer = getattr(self, "_paste_coalesce_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        try:
+            self._paste_coalesce_timer = self.set_timer(0.10, self._flush_paste_chunks)
+        except Exception:
+            self._flush_paste_chunks()
+
+    def on_paste(self, event: events.Paste) -> None:
+        event.prevent_default()
+        event.stop()
+        self.enqueue_paste(event.text or "")
 
     def action_copy(self) -> None:
         sel = self.selected_text
@@ -263,7 +405,62 @@ class AutoExpandingInput(TextArea):
         self.insert("\n")
         self._update_auto_height()
 
+    def _detect_paste_burst(self, event: events.Key) -> bool:
+        """Catch Windows Terminal 'Paste anyway' Console-API key floods and replace with one chip."""
+        now = time.monotonic()
+        suppress_until = float(getattr(self, "_burst_suppress_until", 0.0) or 0.0)
+        burst_start = float(getattr(self, "_burst_start", 0.0) or 0.0)
+        if now < suppress_until and (now - burst_start) < 1.5:
+            self._burst_suppress_until = min(burst_start + 1.5, now + 0.08)
+            event.prevent_default()
+            event.stop()
+            return True
+
+        key_name = (event.key or "").lower()
+        ch = getattr(event, "character", None)
+        is_char = bool(ch and len(ch) == 1 and (ch.isprintable() or ch in ("\r", "\n", "\t")))
+        if not is_char and key_name not in ("enter", "return", "tab", "space"):
+            self._burst_times = []
+            return False
+
+        times = list(getattr(self, "_burst_times", []) or [])
+        if times and (now - times[-1]) > 0.02:
+            times = []
+        times.append(now)
+        self._burst_times = times[-8:]
+
+        is_burst_newline = (key_name in ("enter", "return") or ch in ("\r", "\n")) and len(times) >= 2
+        if len(times) >= 5 and (times[-1] - times[0]) <= 0.06:
+            files, clip = self._read_os_clipboard()
+            if clip or files:
+                # Remove the 4 characters already typed into TextArea before the 5th triggered the burst.
+                try:
+                    row, col = self.cursor_location
+                    if col >= 4:
+                        self.delete((row, col - 4), (row, col))
+                except Exception:
+                    pass
+                self._burst_start = now
+                self._burst_suppress_until = now + 0.18
+                self._burst_times = []
+                if not self._handle_pasted_payload(clip, files=files):
+                    if clip:
+                        self.insert(clip)
+                        self._update_auto_height()
+                event.prevent_default()
+                event.stop()
+                return True
+        if is_burst_newline:
+            # Never submit a partial Console-API paste burst on an embedded newline.
+            self.insert("\n")
+            event.prevent_default()
+            event.stop()
+            return True
+        return False
+
     def on_key(self, event: events.Key) -> None:
+        if self._detect_paste_burst(event):
+            return
         app = getattr(self, "app", None)
         hints_active = (
             app is not None
@@ -413,18 +610,18 @@ class AutoExpandingInput(TextArea):
                 app.action_handle_interrupt()
             return
 
-        if key_name == "ctrl+v":
-            try:
-                import pyperclip
-                clip = pyperclip.paste() or ""
-                lines = clip.splitlines()
-                if len(lines) >= 4 or (len(lines) >= 3 and len(clip) > 80):
-                    event.prevent_default()
-                    event.stop()
-                    self._handle_multiline_paste(clip)
-                    return
-            except Exception:
-                pass
+        if key_name in ("ctrl+v", "alt+v"):
+            files, clip = self._read_os_clipboard()
+            if self._handle_pasted_payload(clip, files=files):
+                event.prevent_default()
+                event.stop()
+                return
+            if key_name == "alt+v" and clip:
+                event.prevent_default()
+                event.stop()
+                self.insert(clip)
+                self._update_auto_height()
+                return
 
         if key_name in ("left", "right") and app is not None:
             hovered_tool = None

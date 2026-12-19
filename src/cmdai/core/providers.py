@@ -1616,7 +1616,8 @@ def _stream_anthropic_messages(
     )
 
     try:
-        resp = _post_stream_with_retry(url, headers, payload, (15.0, 300.0), is_aborted=is_aborted)
+        req_timeout = params.get("stream_timeout") or (15.0, 300.0)
+        resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
         if resp is None:
             return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
 
@@ -1633,7 +1634,8 @@ def _stream_anthropic_messages(
                     on_notice("Vision unavailable on this model/provider — the image was dropped and the request retried without it.")
                 except Exception:
                     pass
-            resp = _post_stream_with_retry(url, headers, payload, (15.0, 300.0), is_aborted=is_aborted)
+            req_timeout = params.get("stream_timeout") or (15.0, 300.0)
+            resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
             if resp is None:
                 return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
 
@@ -1656,7 +1658,8 @@ def _stream_anthropic_messages(
                 )["messages"]
                 changed = True
             if changed:
-                resp = _post_stream_with_retry(url, headers, payload, (15.0, 300.0), is_aborted=is_aborted)
+                req_timeout = params.get("stream_timeout") or (15.0, 300.0)
+                resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
                 if resp is None:
                     return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
 
@@ -2033,7 +2036,7 @@ def stream_chat_completion(
             ("http://127.0.0.1", "http://localhost", "http://192.168.", "http://10.", "http://172.")
         )
         apply_prompt_cache_hints(provider_id, base_url, payload, is_local_http=is_local_http)
-        req_timeout = (10.0, 600.0) if is_local_http else (15.0, 300.0)
+        req_timeout = params.get("stream_timeout") or ((10.0, 600.0) if is_local_http else (15.0, 300.0))
         resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
         if resp is None:
             return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
