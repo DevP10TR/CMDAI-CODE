@@ -24,6 +24,7 @@ class UIUpdateBus:
     """Thread-safe coalescing queue drained on the Textual main loop."""
 
     FRAME_BUDGET_SEC = 0.035
+    MAX_ORDERED_WHILE_PAUSED = 500
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -32,6 +33,16 @@ class UIUpdateBus:
         self._scroll_fn: Optional[Callable[[], None]] = None
         self._last_frame_sec: float = 0.0
         self._backoff_ticks: int = 0
+        self._paused: bool = False
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause/resume draining (e.g. during Idle Sleep Mode)."""
+        with self._lock:
+            self._paused = bool(paused)
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
 
     def post(
         self,
@@ -46,6 +57,9 @@ class UIUpdateBus:
                 self._coalesced[coalesce_key] = fn
             else:
                 self._ordered.append(_PendingOp(fn=fn))
+                if self._paused and len(self._ordered) > self.MAX_ORDERED_WHILE_PAUSED:
+                    overflow = len(self._ordered) - self.MAX_ORDERED_WHILE_PAUSED
+                    del self._ordered[:overflow]
             if scroll_fn is not None:
                 self._scroll_fn = scroll_fn
 
@@ -67,6 +81,8 @@ class UIUpdateBus:
         Returns the number of callbacks executed.
         """
         with self._lock:
+            if self._paused:
+                return 0
             if self._backoff_ticks > 0:
                 self._backoff_ticks -= 1
                 return 0

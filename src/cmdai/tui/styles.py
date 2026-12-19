@@ -847,6 +847,10 @@ ModalScreen {
     color: #e6edf3;
 }
 
+IdleSleepModal {
+    background: #000000;
+}
+
 #modal-dialog {
     width: 76;
     max-width: 95%;

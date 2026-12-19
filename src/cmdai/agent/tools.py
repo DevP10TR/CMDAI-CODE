@@ -642,6 +642,7 @@ def tool_command(
             cmd,
             shell=True,
             cwd=active_cwd,
+            stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             creationflags=creation_flags,

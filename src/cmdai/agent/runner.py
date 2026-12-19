@@ -2374,9 +2374,12 @@ class AgentRunner:
             wt_path = str(t_ctx.get("worktree_path") or "")
             wt_name = str(t_ctx.get("worktree_name") or "")
             try:
+                _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                 st = subprocess.run(
                     ["git", "-C", wt_path, "status", "--porcelain"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=15,
+                    creationflags=_flags,
                 )
                 clean = st.returncode == 0 and not (st.stdout or "").strip()
                 if clean:
@@ -2384,11 +2387,15 @@ class AgentRunner:
                     # tree. A commit must keep the branch for review.
                     base_rev = subprocess.run(
                         ["git", "-C", self.workdir, "rev-parse", "HEAD"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=10,
+                        creationflags=_flags,
                     ).stdout.strip()
                     wt_rev = subprocess.run(
                         ["git", "-C", wt_path, "rev-parse", "HEAD"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=10,
+                        creationflags=_flags,
                     ).stdout.strip()
                     clean = bool(base_rev and wt_rev and base_rev == wt_rev)
             except Exception:

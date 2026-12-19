@@ -67,6 +67,62 @@ _BROWSER_SUBAGENT_SYS = (
 )
 
 
+def _coerce_dsml_value(raw_val: str, is_string: bool) -> Any:
+    if is_string:
+        return raw_val
+    v = raw_val.strip()
+    low = v.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "null" or low == "none":
+        return None
+    try:
+        return int(v)
+    except ValueError:
+        pass
+    try:
+        return float(v)
+    except ValueError:
+        pass
+    try:
+        return json.loads(v)
+    except Exception:
+        return v
+
+
+def _extract_dsml_action(raw: str) -> Optional[Dict[str, Any]]:
+    """Parse DeepSeek DSML tool-call XML blocks (both fullwidth `｜` and spaced ASCII `|`)."""
+    txt = raw or ""
+    if "DSML" not in txt:
+        return None
+    inv_m = re.search(
+        r"<\s*(?:\||\uff5c)\s*DSML\s*(?:\||\uff5c)\s*invoke\s+name\s*=\s*[\"']([^\"']+)[\"']\s*>(.*?)</\s*(?:\||\uff5c)\s*DSML\s*(?:\||\uff5c)\s*invoke\s*>",
+        txt,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not inv_m:
+        return None
+    action = inv_m.group(1).strip().lower()
+    body = inv_m.group(2)
+    result: Dict[str, Any] = {"action": action}
+    param_re = re.compile(
+        r"<\s*(?:\||\uff5c)\s*DSML\s*(?:\||\uff5c)\s*parameter\s+([^>]*)>(.*?)</\s*(?:\||\uff5c)\s*DSML\s*(?:\||\uff5c)\s*parameter\s*>",
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    for pm in param_re.finditer(body):
+        attrs, val = pm.group(1), pm.group(2)
+        name_m = re.search(r"name\s*=\s*[\"']([^\"']+)[\"']", attrs, flags=re.IGNORECASE)
+        if not name_m:
+            continue
+        pname = name_m.group(1).strip()
+        str_m = re.search(r"string\s*=\s*[\"']([^\"']+)[\"']", attrs, flags=re.IGNORECASE)
+        is_str = (str_m.group(1).strip().lower() != "false") if str_m else True
+        result[pname] = _coerce_dsml_value(val, is_str)
+    return result
+
+
 def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
     txt = (raw or "").strip()
     if not txt:
@@ -87,7 +143,7 @@ def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
                 return obj
         except Exception:
             pass
-    return None
+    return _extract_dsml_action(txt)
 
 
 def _build_vision_user_msg(text_body: str, jpeg_bytes: bytes, allow_vision: bool) -> Dict[str, Any]:

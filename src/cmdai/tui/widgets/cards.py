@@ -1660,6 +1660,24 @@ class AssistantTurnCard(Vertical):
         except Exception:
             pass
 
+    def clear_waiting_footer(self) -> None:
+        """Stop waiting-for-subagents footer when a new user turn begins."""
+        self._deferred_finish = None
+        self._waiting_subagents_count = 0
+        t = getattr(self, "_waiting_spin_timer", None)
+        if t is not None:
+            try:
+                t.stop()
+            except Exception:
+                pass
+            self._waiting_spin_timer = None
+        try:
+            if hasattr(self, "footer_widget") and self.footer_widget is not None:
+                self.footer_widget.update("")
+                self.footer_widget.styles.display = "none"
+        except Exception:
+            pass
+
     def _update_waiting_subagents_footer(self, active_count: int) -> None:
         """Render the waiting-for-subagents footer with the live active count and Thinking spinner."""
         self._waiting_subagents_count = active_count
@@ -2249,17 +2267,36 @@ class ToolBlock(Vertical):
                 # When multiple subagents are running in a batch, show the
                 # `[Ctrl+B] send to background` hint only under the last one.
                 try:
+                    running_subs = []
                     card = next((a for a in getattr(self, "ancestors", []) if isinstance(a, AssistantTurnCard)), None)
                     if card is not None:
-                        running_subs = [
-                            b for b in (getattr(card, "tool_blocks", None) or [])
-                            if getattr(b, "tool_running", False)
-                            and not getattr(b, "is_backgrounded", False)
-                            and (bool(getattr(b, "subagent_role", "")) or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
-                        ]
-                        if len(running_subs) > 1 and running_subs[-1] is not self:
-                            can_bg = False
-                    elif getattr(self, "subagent_total", 0) > 1 and getattr(self, "subagent_index", 0) < getattr(self, "subagent_total", 0):
+                        try:
+                            running_subs = [
+                                b for b in card.query(ToolBlock)
+                                if getattr(b, "tool_running", False)
+                                and not getattr(b, "is_backgrounded", False)
+                                and (bool(getattr(b, "subagent_role", "")) or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+                            ]
+                        except Exception:
+                            running_subs = [
+                                b for b in (getattr(card, "tool_blocks", None) or [])
+                                if getattr(b, "tool_running", False)
+                                and not getattr(b, "is_backgrounded", False)
+                                and (bool(getattr(b, "subagent_role", "")) or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+                            ]
+                    elif getattr(self, "app", None) is not None:
+                        try:
+                            running_subs = [
+                                b for b in self.app.query(ToolBlock)
+                                if getattr(b, "tool_running", False)
+                                and not getattr(b, "is_backgrounded", False)
+                                and (bool(getattr(b, "subagent_role", "")) or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+                            ]
+                        except Exception:
+                            running_subs = []
+                    if len(running_subs) > 1 and running_subs[-1] is not self:
+                        can_bg = False
+                    elif not running_subs and getattr(self, "subagent_total", 0) > 1 and getattr(self, "subagent_index", 0) < getattr(self, "subagent_total", 0):
                         can_bg = False
                 except Exception:
                     pass

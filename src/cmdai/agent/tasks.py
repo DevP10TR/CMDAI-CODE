@@ -132,6 +132,7 @@ class BackgroundTaskManager:
             cmd,
             shell=True,
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             creationflags=creation_flags,

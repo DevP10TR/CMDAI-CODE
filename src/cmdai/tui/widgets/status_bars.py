@@ -598,6 +598,25 @@ class BottomStatusBar(Horizontal):
         width: 1fr;
         height: 1;
     }
+    #bottom-bg-indicator {
+        width: auto;
+        height: 1;
+        color: #8b949e;
+    }
+    #bottom-bg-indicator:hover {
+        color: #e6edf3;
+    }
+    #bottom-bg-indicator.hidden {
+        display: none;
+    }
+    #bottom-bg-sep {
+        width: auto;
+        height: 1;
+        color: #484f58;
+    }
+    #bottom-bg-sep.hidden {
+        display: none;
+    }
     #bottom-token-counter {
         width: auto;
         height: 1;
@@ -627,6 +646,7 @@ class BottomStatusBar(Horizontal):
         self.fmt_mode: str = "short"
         self.session_in: int = 0
         self.session_out: int = 0
+        self._bg_count: int = 0
         self._displayed_str: str = ""
         self._target_str: str = ""
         self._last_color: str = ""
@@ -635,6 +655,8 @@ class BottomStatusBar(Horizontal):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="bottom-status-spacer")
+        yield Static("", id="bottom-bg-indicator", classes="hidden")
+        yield Static("  ·  ", id="bottom-bg-sep", classes="hidden")
         yield Static("", id="bottom-token-counter")
         yield Static("  ·  ", id="bottom-status-sep")
         yield Static(self._format_workdir(self.workdir), id="bottom-workdir")
@@ -644,6 +666,7 @@ class BottomStatusBar(Horizontal):
             self._target_str = self._build_target_str()
             self._displayed_str = self._target_str
         self._render_counter()
+        self._render_bg_indicator()
 
     @staticmethod
     def _format_workdir(workdir: str) -> Text:
@@ -789,6 +812,37 @@ class BottomStatusBar(Horizontal):
             self.query_one("#bottom-token-counter", Static).update(Text(txt, style=color))
         except Exception:
             pass
+
+    def set_bg_count(self, count: int) -> None:
+        n = max(0, int(count or 0))
+        if n == self._bg_count:
+            return
+        self._bg_count = n
+        self._render_bg_indicator()
+
+    def _render_bg_indicator(self) -> None:
+        try:
+            ind = self.query_one("#bottom-bg-indicator", Static)
+            sep = self.query_one("#bottom-bg-sep", Static)
+            if self._bg_count > 0:
+                t = Text()
+                t.append(f"&bg {self._bg_count}", style="#8b949e")
+                ind.update(t)
+                ind.remove_class("hidden")
+                sep.remove_class("hidden")
+            else:
+                ind.update("")
+                ind.add_class("hidden")
+                sep.add_class("hidden")
+        except Exception:
+            pass
+
+    @on(events.Click, "#bottom-bg-indicator")
+    def _on_bg_indicator_click(self, event: events.Click) -> None:
+        event.stop()
+        app = getattr(self, "app", None)
+        if app and hasattr(app, "action_open_background_tasks"):
+            app.action_open_background_tasks()
 
     @on(events.Click, "#bottom-token-counter")
     def _on_counter_click(self, event: events.Click) -> None:

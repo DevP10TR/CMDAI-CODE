@@ -253,6 +253,7 @@ class CommandsMixin:
             "/browser": self._cmd_browser,
             "/params": self._cmd_params,
             "/settings": self._cmd_settings,
+            "/sleep": self._cmd_sleep,
             "/summarizing": self._cmd_summarize,
             "/summarize": self._cmd_summarize,
             "/ctx": self._cmd_context,
@@ -1221,6 +1222,10 @@ class CommandsMixin:
         self.settings.save_config()
         self._feedback(f"[b #58a6ff]•[/] {key}: {old} → {val}")
 
+
+    def _cmd_sleep(self, arg: str = "") -> None:
+        if hasattr(self, "_enter_idle_sleep"):
+            self._enter_idle_sleep(manual=True)
 
     def _cmd_settings(self, arg: str = "") -> None:
         prev_loader = str(self.settings.config.get("active_loader", "cpu") or "cpu").strip().lower()
