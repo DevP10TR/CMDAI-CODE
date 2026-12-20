@@ -628,63 +628,86 @@ def tool_command(
     if background:
         return BackgroundTaskManager.get_instance().spawn(cmd, active_cwd, session_id=s_id)
 
+    from .tasks import BackgroundTaskManager, _decode_log_bytes
+
     temp_dir = tempfile.gettempdir()
     import uuid as _uuid
     log_path = os.path.join(temp_dir, f"cmdai_fg_{_uuid.uuid4().hex[:8]}.log")
-    log_file = open(log_path, "w+", encoding="utf-8", errors="replace")
+    log_file = open(log_path, "w+b")
 
     creation_flags = 0
     if os.name == "nt":
         creation_flags = 0x08000000
 
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["NO_COLOR"] = "1"
+
+    mgr = BackgroundTaskManager.get_instance()
+    mgr.register_foreground(cmd, log_path, cwd=active_cwd)
+    keep_log_file = False
+
     try:
-        proc = subprocess.Popen(
-            cmd,
-            shell=True,
-            cwd=active_cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            creationflags=creation_flags,
-        )
-    except Exception as e:
-        log_file.close()
-        return {"success": False, "cmd": cmd, "error": str(e)}
-
-    start = time.time()
-    while proc.poll() is None:
-        if detach_check and detach_check():
-            adopted = BackgroundTaskManager.get_instance().adopt(cmd, proc, log_path, session_id=s_id)
-            try:
-                log_file.close()
-            except Exception:
-                pass
-            return {
-                "success": True,
-                "background": True,
-                "task_id": adopted["task_id"],
-                "pid": proc.pid,
-                "cmd": cmd,
-                "message": f"Command moved to background as {adopted['task_id']}.",
-            }
-        if time.time() - start > timeout:
-            try:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    proc.kill()
-            except Exception:
-                pass
-            log_file.seek(0)
-            out = log_file.read()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                cwd=active_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=creation_flags,
+            )
+        except Exception as e:
             log_file.close()
-            return {"success": False, "cmd": cmd, "error": f"Command timed out after {timeout}s", "stdout": out}
-        time.sleep(0.1)
+            return {"success": False, "cmd": cmd, "error": str(e)}
 
-    log_file.seek(0)
-    out = log_file.read()
-    log_file.close()
+        start = time.time()
+        while proc.poll() is None:
+            if detach_check and detach_check():
+                adopted = mgr.adopt(cmd, proc, log_path, session_id=s_id, cwd=active_cwd)
+                keep_log_file = True
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+                return {
+                    "success": True,
+                    "background": True,
+                    "task_id": adopted["task_id"],
+                    "pid": proc.pid,
+                    "cmd": cmd,
+                    "message": f"Command moved to background as {adopted['task_id']}.",
+                }
+            if time.time() - start > timeout:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        proc.kill()
+                except Exception:
+                    pass
+                log_file.flush()
+                log_file.seek(0)
+                out = _decode_log_bytes(log_file.read())
+                log_file.close()
+                return {"success": False, "cmd": cmd, "error": f"Command timed out after {timeout}s", "stdout": out}
+            time.sleep(0.1)
+
+        log_file.flush()
+        log_file.seek(0)
+        out = _decode_log_bytes(log_file.read())
+        log_file.close()
+    finally:
+        mgr.unregister_foreground(log_path)
+        if not keep_log_file:
+            try:
+                if os.path.exists(log_path):
+                    os.remove(log_path)
+            except Exception:
+                pass
 
     if proc.returncode == 0:
         for sub_cmd in re.split(r"&&|;", cmd):
