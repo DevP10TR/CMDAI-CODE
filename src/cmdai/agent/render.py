@@ -343,10 +343,40 @@ def render_edit_diff_side_by_side(diff_entries: List[tuple], target_file: str = 
 
 
 
-def render_command_output(stdout: str, stderr: str, cmd: str = "") -> Text:
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def _clean_command_stream(text: str) -> str:
+    """Strip ANSI/OSC escapes and collapse carriage-return progress overwrites."""
+    if not text:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n")
+    out_lines: List[str] = []
+    for raw_line in cleaned.split("\n"):
+        if "\r" in raw_line:
+            parts = [p for p in raw_line.split("\r") if p]
+            out_lines.append(parts[-1] if parts else "")
+        else:
+            out_lines.append(raw_line)
+    return "\n".join(out_lines)
+
+
+def render_command_output(
+    stdout: str,
+    stderr: str,
+    cmd: str = "",
+    returncode: Optional[int] = None,
+    error: str = "",
+    message: str = "",
+    running: bool = False,
+    task_id: str = "",
+) -> Text:
     output = Text()
-    out_s = (stdout or "").strip()
-    err_s = (stderr or "").strip()
+    out_s = _clean_command_stream(stdout or "").strip()
+    err_s = _clean_command_stream(stderr or "").strip()
 
     # If stdout merely echos the command line invocation itself, strip that echo
     if cmd and cmd.strip():
@@ -364,13 +394,39 @@ def render_command_output(stdout: str, stderr: str, cmd: str = "") -> Text:
 
     lines = combined.splitlines() if combined else []
     if lines:
-        for line in lines[:50]:
-            clean_l = str(line).replace("\t", "    ")
-            output.append(f"  {clean_l}\n", style="#e6edf3")
         if len(lines) > 50:
-            output.append(f"  ... [{len(lines) - 50} lines truncated]\n", style="dim #8b949e")
+            head = lines[:15]
+            tail = lines[-35:]
+            omitted = len(lines) - 50
+            for line in head:
+                clean_l = str(line).replace("\t", "    ")
+                output.append(f"  {clean_l}\n", style="#e6edf3")
+            output.append(f"  ... [{omitted} lines omitted] ...\n", style="dim #8b949e")
+            for line in tail:
+                clean_l = str(line).replace("\t", "    ")
+                output.append(f"  {clean_l}\n", style="#e6edf3")
+        else:
+            for line in lines:
+                clean_l = str(line).replace("\t", "    ")
+                output.append(f"  {clean_l}\n", style="#e6edf3")
+        if returncode is not None and returncode != 0:
+            output.append(f"  exit code {returncode}\n", style="#f85149")
     else:
-        output.append("  (No output)\n", style="dim #8b949e")
+        if error:
+            output.append(f"  {error}\n", style="#f85149")
+        elif running:
+            if task_id:
+                output.append(f"  Running in background ({task_id} · waiting for output…)\n", style="dim #8b949e")
+            else:
+                output.append("  Running… (waiting for output)\n", style="dim #8b949e")
+        elif message:
+            output.append(f"  {message}\n", style="dim #8b949e")
+        elif returncode is not None and returncode != 0:
+            output.append(f"  exited with code {returncode} (no output)\n", style="#f85149")
+        elif returncode == 0:
+            output.append("  (no output · exit 0)\n", style="dim #8b949e")
+        else:
+            output.append("  (No output)\n", style="dim #8b949e")
     return output
 
 

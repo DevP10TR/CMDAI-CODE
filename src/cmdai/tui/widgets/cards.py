@@ -2329,6 +2329,13 @@ class ToolBlock(Vertical):
                     self.bg_hint_widget.styles.display = "none"
 
             self.update_header()
+            if self.is_expanded and (self.tool_name or "").lower() in (
+                "command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"
+            ):
+                now_t = time.monotonic()
+                if now_t - float(getattr(self, "_last_live_cmd_poll", 0.0) or 0.0) >= 0.75:
+                    self._last_live_cmd_poll = now_t
+                    self._refresh_live_command_output()
         is_sum = (self.tool_name or "").lower() in ("summarizing", "summarize", "compact", "context_compact")
         interval = 0.10 if is_sum else SPINNER_INTERVAL
         self._spinner_timer = self.set_interval(interval, _tick)
@@ -2372,6 +2379,35 @@ class ToolBlock(Vertical):
         except Exception:
             pass
 
+    def _refresh_live_command_output(self) -> None:
+        """Fetch live logs for a running or backgrounded command when expanded."""
+        if not getattr(self, "is_expanded", False):
+            return
+        tl = (getattr(self, "tool_name", "") or "").lower().strip()
+        if tl not in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"):
+            return
+        if not (getattr(self, "tool_running", False) or getattr(self, "is_backgrounded", False)):
+            return
+        try:
+            from ...agent.tasks import BackgroundTaskManager
+            mgr = BackgroundTaskManager.get_instance()
+            bg_id = str(getattr(self, "bg_task_id", "") or "")
+            out, src = mgr.read_live_output(task_id=bg_id, cmd=str(self.target or ""), max_lines=50)
+            sig = (out, bg_id, src)
+            if sig == getattr(self, "_last_live_cmd_sig", None):
+                return
+            self._last_live_cmd_sig = sig
+            rendered = render_command_output(
+                out,
+                "",
+                cmd=str(self.target or ""),
+                running=True,
+                task_id=bg_id or (src if src.startswith("task_") else ""),
+            )
+            self._safe_update_details(rendered)
+        except Exception:
+            pass
+
     def mark_backgrounded(self, task_id: str = "") -> None:
         """Mark this tool/subagent block as running in background."""
         self.is_backgrounded = True
@@ -2385,6 +2421,8 @@ class ToolBlock(Vertical):
         if self._spinner_timer is None:
             self._start_spinner()
         self.update_header()
+        if getattr(self, "is_expanded", False):
+            self._refresh_live_command_output()
 
     def update_header(self) -> None:
         is_sum = (self.tool_name or "").lower() in ("summarizing", "summarize", "compact", "context_compact")
@@ -2853,7 +2891,16 @@ class ToolBlock(Vertical):
         elif self.tool_name.lower() in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"):
             stdout = result.get("stdout") or result.get("output") or result.get("result") or result.get("content") or ""
             stderr = result.get("stderr") or ""
-            self._safe_update_details(render_command_output(str(stdout), str(stderr), cmd=self.target))
+            self._safe_update_details(
+                render_command_output(
+                    str(stdout),
+                    str(stderr),
+                    cmd=self.target,
+                    returncode=result.get("returncode"),
+                    error=str(result.get("error") or ""),
+                    message=str(result.get("message") or ""),
+                )
+            )
         elif self.tool_name == "read" and "content" in result:
             lines = str(result["content"]).splitlines()
             if "(" not in self.target:
@@ -3275,6 +3322,8 @@ class ToolBlock(Vertical):
         ):
             expanded = True
         self.is_expanded = expanded
+        if expanded:
+            self._refresh_live_command_output()
         if expanded and getattr(self, "_lazy_code_payload", None):
             self._hydrate_lazy_code()
         if not expanded:

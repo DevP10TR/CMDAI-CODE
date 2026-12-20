@@ -2617,6 +2617,8 @@ class AgentRunner:
                     lines.append(f"Stdout:\n{res['stdout']}")
                 if res.get("stderr"):
                     lines.append(f"Stderr:\n{res['stderr']}")
+                if not res.get("stdout") and not res.get("stderr"):
+                    lines.append("(no output)")
         elif name == "browser":
             if res.get("summary"):
                 lines.append(f"Browser Agent Report ({res.get('steps_count', 0)} steps on {res.get('url', '')}):")
