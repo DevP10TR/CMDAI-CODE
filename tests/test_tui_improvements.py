@@ -582,3 +582,37 @@ def test_server_and_finish_tools_never_drop_from_turn_card():
             assert card.tool_blocks[1].tool_running is False
 
     asyncio.run(_run())
+
+
+def test_voice_modal_shows_installing_indicator_next_to_downloading_model():
+    from textual.widgets import OptionList
+    from cmdai.tui.modals.voice_model import VoiceModelModal
+
+    class _VoiceHostApp(App):
+        def compose(self) -> ComposeResult:
+            return []
+
+    async def _run() -> None:
+        app = _VoiceHostApp()
+        async with app.run_test(size=(100, 30)) as pilot:
+            modal = VoiceModelModal(initial_tab="models")
+            app.push_screen(modal)
+            await pilot.pause()
+
+            modal._installing = True
+            modal._installing_model = "large-v3-turbo"
+            modal.rebuild()
+            await pilot.pause()
+
+            ol = modal.query_one("#modal-list", OptionList)
+            opt = ol.get_option("voice_local_large-v3-turbo")
+            assert "installing..." in str(opt.prompt)
+
+            modal._installing = False
+            modal._installing_model = None
+            modal.rebuild()
+            await pilot.pause()
+            opt_after = ol.get_option("voice_local_large-v3-turbo")
+            assert "installing..." not in str(opt_after.prompt)
+
+    asyncio.run(_run())

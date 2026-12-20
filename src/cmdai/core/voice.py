@@ -191,11 +191,98 @@ def is_local_whisper_installed(model_id: str) -> bool:
     return False
 
 
+def get_voice_config() -> Dict[str, Any]:
+    """Return the voice configuration dictionary from settings."""
+    from .settings import get_settings
+    settings = get_settings()
+    vcfg = settings.config.get("voice", {})
+    return vcfg if isinstance(vcfg, dict) else {}
+
+
+def get_custom_voice_providers() -> Dict[str, Dict[str, Any]]:
+    """Return user-defined custom voice providers from config['voice']['custom_providers']."""
+    vcfg = get_voice_config()
+    raw = vcfg.get("custom_providers", {})
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for pid, pinfo in raw.items():
+        key = str(pid or "").strip().lower()
+        if not key or not isinstance(pinfo, dict):
+            continue
+        out[key] = pinfo
+    return out
+
+
+def get_custom_voice_models() -> List[Dict[str, str]]:
+    """Return user-defined custom voice models from config['voice']['custom_models']."""
+    vcfg = get_voice_config()
+    raw = vcfg.get("custom_models", [])
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        prov = str(item.get("provider") or "").strip().lower()
+        mid = str(item.get("id") or "").strip()
+        if not prov or not mid:
+            continue
+        name = str(item.get("name") or mid).strip()
+        note = str(item.get("note") or "custom").strip()
+        out.append({"provider": prov, "id": mid, "name": name, "note": note, "custom": "1"})
+    return out
+
+
+def get_all_voice_models() -> List[Dict[str, str]]:
+    """Return built-in voice models combined with user-defined custom voice models."""
+    seen = set()
+    result: List[Dict[str, str]] = []
+    for entry in VOICE_MODEL_CATALOG:
+        k = (entry["provider"].lower(), entry["id"])
+        if k not in seen:
+            seen.add(k)
+            result.append(dict(entry))
+    for entry in get_custom_voice_models():
+        k = (entry["provider"].lower(), entry["id"])
+        if k not in seen:
+            seen.add(k)
+            result.append(entry)
+    return result
+
+
+def get_effective_voice_mode(provider: Optional[str] = None) -> str:
+    """Return effective voice capture mode: 'live' or 'record'.
+
+    When voice.mode is 'auto' (default), local models use 'live' dictation
+    and API providers use 'record' (record first, then single transcription).
+    """
+    vcfg = get_voice_config()
+    mode = str(vcfg.get("mode", "auto") or "auto").strip().lower()
+    if mode in ("record", "recording"):
+        return "record"
+    if mode == "live":
+        return "live"
+    prov = str(provider or vcfg.get("provider", "local") or "local").strip().lower()
+    return "live" if prov == "local" else "record"
+
+
+def get_voice_provider_endpoint(provider: str) -> str:
+    """Resolve the audio transcription endpoint URL for a built-in or custom provider."""
+    prov = str(provider or "").strip().lower()
+    if prov in _API_AUDIO_ENDPOINTS:
+        return _API_AUDIO_ENDPOINTS[prov]
+    custom = get_custom_voice_providers().get(prov)
+    if custom:
+        return str(custom.get("endpoint") or "").strip()
+    return ""
+
+
 def is_voice_model_ready() -> tuple[bool, str]:
     """Check whether the currently configured voice model is installed / has an API key."""
     from .settings import get_settings
     settings = get_settings()
-    vcfg = settings.config.get("voice", {}) if isinstance(settings.config.get("voice"), dict) else {}
+    vcfg = get_voice_config()
     prov = str(vcfg.get("provider", "local") or "local").strip().lower()
     mod = str(vcfg.get("model", "small") or "small").strip()
 
@@ -203,6 +290,13 @@ def is_voice_model_ready() -> tuple[bool, str]:
         if is_local_whisper_installed(mod):
             return True, ""
         return False, f"Voice model '{mod}' is not installed yet — select and install a model in /voicemodel."
+
+    custom_provs = get_custom_voice_providers()
+    if prov in custom_provs:
+        endpoint = str(custom_provs[prov].get("endpoint") or "").strip()
+        if not endpoint:
+            return False, f"Custom voice provider '{prov}' has no endpoint configured — check /voicemodel."
+        return True, ""
 
     if settings.get_api_key(prov):
         return True, ""
@@ -270,16 +364,24 @@ def transcribe_audio(
         parts = [str(seg.text or "").strip() for seg in segments]
         return " ".join(p for p in parts if p).strip()
 
-    endpoint = _API_AUDIO_ENDPOINTS.get(prov)
+    endpoint = get_voice_provider_endpoint(prov)
     if not endpoint:
         raise RuntimeError(f"Unsupported voice provider: {prov}")
 
-    api_key = settings.get_api_key(prov)
-    if not api_key:
-        raise RuntimeError(f"Missing API key for '{prov}'. Set it in /voicemodel (Ctrl+D).")
+    custom_provs = get_custom_voice_providers()
+    is_custom = prov in custom_provs
+    api_key = ""
+    if is_custom:
+        api_key = str(custom_provs[prov].get("api_key") or "").strip() or str(settings.get_api_key(prov) or "").strip()
+    else:
+        api_key = str(settings.get_api_key(prov) or "").strip()
+        if not api_key:
+            raise RuntimeError(f"Missing API key for '{prov}'. Set it in /voicemodel (Ctrl+D).")
 
     import requests
-    headers = {"Authorization": f"Bearer {api_key}"}
+    headers: Dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     data: Dict[str, str] = {"model": mod}
     if lang_arg:
         data["language"] = lang_arg

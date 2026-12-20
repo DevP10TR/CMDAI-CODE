@@ -696,6 +696,11 @@ def main():
         print_cli_help()
         return
 
+    if "acp" in words[:2]:
+        from cmdai.acp import ACPServer
+        ACPServer(workdir=os.getcwd()).serve_stdio()
+        return
+
     if "update" in words:
         sys.exit(handle_update())
 

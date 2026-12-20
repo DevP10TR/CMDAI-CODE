@@ -1,4 +1,5 @@
 import datetime
+import html
 import json
 import os
 import re
@@ -22,6 +23,48 @@ from ...core.branding import (
     LOGO_HERO as _LOGO_HERO,
     get_hero_logo as _get_hero_logo,
 )
+
+_TRIVIAL_GREETINGS = {
+    "hej", "hi", "hello", "siema", "cześć", "czesc", "yo", "test", "ok", "hey",
+}
+
+_TITLE_BAD_TOKENS = (
+    "tool", "mock", "<tool", "</tool", "tool_call", "function_call", "tool_response",
+    "error", "failed", "exception", "traceback", "api key", "json",
+    "opencode bridge", "bridge", "http", "503", "502", "500", "401", "429", "403",
+    "limit reached", "usage limit", "quota", "rate limit", "service unavailable",
+    "how can i assist", "how can i help", "jak mogę pomóc", "w czym mogę pomóc",
+    "jak moge pomoc", "hello, how", "cześć, w czym",
+    "we need", "short title", "plain text", "2-5 words", "2 to 5",
+    "same language", "the user", "generate a", "session title",
+    "let's", "output only", "return only",
+)
+
+
+def sanitize_model_session_title(raw_title: str, fallback_prompt: str) -> str:
+    """Clean and validate an LLM-generated session title, falling back safely."""
+    from ...core.sessions import clean_title_from_prompt
+
+    txt = str(raw_title or "")
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.IGNORECASE | re.DOTALL)
+    txt = re.sub(r"</?(?:tool_response|tool_call|function_call|\w+)[^>]*>", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", "", txt)
+
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    title = lines[0] if lines else ""
+    title = re.sub(
+        r"^(?:session\s+title:\s*|title:\s*|#+\s*|nazwa(?:\s+sesji)?:\s*|temat:\s*|tytuł(?:\s+sesji)?:\s*)",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip()
+    title = " ".join(title.strip("\"'`").split())[:50]
+    title = title.strip("\"'`").strip(" .:-_?!")
+
+    low = title.lower()
+    if not title or len(title) < 3 or any(b in low for b in _TITLE_BAD_TOKENS):
+        return clean_title_from_prompt(fallback_prompt)
+    return title
 from ...core.capabilities import (
     ModelCapability,
     clean_model_name,
@@ -272,16 +315,16 @@ class SessionsMixin:
             )
             if tgt_m:
                 raw_tgt = tgt_m.group(1) or tgt_m.group(2) or ""
-                tl_tgt = raw_tgt.replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
+                tl_tgt = html.unescape(raw_tgt.replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\'))
             else:
                 sub_m = re.search(r'<(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|file|path|dest)>([^<>\r\n]+)', tail, flags=re.IGNORECASE)
                 if sub_m:
-                    tl_tgt = sub_m.group(1).strip()
+                    tl_tgt = html.unescape(sub_m.group(1).strip())
                 else:
                     json_tgt_m = re.search(KEY_PAT + r'\s*:\s*(?:\\?["\']([^"\'\r\n}>]+)(?:\\?["\'])?|([^"\'\s,}>]+))', tail, flags=re.IGNORECASE)
                     if json_tgt_m:
                         raw_tgt = json_tgt_m.group(1) or json_tgt_m.group(2) or ""
-                        tl_tgt = raw_tgt.replace('\\\\', '\\').replace('\\"', '"').replace('\\/', '/').strip('"\'\\')
+                        tl_tgt = html.unescape(raw_tgt.replace('\\\\', '\\').replace('\\"', '"').replace('\\/', '/').strip('"\'\\'))
 
             live_content = ""
             tag_end = fresh.find(">", xml_m.start())
@@ -525,20 +568,33 @@ class SessionsMixin:
                 if first_u:
                     self.session_title = clean_title_from_prompt(first_u)
                     self._update_terminal_title()
-            self.session_manager.save_session(
-                session_id=target_id,
-                messages=self.messages,
-                model_id=self.current_model_id,
-                provider_id=self.current_provider,
-                stats=self.stats,
-                title=self.session_title,
-                transcript=list(self._transcript),
-                workdir=self.workdir,
-                agent_mode=self.agent_mode,
-                named_by_model=getattr(self, "_session_named_by_model", False),
-                todo_list=getattr(self.agent_ctx, "todo_list", None),
-                pending_approval=getattr(self, "_pending_approval_details", None) if getattr(self, "_post_turn_approval_active", False) else None,
-            )
+            payload = {
+                "session_id": target_id,
+                "messages": list(self.messages),
+                "model_id": self.current_model_id,
+                "provider_id": self.current_provider,
+                "stats": dict(self.stats) if isinstance(self.stats, dict) else self.stats,
+                "title": self.session_title,
+                "transcript": list(self._transcript),
+                "workdir": self.workdir,
+                "agent_mode": self.agent_mode,
+                "named_by_model": getattr(self, "_session_named_by_model", False),
+                "todo_list": list(getattr(self.agent_ctx, "todo_list", None) or []) if getattr(self.agent_ctx, "todo_list", None) is not None else None,
+                "pending_approval": dict(getattr(self, "_pending_approval_details", None)) if (getattr(self, "_post_turn_approval_active", False) and isinstance(getattr(self, "_pending_approval_details", None), dict)) else (getattr(self, "_pending_approval_details", None) if getattr(self, "_post_turn_approval_active", False) else None),
+            }
+            lock = getattr(self, "_session_save_lock", None)
+            if lock is None:
+                import threading
+                lock = threading.Lock()
+                self._session_save_lock = lock
+            import threading
+            def _bg_save(mgr=self.session_manager, data=payload, lk=lock):
+                try:
+                    with lk:
+                        mgr.save_session(**data)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_save, daemon=True, name="cmdai-session-save").start()
         except Exception:
             pass
 
@@ -581,7 +637,11 @@ class SessionsMixin:
                 return
             if self.current_provider in ("local_gguf", "localllmapi") and self.is_generating:
                 return
-            first_u = next((str(m.get("content", "")) for m in self.messages if m.get("role") == "user"), "")
+            user_msgs = [str(m.get("content", "")).strip() for m in self.messages if m.get("role") == "user"]
+            first_u = next(
+                (u for u in user_msgs if u and u.strip(" .!?").lower() not in _TRIVIAL_GREETINGS),
+                "",
+            )
             if not first_u:
                 return
             self._name_session_worker(first_u[:500])
@@ -601,16 +661,17 @@ class SessionsMixin:
             title = ""
             naming = [
                 {
-                    "role": "user",
+                    "role": "system",
                     "content": (
-                        "Task: Generate a concise, natural topic title (2 to 5 words) for a programming session that starts with this user request:\n"
-                        f'\"{clean_u}\"\n\n'
-                        "Rules:\n"
-                        "- You have NO tools. Never emit XML tags, tool calls, or code blocks.\n"
-                        "- Return ONLY the short plain text title (e.g. 'Ocena aplikacji', 'Code Review', 'Poprawa widoku').\n"
-                        "- Use the same language as the user request."
+                        "You are a title generator. Output ONLY a concise 2-5 word topic title (max 50 chars) "
+                        "in the exact same language as the user's message. "
+                        "No quotes, no punctuation, no explanations, no meta-commentary."
                     ),
-                }
+                },
+                {
+                    "role": "user",
+                    "content": clean_u,
+                },
             ]
             think = ""
             naming_prov = self.current_provider
@@ -625,28 +686,10 @@ class SessionsMixin:
             if naming_prov == "local_gguf":
                 if self.is_generating:
                     return
-                local_naming = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a concise chat session title generator (2 to 4 words). "
-                            "NEVER reply to the user, greet, or converse. "
-                            "Return ONLY a short topic title in the exact same language as the user's message "
-                            "(e.g. for 'hej' return 'Powitanie i rozmowa', for 'write a calculator' return 'Python Calculator')."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f'Generate a short session title (2-4 words) for the message: "{clean_u}".\n'
-                            "Return ONLY the title text without quotes, periods, or answering the message."
-                        ),
-                    },
-                ]
-                title, think = self.gguf_loader.stream_chat(
-                    messages=local_naming,
+                title, _think = self.gguf_loader.stream_chat(
+                    messages=naming,
                     temperature=0.1,
-                    max_tokens=20,
+                    max_tokens=120,
                     model_filename=naming_mod,
                     is_aborted=lambda: self.is_generating or self.abort_requested,
                 )
@@ -654,34 +697,17 @@ class SessionsMixin:
                 if naming_prov == "localllmapi" and self.is_generating:
                     return
                 from ...core.providers import stream_chat_completion
-                title, think = stream_chat_completion(
+                title, _think = stream_chat_completion(
                     provider_id=naming_prov,
                     model_id=naming_mod,
                     messages=naming,
                     api_key=self.settings.get_api_key(naming_prov),
-                    generation_params={"temperature": 0.1, "max_tokens": 20, "reasoning_level": "off", "is_naming": True},
+                    generation_params={"temperature": 0.1, "max_tokens": 120, "reasoning_level": "off", "is_naming": True},
                     tools=[],
                 )
-            if not title and think:
-                title = think
             if self.agent_runner:
                 title = self.agent_runner.strip_xml_tool_calls(title)
-            title = re.sub(r'</?(?:tool_response|tool_call|function_call|\w+)[^>]*>', '', title, flags=re.IGNORECASE)
-            title = re.sub(r'<[^>]+>', '', title)
-            title = re.sub(r'^(?:session\s+title:\s*|title:\s*|#+\s*|nazwa(?:\s+sesji)?:\s*|temat:\s*|tytuł(?:\s+sesji)?:\s*)', '', title, flags=re.IGNORECASE).strip()
-            title = " ".join(str(title or "").strip().strip('"\'`').split())[:50]
-            title = title.strip('"\'`').strip(" .:-_?!")
-
-            bad_tokens = (
-                "tool", "mock", "<tool", "</tool", "tool_call", "function_call", "tool_response",
-                "error", "failed", "exception", "traceback", "api key", "json",
-                "opencode bridge", "bridge", "http", "503", "502", "500", "401", "429", "403",
-                "limit reached", "usage limit", "quota", "rate limit", "service unavailable",
-                "how can i assist", "how can i help", "jak mogę pomóc", "w czym mogę pomóc",
-                "jak moge pomoc", "hello, how", "cześć, w czym",
-            )
-            if not title or len(title) < 3 or any(b in title.lower() for b in bad_tokens):
-                title = clean_title_from_prompt(user_text)
+            title = sanitize_model_session_title(title, user_text)
 
             if not title:
                 return
@@ -1724,11 +1750,27 @@ class SessionsMixin:
         # Switch to chat view or hero view based on whether messages exist
         if self.messages or self._transcript or is_active_gen:
             self._switch_to_chat()
+            loading_blk = None
+            if len(self._transcript) >= 30 or len(self.messages) >= 30:
+                try:
+                    from ..widgets.thinking_block import LoadingBlock
+                    cs = self.query_one("#chat-scroll", VerticalScroll)
+                    loading_blk = LoadingBlock(message="Loading session…")
+                    cs.mount(loading_blk)
+                except Exception:
+                    loading_blk = None
             try:
                 self._replay_transcript(self._transcript, is_active_generating=is_active_gen)
             except Exception as ex:
                 import logging
                 logging.exception("Error replaying transcript: %s", ex)
+            finally:
+                if loading_blk is not None:
+                    try:
+                        loading_blk.finish()
+                        loading_blk.remove()
+                    except Exception:
+                        pass
             if data.get("todo_list") and hasattr(self, "agent_ctx"):
                 self.agent_ctx.todo_list = list(data["todo_list"])
                 try:

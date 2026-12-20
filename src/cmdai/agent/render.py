@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, List, Optional
 from rich.text import Text
 
@@ -242,49 +243,58 @@ def render_tool_header(
         glyph = spinner_frame or "●"
         dot_style = "bold #f59e0b" if is_background else "bold #58a6ff"
         time_style = "#f59e0b" if is_background else "#58a6ff"
+        is_team = t_name.startswith("Team:")
         text.append(f"{glyph}  ", style=dot_style)
         text.append(f"{t_name}", style="bold #e6edf3")
         if is_background:
-            text.append(" · ", style="dim #8b949e")
+            text.append("  ·  " if is_team else " · ", style="dim #8b949e")
             text.append(" background ", style="bold #21262d on #f59e0b")
             if should_show_time:
-                text.append(f" {elapsed_str}", style=time_style)
+                sep = "  ·  " if is_team else " "
+                text.append(f"{sep}{elapsed_str}", style=time_style)
         elif should_show_time:
-            text.append(f"  {elapsed_str}", style=time_style)
+            sep = "  ·  " if is_team else "  "
+            text.append(f"{sep}{elapsed_str}", style=time_style)
         if summary_line:
-            if is_background:
-                text.append(" · ", style="dim #8b949e")
+            if is_background or is_team:
+                text.append("  ·  " if is_team else " · ", style="dim #8b949e")
                 text.append(f"{summary_line}", style="#c9d1d9")
             else:
                 text.append(f" {summary_line}", style="#c9d1d9")
     elif is_expanded:
         glyph = "○  "
+        is_team = t_name.startswith("Team:")
         text.append(glyph, style="#8b949e")
         text.append(f"{t_name}", style="bold #8b949e")
         if is_background:
-            text.append(" · ", style="dim #6e7681")
+            text.append("  ·  " if is_team else " · ", style="dim #6e7681")
             text.append(" background ", style="bold #21262d on #8b949e")
             if should_show_time:
-                text.append(f" {elapsed_str}", style="dim #8b949e")
+                sep = "  ·  " if is_team else " "
+                text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         elif should_show_time:
-            text.append(f"  {elapsed_str}", style="dim #8b949e")
+            sep = "  ·  " if is_team else "  "
+            text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         if summary_line:
-            if is_background:
-                text.append(" · ", style="dim #6e7681")
+            if is_background or is_team:
+                text.append("  ·  " if is_team else " · ", style="dim #6e7681")
                 text.append(f"{summary_line}", style="#8b949e")
             else:
                 text.append(f" {summary_line}", style="#8b949e")
     else:
         glyph = "●  "
+        is_team = t_name.startswith("Team:")
         text.append(glyph, style="#8b949e")
         text.append(f"{t_name}", style="bold #8b949e")
         if is_background:
-            text.append(" · ", style="dim #6e7681")
+            text.append("  ·  " if is_team else " · ", style="dim #6e7681")
             text.append(" background ", style="bold #21262d on #8b949e")
             if should_show_time:
-                text.append(f" {elapsed_str}", style="dim #8b949e")
+                sep = "  ·  " if is_team else " "
+                text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         elif should_show_time:
-            text.append(f"  {elapsed_str}", style="dim #8b949e")
+            sep = "  ·  " if is_team else "  "
+            text.append(f"{sep}{elapsed_str}", style="dim #8b949e")
         if summary_line:
             if is_background:
                 text.append(" · ", style="dim #6e7681")
@@ -333,10 +343,40 @@ def render_edit_diff_side_by_side(diff_entries: List[tuple], target_file: str = 
 
 
 
-def render_command_output(stdout: str, stderr: str, cmd: str = "") -> Text:
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def _clean_command_stream(text: str) -> str:
+    """Strip ANSI/OSC escapes and collapse carriage-return progress overwrites."""
+    if not text:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n")
+    out_lines: List[str] = []
+    for raw_line in cleaned.split("\n"):
+        if "\r" in raw_line:
+            parts = [p for p in raw_line.split("\r") if p]
+            out_lines.append(parts[-1] if parts else "")
+        else:
+            out_lines.append(raw_line)
+    return "\n".join(out_lines)
+
+
+def render_command_output(
+    stdout: str,
+    stderr: str,
+    cmd: str = "",
+    returncode: Optional[int] = None,
+    error: str = "",
+    message: str = "",
+    running: bool = False,
+    task_id: str = "",
+) -> Text:
     output = Text()
-    out_s = (stdout or "").strip()
-    err_s = (stderr or "").strip()
+    out_s = _clean_command_stream(stdout or "").strip()
+    err_s = _clean_command_stream(stderr or "").strip()
 
     # If stdout merely echos the command line invocation itself, strip that echo
     if cmd and cmd.strip():
@@ -354,13 +394,39 @@ def render_command_output(stdout: str, stderr: str, cmd: str = "") -> Text:
 
     lines = combined.splitlines() if combined else []
     if lines:
-        for line in lines[:50]:
-            clean_l = str(line).replace("\t", "    ")
-            output.append(f"  {clean_l}\n", style="#e6edf3")
         if len(lines) > 50:
-            output.append(f"  ... [{len(lines) - 50} lines truncated]\n", style="dim #8b949e")
+            head = lines[:15]
+            tail = lines[-35:]
+            omitted = len(lines) - 50
+            for line in head:
+                clean_l = str(line).replace("\t", "    ")
+                output.append(f"  {clean_l}\n", style="#e6edf3")
+            output.append(f"  ... [{omitted} lines omitted] ...\n", style="dim #8b949e")
+            for line in tail:
+                clean_l = str(line).replace("\t", "    ")
+                output.append(f"  {clean_l}\n", style="#e6edf3")
+        else:
+            for line in lines:
+                clean_l = str(line).replace("\t", "    ")
+                output.append(f"  {clean_l}\n", style="#e6edf3")
+        if returncode is not None and returncode != 0:
+            output.append(f"  exit code {returncode}\n", style="#f85149")
     else:
-        output.append("  (No output)\n", style="dim #8b949e")
+        if error:
+            output.append(f"  {error}\n", style="#f85149")
+        elif running:
+            if task_id:
+                output.append(f"  Running in background ({task_id} · waiting for output…)\n", style="dim #8b949e")
+            else:
+                output.append("  Running… (waiting for output)\n", style="dim #8b949e")
+        elif message:
+            output.append(f"  {message}\n", style="dim #8b949e")
+        elif returncode is not None and returncode != 0:
+            output.append(f"  exited with code {returncode} (no output)\n", style="#f85149")
+        elif returncode == 0:
+            output.append("  (no output · exit 0)\n", style="dim #8b949e")
+        else:
+            output.append("  (No output)\n", style="dim #8b949e")
     return output
 
 
@@ -428,6 +494,12 @@ _TAG_PREFIXES = (
     "/task",
     "channel",
     "|channel",
+    "｜dsml｜",
+    "|dsml|",
+    "dsml",
+    "/｜dsml｜",
+    "/|dsml|",
+    "/dsml",
     "!",
     "?",
 )
@@ -458,6 +530,34 @@ def _tag_end(tail: str) -> int:
     if low.startswith("<|tool_response"):
         end = low.find("<tool_response|>")
         return end + len("<tool_response|>") if end >= 0 else -1
+    if low.startswith("<｜dsml｜") or low.startswith("<|dsml|") or low.startswith("<dsml") or low.startswith("</dsml"):
+        for tag_name in ("function_calls", "invoke", "parameter"):
+            if (
+                low.startswith(f"<｜dsml｜{tag_name}")
+                or low.startswith(f"<|dsml|{tag_name}")
+                or low.startswith(f"<dsml{tag_name}")
+                or low.startswith(f"<dsml {tag_name}")
+            ):
+                close = -1
+                for marker in (
+                    f"</｜dsml｜{tag_name}>",
+                    f"</|dsml|{tag_name}>",
+                    f"</dsml{tag_name}>",
+                    f"</dsml {tag_name}>",
+                ):
+                    idx = low.find(marker)
+                    if idx >= 0 and (close < 0 or idx < close):
+                        close = idx
+                if close >= 0:
+                    gt = tail.find(">", close)
+                    return gt + 1 if gt >= 0 else -1
+                if tag_name != "function_calls":
+                    self_close = low.find("/>")
+                    if self_close >= 0 and "<｜dsml｜parameter" not in low[:self_close] and "<|dsml|parameter" not in low[:self_close]:
+                        return self_close + 2
+                return -1
+        gt = tail.find(">")
+        return gt + 1 if gt >= 0 else -1
     if (
         low.startswith("<tool:")
         or low.startswith("<tool_call")
@@ -479,6 +579,13 @@ def _tag_end(tail: str) -> int:
     return gt + 1 if gt >= 0 else -1
 
 
+_DSML_BLOCK_RE = re.compile(
+    r"<\s*[｜|]?\s*DSML\s*[｜|]?\s*(?:function_calls|invoke|parameter)\b[\s\S]*?</\s*[｜|]?\s*DSML\s*[｜|]?\s*(?:function_calls|invoke|parameter)\s*>",
+    re.IGNORECASE,
+)
+_DSML_TAG_RE = re.compile(r"</?\s*[｜|]?\s*DSML\b[^>]*>", re.IGNORECASE)
+
+
 def strip_internal_markup(text: str, keep_thinking: bool = False) -> str:
     """Remove the model's XML tool protocol from prose.
 
@@ -490,6 +597,8 @@ def strip_internal_markup(text: str, keep_thinking: bool = False) -> str:
     if not text:
         return ""
     clean = str(text)
+    clean = _DSML_BLOCK_RE.sub("", clean)
+    clean = _DSML_TAG_RE.sub("", clean)
     clean = _PIPE_TOOL_BLOCK_RE.sub("", clean)
     clean = _TOOL_BLOCK_RE.sub("", clean)
     clean = _TOOL_TAG_RE.sub("", clean)

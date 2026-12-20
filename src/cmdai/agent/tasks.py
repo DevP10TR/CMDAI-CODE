@@ -1,17 +1,72 @@
 import os
+import re
 import time
 import subprocess
 import tempfile
-from typing import Dict, Any, Optional, List, Callable
+import threading
+from typing import Dict, Any, Optional, List, Callable, Tuple
+
+
+def _decode_log_bytes(data: bytes) -> str:
+    """Decode subprocess log bytes safely across UTF-8 and Windows codepages."""
+    if not data:
+        return ""
+    for enc in ("utf-8", "cp1250", "cp852"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _extract_redirected_log_path(cmd: str, cwd: str = "") -> Optional[str]:
+    """Detect shell output redirection like `> dev2.log` or `>> app.log` and resolve it."""
+    if not cmd:
+        return None
+    base_dir = os.path.abspath(cwd) if cwd and os.path.isdir(cwd) else os.getcwd()
+    # Check if command begins with `cd /d <dir> && ...`
+    for sub_cmd in re.split(r"&&|;", cmd):
+        m_cd = re.match(r"^\s*cd(?:\s+/d)?\s+([^\r\n]+)$", sub_cmd.strip(), flags=re.IGNORECASE)
+        if m_cd:
+            target_dir = m_cd.group(1).strip().strip('"\'')
+            cand = target_dir if os.path.isabs(target_dir) else os.path.normpath(os.path.join(base_dir, target_dir))
+            if os.path.isdir(cand):
+                base_dir = cand
+    # Match `> path`, `>> path`, `1> path` (avoiding `2>&1` and `>&1`)
+    matches = re.findall(r"(?:^|[\s&])(?:1)?>>?\s*(?!&)([^\s;&|\"'>]+|\"[^\"]+\")", cmd)
+    for raw_target in reversed(matches):
+        t = raw_target.strip().strip('"\'')
+        if not t or t.lower() in ("nul", "/dev/null"):
+            continue
+        p = t if os.path.isabs(t) else os.path.normpath(os.path.join(base_dir, t))
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _read_tail_file(path: str, max_lines: int = 50) -> str:
+    try:
+        if not path or not os.path.isfile(path):
+            return ""
+        with open(path, "rb") as f:
+            raw = f.read()
+        txt = _decode_log_bytes(raw)
+        if not txt:
+            return ""
+        lines = txt.splitlines(keepends=True)
+        return "".join(lines[-max_lines:])
+    except Exception:
+        return ""
 
 
 class BackgroundTask:
-    def __init__(self, task_id: str, cmd: str, proc: subprocess.Popen, log_path: str, session_id: str = ""):
+    def __init__(self, task_id: str, cmd: str, proc: subprocess.Popen, log_path: str, session_id: str = "", cwd: str = ""):
         self.task_id = task_id
         self.cmd = cmd
         self.proc = proc
         self.log_path = log_path
         self.session_id = session_id
+        self.cwd = cwd
         self.start_time = time.time()
 
     def is_running(self) -> bool:
@@ -34,13 +89,14 @@ class BackgroundTask:
         return False
 
     def read_logs(self, max_lines: int = 50) -> str:
-        try:
-            if os.path.exists(self.log_path):
-                with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                    return "".join(lines[-max_lines:])
-        except Exception:
-            pass
+        txt = _read_tail_file(self.log_path, max_lines=max_lines)
+        if txt.strip():
+            return txt
+        redir = _extract_redirected_log_path(self.cmd, self.cwd)
+        if redir:
+            tail = _read_tail_file(redir, max_lines=max_lines)
+            if tail.strip():
+                return f"[tail: {os.path.basename(redir)}]\n{tail}"
         return ""
 
 
@@ -50,6 +106,8 @@ class BackgroundTaskManager:
     def __init__(self):
         self.tasks: Dict[str, BackgroundTask] = {}
         self.subagents: Dict[str, Dict[str, Any]] = {}
+        self._foreground_logs: Dict[str, Dict[str, str]] = {}
+        self._fg_lock = threading.Lock()
         self._notified_tasks: set = set()
         self._counter: int = 0
 
@@ -117,26 +175,69 @@ class BackgroundTaskManager:
                 notifications.append(msg)
         return notifications
 
+    def register_foreground(self, cmd: str, log_path: str, cwd: str = "") -> None:
+        with self._fg_lock:
+            self._foreground_logs[log_path] = {"cmd": cmd, "log_path": log_path, "cwd": cwd}
+
+    def unregister_foreground(self, log_path: str) -> None:
+        with self._fg_lock:
+            self._foreground_logs.pop(log_path, None)
+
+    def read_live_output(self, task_id: str = "", cmd: str = "", max_lines: int = 50) -> Tuple[str, str]:
+        """Return (output_text, source_label) for a running background or foreground command."""
+        if task_id and task_id in self.tasks:
+            t = self.tasks[task_id]
+            return t.read_logs(max_lines=max_lines), task_id
+
+        cmd_norm = " ".join((cmd or "").split()).lower()
+        if cmd_norm:
+            for tid, t in reversed(list(self.tasks.items())):
+                if " ".join((t.cmd or "").split()).lower() == cmd_norm:
+                    return t.read_logs(max_lines=max_lines), tid
+
+            with self._fg_lock:
+                fg_items = list(self._foreground_logs.values())
+            for entry in reversed(fg_items):
+                e_cmd = " ".join((entry.get("cmd") or "").split()).lower()
+                if e_cmd == cmd_norm or (cmd_norm and cmd_norm in e_cmd):
+                    lp = entry.get("log_path", "")
+                    txt = _read_tail_file(lp, max_lines=max_lines)
+                    if txt.strip():
+                        return txt, "foreground"
+                    redir = _extract_redirected_log_path(entry.get("cmd", ""), entry.get("cwd", ""))
+                    if redir:
+                        tail = _read_tail_file(redir, max_lines=max_lines)
+                        if tail.strip():
+                            return f"[tail: {os.path.basename(redir)}]\n{tail}", os.path.basename(redir)
+                    return "", "foreground"
+        return "", ""
+
     def spawn(self, cmd: str, cwd: str, session_id: str = "") -> Dict[str, Any]:
         self._counter += 1
         task_id = f"task_{self._counter}"
         temp_dir = tempfile.gettempdir()
         log_path = os.path.join(temp_dir, f"cmdai_bg_{task_id}.log")
-        log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+        log_file = open(log_path, "wb")
 
         creation_flags = 0
         if os.name == "nt":
             creation_flags = 0x08000000  # CREATE_NO_WINDOW
 
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["NO_COLOR"] = "1"
+
         proc = subprocess.Popen(
             cmd,
             shell=True,
             cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             creationflags=creation_flags,
         )
-        bg_task = BackgroundTask(task_id, cmd, proc, log_path, session_id=session_id)
+        bg_task = BackgroundTask(task_id, cmd, proc, log_path, session_id=session_id, cwd=cwd)
         self.tasks[task_id] = bg_task
         return {
             "success": True,
@@ -147,10 +248,10 @@ class BackgroundTaskManager:
             "log_path": log_path,
         }
 
-    def adopt(self, cmd: str, proc: subprocess.Popen, log_path: str, session_id: str = "") -> Dict[str, Any]:
+    def adopt(self, cmd: str, proc: subprocess.Popen, log_path: str, session_id: str = "", cwd: str = "") -> Dict[str, Any]:
         self._counter += 1
         task_id = f"task_{self._counter}"
-        bg_task = BackgroundTask(task_id, cmd, proc, log_path, session_id=session_id)
+        bg_task = BackgroundTask(task_id, cmd, proc, log_path, session_id=session_id, cwd=cwd)
         self.tasks[task_id] = bg_task
         return {
             "success": True,

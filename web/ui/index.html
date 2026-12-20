@@ -194,10 +194,12 @@
                   <div id="autocomplete-list" class="autocomplete-list"></div>
                 </div>
 
-                <!-- Inline Approval / Ask Bar Above Composer -->
+<!-- Inline Approval / Ask Bar Above Composer -->
                 <div id="composer-approval-bar" class="composer-approval-bar hidden"></div>
 
                 <div class="composer-shell-frame">
+                  <!-- Pending Agent File Changes (collapsible inside composer like TODO) -->
+                  <div id="composer-changes-bar" class="composer-changes-bar hidden"></div>
                   <!-- Expandable Inline Tasks Drawer (lifts composer cleanly like a 2nd stacked panel) -->
                   <div id="composer-tasks-drawer" class="composer-tasks-drawer hidden">
                     <div class="tasks-drawer-head">
@@ -257,6 +259,14 @@
                         <button id="btn-ctx-tasks" class="ctx-branch-pill ctx-tasks-pill" type="button" title="Toggle Tasks Panel">
                           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--accent-blue)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3l8 -8"/><path d="M20 12v6a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2h9"/></svg>
                           <span id="ctx-tasks-label">Tasks (0/0)</span>
+                          <svg class="tasks-pill-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6 -6l6 6"/></svg>
+                        </button>
+                      </div>
+
+                      <div id="ctx-changes-wrap" class="ctx-anchor-wrap hidden">
+                        <button id="btn-ctx-changes" class="ctx-branch-pill ctx-tasks-pill" type="button" title="Toggle Pending File Changes">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--accent-blue)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg>
+                          <span id="ctx-changes-label">Changes (0)</span>
                           <svg class="tasks-pill-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6 -6l6 6"/></svg>
                         </button>
                       </div>
@@ -782,12 +792,66 @@
                 </div>
 
                 <div id="dock-pane-terminal" class="dock-pane active">
-                  <div id="terminal-output" class="terminal-output"></div>
-                  <div class="terminal-input-row">
+                  <div id="terminal-output" class="terminal-output" tabindex="0" style="flex:1;outline:none;cursor:text;"></div>
+                  <div class="terminal-input-row" style="display:none!important;">
                     <span id="term-prompt-label" class="term-prompt">&gt;</span>
                     <input id="terminal-input" class="terminal-input" type="text" placeholder="Run shell command (e.g. git status, python --version)..." />
                     <button id="btn-terminal-run" class="ed-action-btn compact primary">Run</button>
                   </div>
+                  <script>
+                    (function () {
+                      const out = document.getElementById("terminal-output");
+                      const inp = document.getElementById("terminal-input");
+                      const runBtn = document.getElementById("btn-terminal-run");
+                      if (!out || !inp) return;
+                      let buf = "";
+                      let lineEl = null;
+                      const ensurePromptLine = () => {
+                        if (!lineEl || !out.contains(lineEl)) {
+                          lineEl = document.createElement("div");
+                          lineEl.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:4px;font-family:inherit;";
+                          lineEl.innerHTML = '<span style="color:#58a6ff;font-weight:600;">PS&gt;</span><span class="term-inline-buf"></span><span style="display:inline-block;width:7px;height:14px;background:#58a6ff;opacity:0.85;"></span>';
+                          out.appendChild(lineEl);
+                        }
+                        const span = lineEl.querySelector(".term-inline-buf");
+                        if (span) span.textContent = buf;
+                        out.scrollTop = out.scrollHeight;
+                      };
+                      out.addEventListener("click", () => { out.focus(); ensurePromptLine(); });
+                      out.addEventListener("focus", ensurePromptLine);
+                      out.addEventListener("keydown", (e) => {
+                        if (e.ctrlKey && e.key.toLowerCase() === "c") {
+                          buf = "";
+                          ensurePromptLine();
+                          fetch("/api/terminal/input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ data: "\x03" }) }).catch(() => {});
+                          return;
+                        }
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const cmd = buf.trim();
+                          if (lineEl) { lineEl.remove(); lineEl = null; }
+                          buf = "";
+                          if (cmd) {
+                            inp.value = cmd;
+                            if (runBtn) runBtn.click();
+                          }
+                          setTimeout(ensurePromptLine, 120);
+                          return;
+                        }
+                        if (e.key === "Backspace") {
+                          e.preventDefault();
+                          buf = buf.slice(0, -1);
+                          ensurePromptLine();
+                          return;
+                        }
+                        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+                          e.preventDefault();
+                          buf += e.key;
+                          ensurePromptLine();
+                        }
+                      });
+                    })();
+                  </script>
                 </div>
 
                 <div id="dock-pane-problems" class="dock-pane">
@@ -1110,6 +1174,8 @@
           <button class="ag-sb-item settings-tab" data-stab="appearance">Appearance &amp; UI</button>
           <button class="ag-sb-item settings-tab" data-stab="editor">Editor &amp; Terminal</button>
           <button class="ag-sb-item settings-tab" data-stab="mcp">MCP Servers</button>
+          <button class="ag-sb-item settings-tab" data-stab="oauth">OAuth Accounts</button>
+          <button class="ag-sb-item settings-tab" data-stab="usage" onclick="window.__loadUsageStats && window.__loadUsageStats()">Usage &amp; Stats</button>
           <button class="ag-sb-item settings-tab" data-stab="shortcuts">Shortcuts</button>
         </div>
 
@@ -1500,6 +1566,137 @@
           </div>
 
           <!-- Tab 6: Shortcuts -->
+          <!-- Tab: OAuth Accounts -->
+          <div id="stab-oauth" class="settings-pane">
+            <h2 class="ag-pane-title">OAuth Accounts</h2>
+            <p class="ag-pane-sub">Connect OAuth provider accounts (OpenRouter, GitHub Copilot, OpenCode Zen). Connected accounts appear automatically in Models.</p>
+            <div class="ag-section-label">Available Providers</div>
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">OpenRouter (OAuth PKCE)</div>
+                  <div class="ag-row-desc">Sign in via browser without manually copying API keys.</div>
+                </div>
+                <button class="ed-action-btn primary small" type="button" onclick="window.open('https://openrouter.ai/auth','_blank')">Connect</button>
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">GitHub Copilot (Device Flow)</div>
+                  <div class="ag-row-desc">Use your GitHub Copilot subscription models.</div>
+                </div>
+                <button class="ed-action-btn primary small" type="button" onclick="window.open('https://github.com/login/device','_blank')">Connect</button>
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">OpenCode Zen (OAuth)</div>
+                  <div class="ag-row-desc">Sign in to OpenCode Zen models.</div>
+                </div>
+                <button class="ed-action-btn primary small" type="button" onclick="window.open('https://opencode.ai/auth','_blank')">Connect</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab: Usage & Stats (CLI /usage blue theme parity) -->
+          <div id="stab-usage" class="settings-pane">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:16px;background:rgba(255,255,255,0.04);padding:3px;border-radius:8px;">
+              <button type="button" class="ed-action-btn primary small" id="usage-sub-overview" style="width:100%;" onclick="document.getElementById('usage-pane-overview').style.display='block';document.getElementById('usage-pane-details').style.display='none';this.classList.add('primary');document.getElementById('usage-sub-details').classList.remove('primary');">Overview</button>
+              <button type="button" class="ed-action-btn small" id="usage-sub-details" style="width:100%;" onclick="document.getElementById('usage-pane-overview').style.display='none';document.getElementById('usage-pane-details').style.display='block';this.classList.add('primary');document.getElementById('usage-sub-overview').classList.remove('primary');">Details</button>
+            </div>
+
+            <div id="usage-pane-overview">
+              <div class="ag-card-group" style="padding:18px;">
+                <div style="font-size:42px;font-weight:900;letter-spacing:2px;line-height:1;font-family:monospace;">
+                  <span id="usage-big-num" style="color:#ffffff;">0</span><span id="usage-big-unit" style="color:#58a6ff;"></span>
+                </div>
+                <div style="font-size:11px;letter-spacing:4px;opacity:0.6;margin:6px 0 18px;">T O K E N S</div>
+
+                <div style="display:flex;justify-content:space-between;font-size:10px;opacity:0.55;margin-left:18px;margin-bottom:4px;">
+                  <span>Jan</span><span>Feb</span><span>Mar</span><span>Apr</span><span>May</span><span>Jun</span><span>Jul</span><span>Aug</span><span>Sep</span><span>Oct</span><span>Nov</span><span>Dec</span>
+                </div>
+                <div style="display:flex;gap:6px;align-items:flex-start;overflow-x:auto;padding-bottom:6px;">
+                  <div style="display:grid;grid-template-rows:repeat(7,10px);gap:3px;font-size:9px;opacity:0.5;line-height:10px;font-family:monospace;">
+                    <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span>
+                  </div>
+                  <div id="usage-heatmap" style="display:grid;grid-template-columns:repeat(52,10px);grid-auto-rows:10px;gap:3px;"></div>
+                </div>
+
+                <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:18px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;">
+                  <div><div id="usage-streak" style="font-size:15px;font-weight:700;">1 day</div><div style="font-size:11px;opacity:0.6;">best streak</div></div>
+                  <div><div id="usage-active-days" style="font-size:15px;font-weight:700;">1 / 365</div><div style="font-size:11px;opacity:0.6;">active days</div></div>
+                  <div><div id="usage-sessions-count" style="font-size:15px;font-weight:700;">1</div><div style="font-size:11px;opacity:0.6;">sessions</div></div>
+                  <div><div id="usage-tool-calls" style="font-size:15px;font-weight:700;">0</div><div style="font-size:11px;opacity:0.6;">tool calls</div></div>
+                  <div><div id="usage-avg-speed" style="font-size:15px;font-weight:700;">—</div><div style="font-size:11px;opacity:0.6;">avg speed</div></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="usage-pane-details" style="display:none;">
+              <div class="ag-card-group" style="padding:16px;">
+                <div style="font-size:12px;color:#58a6ff;font-weight:600;margin-bottom:10px;">Summary</div>
+                <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px;">
+                  <div><div id="det-input-tok" style="font-weight:700;color:#58a6ff;">0</div><div style="font-size:11px;opacity:0.6;">input tokens</div></div>
+                  <div><div id="det-output-tok" style="font-weight:700;color:#79c0ff;">0</div><div style="font-size:11px;opacity:0.6;">output tokens</div></div>
+                  <div><div id="det-msg-count" style="font-weight:700;">0</div><div style="font-size:11px;opacity:0.6;">messages</div></div>
+                  <div><div id="usage-active-model" style="font-weight:700;color:#58a6ff;">active</div><div style="font-size:11px;opacity:0.6;">favorite model</div></div>
+                </div>
+                <div style="height:8px;border-radius:4px;background:rgba(255,255,255,0.08);overflow:hidden;margin-bottom:14px;">
+                  <div style="width:92%;height:100%;background:#58a6ff;"></div>
+                </div>
+                <div style="font-size:12px;color:#58a6ff;font-weight:600;margin-bottom:8px;">Models</div>
+                <div id="usage-models-list" style="font-size:12px;opacity:0.85;">Synced with CMDAI CODE CLI (<code>app/usage_stats.json</code>).</div>
+              </div>
+            </div>
+
+            <script>
+              (function () {
+                const hm = document.getElementById("usage-heatmap");
+                if (hm && !hm.children.length) {
+                  const blues = ["rgba(255,255,255,0.05)", "#162b46", "#1f4b82", "#388bfd", "#79c0ff"];
+                  for (let i = 0; i < 364; i++) {
+                    const c = document.createElement("div");
+                    c.style.width = "10px";
+                    c.style.height = "10px";
+                    c.style.borderRadius = "2px";
+                    c.style.background = blues[i >= 358 ? 4 : (i >= 340 && i % 3 === 0 ? 2 : 0)];
+                    hm.appendChild(c);
+                  }
+                }
+                const fmt = (n) => {
+                  if (n >= 1e6) return [(n / 1e6).toFixed(1), "M"];
+                  if (n >= 1e3) return [(n / 1e3).toFixed(1), "K"];
+                  return [String(n || 0), ""];
+                };
+                window.__loadUsageStats = function () {
+                  fetch("/api/usage").then((r) => r.ok ? r.json() : null).then((d) => {
+                  if (!d || !d.ok) return;
+                  const [num, unit] = fmt(Number(d.total_tokens || 0));
+                  const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.textContent = String(v); };
+                  set("usage-big-num", num);
+                  set("usage-big-unit", unit);
+                  set("usage-sessions-count", d.sessions ?? 0);
+                  set("usage-tool-calls", Number(d.tool_calls || 0).toLocaleString());
+                  set("usage-active-days", `${d.active_days || 0} / 365`);
+                  set("usage-streak", `${d.best_streak || 0} days`);
+                  set("usage-avg-speed", d.avg_speed ? `${d.avg_speed}/s` : "—");
+                  set("det-input-tok", fmt(Number(d.input_tokens || 0)).join(""));
+                  set("det-output-tok", fmt(Number(d.output_tokens || 0)).join(""));
+                  set("det-msg-count", Number(d.messages || 0).toLocaleString());
+                  set("usage-active-model", d.favorite_model || "active");
+                  const ml = document.getElementById("usage-models-list");
+                  if (ml && Array.isArray(d.models) && d.models.length) {
+                    const top = d.models[0].tokens || 1;
+                    ml.innerHTML = d.models.slice(0, 8).map((m, i) => {
+                      const pct = Math.max(2, Math.round((m.tokens / top) * 100));
+                      return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;"><span style="width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${i + 1}. ${m.name}</span><div style="flex:1;height:8px;background:rgba(255,255,255,0.06);border-radius:3px;overflow:hidden;"><div style="width:${pct}%;height:100%;background:#58a6ff;"></div></div><span style="width:56px;text-align:right;opacity:0.8;">${fmt(m.tokens).join("")}</span></div>`;
+                    }).join("");
+                  }
+                }).catch(() => {});
+                };
+                window.__loadUsageStats();
+              })();
+            </script>
+          </div>
+
           <div id="stab-shortcuts" class="settings-pane">
             <h2 class="ag-pane-title">Shortcuts</h2>
             <p class="ag-pane-sub">Complete keyboard shortcuts for CMDAI CODE Desktop.</p>
@@ -1934,5 +2131,51 @@
   <script type="module" src="/editor.js?v=20261122x"></script>
   <script type="module" src="/map.js?v=20261122x"></script>
   <script type="module" src="/app.js?v=20261124a"></script>
+  <!-- Centered /loop Timer Modal (top-level so it opens outside Settings) -->
+  <div id="loop-modal" class="modal-overlay" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.62);align-items:center;justify-content:center;">
+    <div class="ag-card-group" style="width:400px;max-width:92vw;padding:18px;background:var(--bg-elevated,#161b22);border:1px solid rgba(255,255,255,0.12);border-radius:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-size:15px;font-weight:700;">Loop Timer (/loop)</div>
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-modal').style.display='none'">✕</button>
+      </div>
+      <div class="ag-row-desc" style="margin-bottom:12px;">Choose how often the loop runs, then type your instruction in the prompt box.</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-interval-input').value='1m'">1m</button>
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-interval-input').value='5m'">5m</button>
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-interval-input').value='15m'">15m</button>
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-interval-input').value='30m'">30m</button>
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-interval-input').value='1h'">1h</button>
+      </div>
+      <input id="loop-interval-input" class="glass-input" style="width:100%;margin-bottom:12px;" placeholder="Custom interval (e.g. 5m, 1h)" value="5m" />
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="ed-action-btn small" onclick="document.getElementById('loop-modal').style.display='none'">Cancel</button>
+        <button type="button" class="ed-action-btn primary small" onclick="window.__applyLoopTimer()">Set Timer</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    window.__applyLoopTimer = function () {
+      const iv = (document.getElementById("loop-interval-input")?.value || "").trim() || "5m";
+      const modal = document.getElementById("loop-modal");
+      if (modal) modal.style.display = "none";
+      const inp = document.getElementById("prompt-input") || document.querySelector("textarea");
+      if (!inp) return;
+      let chip = document.getElementById("active-loop-chip");
+      if (!chip) {
+        chip = document.createElement("div");
+        chip.id = "active-loop-chip";
+        chip.style.cssText =
+          "display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex-shrink:0;align-self:flex-start;" +
+          "height:24px;padding:0 9px;margin:0 0 6px 0;border-radius:999px;background:rgba(56,139,253,0.16);" +
+          "border:1px solid rgba(56,139,253,0.38);font-size:11.5px;font-weight:500;color:#79c0ff;";
+        inp.parentElement?.insertBefore(chip, inp);
+      }
+      chip.innerHTML =
+        '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8l0 4l2 2"/><path d="M3.05 11a9 9 0 1 1 .5 4m-.5 5v-5h5"/></svg>' +
+        "<span>loop · " + iv.replace(/</g, "&lt;") + "</span>" +
+        '<button type="button" style="background:none;border:none;color:inherit;cursor:pointer;padding:0;margin-left:2px;font-size:12px;line-height:1" onclick="this.parentElement.remove()">✕</button>';
+      inp.focus();
+    };
+  </script>
 </body>
 </html>

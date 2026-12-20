@@ -164,17 +164,37 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "subagent",
-        "description": "Spawn an autonomous subagent for parallel or isolated task delegation.",
+        "description": (
+            "Spawn one or more autonomous subagents for parallel or isolated task delegation. "
+            "Pass 'name' and 'task' for a single subagent, OR pass 'subagents' (an array of subagent objects) "
+            "to launch multiple subagents at once in a single tool call."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Short role for the subagent (e.g. 'Tester')"},
-                "system": {"type": "string", "description": "System instructions for the subagent"},
-                "task": {"type": "string", "description": "Task description to execute"},
-                "background": {"type": "boolean", "description": "Optional: set true to run the subagent in the background"},
-                "worktree": {"type": "boolean", "description": "Optional: run this subagent in an isolated git worktree branch under .cmdaicode/worktrees/"},
+                "name": {"type": "string", "description": "Short role for a single subagent (e.g. 'Tester')"},
+                "system": {"type": "string", "description": "System instructions for a single subagent"},
+                "task": {"type": "string", "description": "Task description to execute for a single subagent"},
+                "background": {"type": "boolean", "description": "Optional: set true to run the subagent(s) in the background"},
+                "worktree": {"type": "boolean", "description": "Optional: run the subagent(s) in an isolated git worktree branch under .cmdaicode/worktrees/"},
+                "team": {"type": "string", "description": "Optional (API models only): named team/group (e.g. 'Backend', 'UI') so these subagents collaborate via #general, private DMs, and reactive wakeup."},
+                "subagents": {
+                    "type": "array",
+                    "description": "Optional: list of subagents to spawn in parallel in a single tool call.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Short role for the subagent (e.g. 'Core', 'Adapters', 'UI')"},
+                            "system": {"type": "string", "description": "Optional system instructions for the subagent"},
+                            "task": {"type": "string", "description": "Task description to execute"},
+                            "background": {"type": "boolean", "description": "Optional: set true to run this subagent in the background"},
+                            "worktree": {"type": "boolean", "description": "Optional: run this subagent in an isolated git worktree"},
+                            "team": {"type": "string", "description": "Optional: override team/group name for this subagent"},
+                        },
+                        "required": ["name", "task"],
+                    },
+                },
             },
-            "required": ["name", "task"],
         },
     },
     {
@@ -446,14 +466,53 @@ def format_tool_call_as_xml(tool_name: str, args: Dict[str, Any]) -> str:
             note = _esc_attr(args.get("note", ""))
             return f'<tool:todo action="add" note="{note}" />'
     elif name == "subagent":
-        s_name = _esc_attr(args.get("name", "Worker"))
-        system = _esc_attr(args.get("system", ""))
-        task = args.get("task", "")
-        bg = str(args.get("background", "")).lower() in ("true", "1", "yes")
-        bg_attr = ' background="true"' if bg else ""
-        if system:
-            return f'<tool:subagent name="{s_name}" system="{system}"{bg_attr}>{task}</tool:subagent>'
-        return f'<tool:subagent name="{s_name}"{bg_attr}>{task}</tool:subagent>'
+        def _format_one_subagent(item: Dict[str, Any], default_bg: Any = None, default_wt: Any = None, default_team: Any = None) -> str:
+            s_name = _esc_attr(item.get("name") or item.get("role") or "Worker")
+            system = _esc_attr(item.get("system") or item.get("system_prompt") or "")
+            task = str(item.get("task") or item.get("goal") or item.get("prompt") or "")
+            bg_raw = item.get("background", default_bg)
+            bg = str(bg_raw if bg_raw is not None else "").strip().lower() in ("true", "1", "yes")
+            bg_attr = ' background="true"' if bg else ""
+            wt_raw = item.get("worktree", default_wt)
+            wt_attr = ""
+            if wt_raw is not None and str(wt_raw).strip() != "":
+                wt_low = str(wt_raw).strip().lower()
+                if wt_low in ("true", "1", "yes"):
+                    wt_attr = ' worktree="true"'
+                elif wt_low in ("false", "0", "no"):
+                    wt_attr = ' worktree="false"'
+            team_raw = item.get("team") or item.get("group") or default_team or ""
+            team_clean = _esc_attr(str(team_raw).strip()) if str(team_raw).strip() else ""
+            team_attr = f' team="{team_clean}"' if team_clean else ""
+            if system:
+                return f'<tool:subagent name="{s_name}" system="{system}"{bg_attr}{wt_attr}{team_attr}>{task}</tool:subagent>'
+            return f'<tool:subagent name="{s_name}"{bg_attr}{wt_attr}{team_attr}>{task}</tool:subagent>'
+
+        sub_list = None
+        for list_key in ("subagents", "agents", "tasks"):
+            cand = args.get(list_key)
+            if isinstance(cand, str) and cand.strip().startswith("["):
+                try:
+                    cand = json.loads(cand)
+                except Exception:
+                    cand = None
+            if isinstance(cand, list) and cand:
+                sub_list = cand
+                break
+
+        if isinstance(sub_list, list):
+            default_bg = args.get("background")
+            default_wt = args.get("worktree")
+            default_team = args.get("team") or args.get("group")
+            tags = [
+                _format_one_subagent(sub if isinstance(sub, dict) else {"task": str(sub)}, default_bg, default_wt, default_team)
+                for sub in sub_list
+                if sub
+            ]
+            if tags:
+                return "\n".join(tags)
+
+        return _format_one_subagent(args)
     elif name == "exit_plan_mode":
         plan_body = str(args.get("plan") or args.get("content") or args.get("text") or "")
         return f'<tool:exit_plan_mode>{plan_body}</tool:exit_plan_mode>'

@@ -113,6 +113,8 @@ const SLASH_COMMANDS = [
   { cmd: "/memory", icon: "file-text", desc: "View and manage cross-session project memory (.cmdaicode/memory.md)" },
   { cmd: "/rules", icon: "file-text", desc: "View and edit project instructions (AGENTS.md)" },
   { cmd: "/system", icon: "sparkles", desc: "Pick, create or switch system prompt" },
+  { cmd: "/loop", icon: "history", desc: "Schedule recurring prompts on an interval" },
+  { cmd: "/summarizing", icon: "minimize", desc: "Configure automatic context summarizing" },
 ];
 
 function getSlashCommandIconHtml(iconKey) {
@@ -215,8 +217,10 @@ const state = {
   })),
   reasoningLevel: "medium",
   capabilityCache: new Map(),
-  isGenerating: false,
+isGenerating: false,
   activeAbortController: null,
+  turnChanges: [],
+  turnChangesTurnId: "",
   secondaryView: null,
   openSubapps: [],
   acItems: [],
@@ -711,7 +715,9 @@ function startNewConversation(forceNewTab = true) {
   if (tlDots) tlDots.innerHTML = "";
   document.getElementById("timeline-rail")?.classList.remove("has-items");
   if (typeof hideTimelineTooltip === "function") hideTimelineTooltip();
-  if (typeof renderComposerTodoBar === "function") renderComposerTodoBar([]);
+if (typeof renderComposerTodoBar === "function") renderComposerTodoBar([]);
+  state.turnChanges = [];
+  if (typeof hideComposerChangesBar === "function") hideComposerChangesBar();
   if (typeof clearSessionChanges === "function") clearSessionChanges();
   document.getElementById("hero-welcome")?.classList.remove("hidden-hero");
   rotateHeroTitle();
@@ -726,6 +732,14 @@ async function refreshBootstrap() {
   const resp = await fetch("/api/bootstrap");
   const data = await resp.json();
   state.bootstrap = data;
+  try {
+    if (localStorage.getItem("cmdai_scratch_no_project") === "1") {
+      state.scratchNoProject = true;
+      const lbl = document.getElementById("ctx-workdir-label");
+      if (lbl) lbl.textContent = "Without Project";
+      document.getElementById("ctx-branch-wrap")?.classList.add("hidden");
+    }
+  } catch {}
   state.workdir = data.workdir || "";
   state.sessions = data.sessions || [];
   state.workspaces = data.workspaces || [];
@@ -826,7 +840,8 @@ function renderWorkspacesSidebar() {
 
   const scratchSessions = [];
   (state.sessions || []).forEach((s) => {
-    if (s.scratch_no_project || s.dir_name === "Without Project" || s.directory === "__scratch__") {
+    const rawD = String(s.directory || "").replace(/\\/g, "/").toLowerCase();
+    if (s.scratch_no_project || s.dir_name === "Without Project" || s.directory === "__scratch__" || rawD.endsWith("/withoutprojectweb")) {
       scratchSessions.push(s);
       return;
     }
@@ -848,7 +863,7 @@ function renderWorkspacesSidebar() {
   // Always show "Without Project" cleanly at the top of the left sidebar
   {
     const isScratchActive = Boolean(state.scratchNoProject);
-    const isScratchExpanded = state.expandedWorkspaces.has("__scratch__") || (isScratchActive && scratchSessions.length > 0);
+    const isScratchExpanded = state.expandedWorkspaces.has("__scratch__");
     const sGroupEl = document.createElement("div");
     sGroupEl.className = `ws-group${isScratchExpanded ? " expanded" : ""}`;
     const sHeaderRow = document.createElement("div");
@@ -864,10 +879,10 @@ function renderWorkspacesSidebar() {
       </button>
     `;
     sHeaderRow.querySelector(".ws-folder-left").addEventListener("click", () => {
-      if (state.expandedWorkspaces.has("__scratch__")) state.expandedWorkspaces.delete("__scratch__");
-      else state.expandedWorkspaces.add("__scratch__");
-      startScratchWithoutProject();
-      renderSessions();
+      const nowExpanded = !state.expandedWorkspaces.has("__scratch__");
+      if (nowExpanded) state.expandedWorkspaces.add("__scratch__");
+      else state.expandedWorkspaces.delete("__scratch__");
+      sGroupEl.classList.toggle("expanded", nowExpanded);
     });
     sHeaderRow.querySelector(".ws-add-chat-btn").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -878,7 +893,7 @@ function renderWorkspacesSidebar() {
     sGroupEl.appendChild(sHeaderRow);
     if (scratchSessions.length) {
       const sChildren = document.createElement("div");
-      sChildren.className = "ws-sessions-list";
+      sChildren.className = "ws-sessions-wrap";
       scratchSessions.slice(0, 8).forEach((s) => sChildren.appendChild(createSessionRowEl(s, false)));
       sGroupEl.appendChild(sChildren);
     }
@@ -2848,6 +2863,135 @@ function syncChatBottomPadding() {
   msgs.style.paddingBottom = `${Math.max(190, h + 32)}px`;
 }
 
+function showComposerChangesBar() {
+  const bar = document.getElementById("composer-changes-bar");
+  if (!bar) return;
+  bar.classList.remove("hidden");
+  syncChatBottomPadding();
+}
+
+function hideComposerChangesBar() {
+  const bar = document.getElementById("composer-changes-bar");
+  const wrap = document.getElementById("ctx-changes-wrap");
+  if (wrap) wrap.classList.add("hidden");
+  if (!bar) return;
+  bar.classList.add("hidden");
+  bar.innerHTML = "";
+  syncChatBottomPadding();
+}
+
+function renderComposerChangesBar(changes) {
+  const bar = document.getElementById("composer-changes-bar");
+  const wrap = document.getElementById("ctx-changes-wrap");
+  const lbl = document.getElementById("ctx-changes-label");
+  const btn = document.getElementById("btn-ctx-changes");
+  if (!bar) return;
+  const list = Array.isArray(changes) && changes.length
+    ? changes
+    : (Array.isArray(state.turnChanges) ? state.turnChanges : []);
+  state.turnChanges = list;
+  if (!list.length) {
+    hideComposerChangesBar();
+    return;
+  }
+  if (wrap) wrap.classList.remove("hidden");
+  if (lbl) lbl.textContent = `Changes (${list.length})`;
+  if (btn && !btn.dataset.chgWired) {
+    btn.dataset.chgWired = "1";
+    btn.addEventListener("click", () => {
+      state.changesCollapsed = !state.changesCollapsed;
+      renderComposerChangesBar(state.turnChanges);
+    });
+  }
+  const totalAdd = list.reduce((s, c) => s + Number(c.added || 0), 0);
+  const totalDel = list.reduce((s, c) => s + Number(c.removed || 0), 0);
+  const created = list.filter((c) => String(c.action || "") === "created").length;
+  const collapsed = !!state.changesCollapsed;
+  if (collapsed) {
+    bar.classList.add("hidden");
+    syncChatBottomPadding();
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.style.cssText = "border:none;border-bottom:1px solid var(--border-subtle,rgba(255,255,255,0.08));border-radius:0;margin:0;box-shadow:none;padding:10px 14px;background:var(--bg-composer,transparent);";
+  bar.innerHTML = `
+    <div class="changes-head" style="display:flex;align-items:center;gap:8px;">
+      <span class="changes-title">${list.length} file${list.length === 1 ? "" : "s"} changed</span>
+      <span class="changes-sub"><span class="fc-add">+${totalAdd}</span> <span class="fc-del">-${totalDel}</span>${created ? ` · ${created} new` : ""}</span>
+      <span class="changes-head-actions" style="margin-left:auto;display:flex;gap:6px;">
+        <button type="button" class="ed-action-btn small primary" data-chg-all="approve">Approve all</button>
+        <button type="button" class="ed-action-btn small" data-chg-all="revert">Revert all</button>
+      </span>
+    </div>
+    <div class="changes-list" style="margin-top:6px;">
+      ${list.map((c) => {
+        const p = String(c.path || "");
+        const act = String(c.action || "modified") === "created" ? "new" : "modified";
+        return `
+          <div class="change-row" data-chg-path="${escapeHtml(p)}" style="background:transparent;border-color:rgba(255,255,255,0.06);">
+            <span class="change-path" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
+            <span class="change-badge ${act}">${act}</span>
+            <span class="change-stats"><span class="fc-add">+${Number(c.added || 0)}</span><span class="fc-del">-${Number(c.removed || 0)}</span></span>
+            <span class="change-actions">
+              <button type="button" class="ed-action-btn small" data-chg-one="approve" data-chg-target="${escapeHtml(p)}">Accept</button>
+              <button type="button" class="ed-action-btn small" data-chg-one="revert" data-chg-target="${escapeHtml(p)}">Revert</button>
+            </span>
+          </div>`;
+      }).join("")}
+    </div>
+  `;
+  bar.querySelectorAll("[data-chg-all]").forEach((btn) => {
+    btn.addEventListener("click", () => resolveTurnChanges(btn.dataset.chgAll, []));
+  });
+  bar.querySelectorAll("[data-chg-one]").forEach((btn) => {
+    btn.addEventListener("click", () => resolveTurnChanges(btn.dataset.chgOne, [btn.dataset.chgTarget]));
+  });
+  const cs = document.getElementById("chat-scroll");
+  if (cs) cs.scrollTop = cs.scrollHeight;
+  syncChatBottomPadding();
+}
+
+async function resolveTurnChanges(mode, paths) {
+  const allPaths = (state.turnChanges || []).map((c) => String(c.path || "")).filter(Boolean);
+  const targets = Array.isArray(paths) && paths.length ? paths.filter(Boolean) : allPaths;
+  const isAll = !Array.isArray(paths) || !paths.length;
+  const url = mode === "revert" ? "/api/agent/changes/revert" : "/api/agent/changes/apply";
+  const body = isAll ? { paths: targets, all: true } : { paths: targets };
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (mode === "revert") {
+      const done = Array.isArray(data.reverted) && data.reverted.length ? data.reverted : targets;
+      if (isAll && !(Array.isArray(data.failed) && data.failed.length)) {
+        state.turnChanges = [];
+      } else if (done.length) {
+        state.turnChanges = (state.turnChanges || []).filter((c) => !done.includes(String(c.path || "")));
+      }
+      if (Array.isArray(data.failed) && data.failed.length) {
+        toast(`Reverted ${done.length}, failed: ${data.failed.join(", ")}`);
+      } else {
+        toast(`Reverted ${done.length || targets.length} file${(done.length || targets.length) === 1 ? "" : "s"}`);
+      }
+    } else {
+      const approved = Array.isArray(data.approved) && data.approved.length ? data.approved : targets;
+      if (isAll) {
+        state.turnChanges = [];
+      } else if (approved.length) {
+        state.turnChanges = (state.turnChanges || []).filter((c) => !approved.includes(String(c.path || "")));
+      }
+      toast(`Approved ${approved.length || targets.length} file${(approved.length || targets.length) === 1 ? "" : "s"}`);
+    }
+  } catch (_) {
+    toast(`Failed to ${mode} changes`);
+  }
+  renderComposerChangesBar(state.turnChanges);
+  await refreshBootstrap().catch(() => {});
+}
+
 function renderComposerTodoBar(todos) {
   const wrap = document.getElementById("ctx-tasks-wrap");
   const lbl = document.getElementById("ctx-tasks-label");
@@ -3025,7 +3169,9 @@ async function dispatchAgentPrompt(promptText, attachedImages = null) {
     renderTopbarTabs();
   }
 
-  setGeneratingUI(true);
+setGeneratingUI(true);
+  state.turnChanges = [];
+  if (typeof hideComposerChangesBar === "function") hideComposerChangesBar();
   const ctrl = new AbortController();
   state.activeAbortController = ctrl;
   renderWorkspacesSidebar();
@@ -3119,7 +3265,17 @@ async function dispatchAgentPrompt(promptText, attachedImages = null) {
         }
         else if (ev.type === "tool_start") card.startTool(ev);
         else if (ev.type === "tool_finish") { card.finishTool(ev); const cs = document.getElementById("chat-scroll"); if (cs) cs.scrollTop = cs.scrollHeight; }
-        else if (ev.type === "todo_update") renderComposerTodoBar(ev.todos || []);
+else if (ev.type === "todo_update") renderComposerTodoBar(ev.todos || []);
+        else if (ev.type === "file_changes") {
+          const incoming = Array.isArray(ev.changes) ? ev.changes : [];
+          if (ev.turn_id) state.turnChangesTurnId = String(ev.turn_id);
+          const merged = Array.isArray(state.turnChanges) ? [...state.turnChanges] : [];
+          for (const ch of incoming) {
+            const p = String(ch.path || "");
+            if (p && !merged.some((c) => String(c.path || "") === p)) merged.push(ch);
+          }
+          renderComposerChangesBar(merged);
+        }
         else if (ev.type === "approval_request") showApprovalBar(ev);
         else if (ev.type === "diff_proposal") card.showDiff(ev.diff);
         else if (ev.type === "shot_captured") card.addShotCapture(ev);
@@ -3128,8 +3284,13 @@ async function dispatchAgentPrompt(promptText, attachedImages = null) {
           const cs = document.getElementById("chat-scroll");
           if (cs && cs.scrollHeight - cs.scrollTop - cs.clientHeight < 220) cs.scrollTop = cs.scrollHeight;
         }
-        else if (ev.type === "done") {
+else if (ev.type === "done") {
           card.setDone(ev.text || null);
+          if (Array.isArray(ev.turn_changes)) {
+            state.turnChanges = ev.turn_changes;
+            if (ev.turn_id) state.turnChangesTurnId = String(ev.turn_id);
+            renderComposerChangesBar(ev.turn_changes);
+          }
           document.getElementById("composer-approval-bar")?.classList.add("hidden");
           document.querySelector(".composer-shell-frame")?.classList.remove("hidden");
           const cs = document.getElementById("chat-scroll");
@@ -3186,6 +3347,27 @@ async function sendPrompt() {
 
   inp.value = "";
   autoResizeComposer();
+
+  // Immediately show the new session tile in the sidebar under the active project / Without Project
+  if (raw && (!state.activeSessionId || !(state.sessions || []).some((s) => s.id === state.activeSessionId))) {
+    const tempId = state.activeSessionId || `pending_${Date.now()}`;
+    state.activeSessionId = tempId;
+    const isScratch = Boolean(state.scratchNoProject);
+    state.sessions = [
+      {
+        id: tempId,
+        title: raw.slice(0, 42),
+        directory: isScratch ? "__scratch__" : (state.workdir || ""),
+        dir_name: isScratch ? "Without Project" : "",
+        scratch_no_project: isScratch,
+        updated_at: "just now",
+      },
+      ...(state.sessions || []).filter((s) => s.id !== tempId),
+    ];
+    state.expandedWorkspaces.add(isScratch ? "__scratch__" : normalizePathKey(state.workdir));
+    renderSessions();
+  }
+
   await dispatchAgentPrompt(raw);
 }
 
@@ -3736,6 +3918,23 @@ async function runSlashCommand(rawInput) {
       return true;
     case "/plugins":
       await openPluginsModal();
+      return true;
+    case "/oauth":
+      showToast("OAuth Accounts: manage connected OpenRouter / GitHub Copilot / OpenCode Zen accounts via /oauth in TUI or Settings.");
+      await openSecondaryPanel("settings");
+      return true;
+    case "/loop": {
+      const lm = document.getElementById("loop-modal");
+      const inp = document.getElementById("loop-prompt-input");
+      if (inp) inp.value = arg || "";
+      if (lm) lm.style.display = "flex";
+      return true;
+    }
+    case "/summarizing":
+      showToast("Context Summarizing: auto-compacts long sessions.");
+      return true;
+    case "/usage":
+      await openSecondaryPanel("stats");
       return true;
     case "/memory":
       await openMemoryModal();
@@ -4755,8 +4954,18 @@ function applyModePermissionsToUI(modeVal) {
   setSegValue("set-perm-command", perms.command || "ask");
 }
 
-function startScratchWithoutProject() {
+async function startScratchWithoutProject() {
   state.scratchNoProject = true;
+  try { localStorage.setItem("cmdai_scratch_no_project", "1"); } catch {}
+  try {
+    const r = await fetch("/api/workspace/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workdir: "__withoutprojectweb__", create_if_missing: true }),
+    });
+    const sw = await r.json().catch(() => ({}));
+    if (sw && sw.workdir) state.workdir = sw.workdir;
+  } catch {}
   startNewConversation(true);
   const lbl = document.getElementById("ctx-workdir-label");
   if (lbl) lbl.textContent = "Without Project";

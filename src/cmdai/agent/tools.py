@@ -531,22 +531,38 @@ def tool_search(
         except re.error:
             compiled_re = None
 
-    def _line_matches(line_str: str) -> bool:
-        if query in line_str:
-            return True
-        if compiled_re is not None and compiled_re.search(line_str):
-            return True
-        return False
+    def _match_span(line_str: str) -> Optional[Tuple[int, int]]:
+        idx = line_str.find(query) if query else -1
+        if idx != -1:
+            return (idx, idx + len(query))
+        if compiled_re is not None:
+            m = compiled_re.search(line_str)
+            if m is not None:
+                return m.span()
+        return None
+
+    def _snippet_around(line_str: str, span: Tuple[int, int], max_len: int = 300) -> str:
+        s = line_str.strip()
+        if len(s) <= max_len:
+            return s
+        center = (span[0] + span[1]) // 2
+        half = max_len // 2
+        start = max(0, min(center - half, len(s) - max_len))
+        end = start + max_len
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(s) else ""
+        return f"{prefix}{s[start:end]}{suffix}"
 
     def _scan_file(file_path: str, acc: List[Dict[str, Any]]) -> None:
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as file_obj:
                 for line_num, line in enumerate(file_obj, 1):
-                    if _line_matches(line):
+                    span = _match_span(line)
+                    if span is not None:
                         acc.append({
                             "file": ctx.rel_path(file_path),
                             "line": line_num,
-                            "content": line.strip(),
+                            "content": _snippet_around(line, span),
                         })
                         if len(acc) >= 50:
                             break
@@ -558,10 +574,17 @@ def tool_search(
         if os.path.isfile(full_path):
             _scan_file(full_path, results)
         else:
-            ignored = {".git", "node_modules", ".venv", "__pycache__", ".cmdai_code_project", ".cmdaicode", ".cmdai"}
+            ignored = {
+                ".git", "node_modules", ".venv", "__pycache__",
+                ".cmdai_code_project", ".cmdaicode", ".cmdai",
+                "dist", "build", "out", ".next", ".nuxt", "target", "coverage",
+            }
             for root, dirs, files in os.walk(full_path):
                 dirs[:] = [d for d in dirs if d not in ignored]
                 for f in files:
+                    low_f = f.lower()
+                    if low_f.endswith((".min.js", ".min.css", ".map")):
+                        continue
                     _scan_file(os.path.join(root, f), results)
                     if len(results) >= 50:
                         break
@@ -605,62 +628,86 @@ def tool_command(
     if background:
         return BackgroundTaskManager.get_instance().spawn(cmd, active_cwd, session_id=s_id)
 
+    from .tasks import BackgroundTaskManager, _decode_log_bytes
+
     temp_dir = tempfile.gettempdir()
     import uuid as _uuid
     log_path = os.path.join(temp_dir, f"cmdai_fg_{_uuid.uuid4().hex[:8]}.log")
-    log_file = open(log_path, "w+", encoding="utf-8", errors="replace")
+    log_file = open(log_path, "w+b")
 
     creation_flags = 0
     if os.name == "nt":
         creation_flags = 0x08000000
 
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["NO_COLOR"] = "1"
+
+    mgr = BackgroundTaskManager.get_instance()
+    mgr.register_foreground(cmd, log_path, cwd=active_cwd)
+    keep_log_file = False
+
     try:
-        proc = subprocess.Popen(
-            cmd,
-            shell=True,
-            cwd=active_cwd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            creationflags=creation_flags,
-        )
-    except Exception as e:
-        log_file.close()
-        return {"success": False, "cmd": cmd, "error": str(e)}
-
-    start = time.time()
-    while proc.poll() is None:
-        if detach_check and detach_check():
-            adopted = BackgroundTaskManager.get_instance().adopt(cmd, proc, log_path, session_id=s_id)
-            try:
-                log_file.close()
-            except Exception:
-                pass
-            return {
-                "success": True,
-                "background": True,
-                "task_id": adopted["task_id"],
-                "pid": proc.pid,
-                "cmd": cmd,
-                "message": f"Command moved to background as {adopted['task_id']}.",
-            }
-        if time.time() - start > timeout:
-            try:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    proc.kill()
-            except Exception:
-                pass
-            log_file.seek(0)
-            out = log_file.read()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                cwd=active_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=creation_flags,
+            )
+        except Exception as e:
             log_file.close()
-            return {"success": False, "cmd": cmd, "error": f"Command timed out after {timeout}s", "stdout": out}
-        time.sleep(0.1)
+            return {"success": False, "cmd": cmd, "error": str(e)}
 
-    log_file.seek(0)
-    out = log_file.read()
-    log_file.close()
+        start = time.time()
+        while proc.poll() is None:
+            if detach_check and detach_check():
+                adopted = mgr.adopt(cmd, proc, log_path, session_id=s_id, cwd=active_cwd)
+                keep_log_file = True
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+                return {
+                    "success": True,
+                    "background": True,
+                    "task_id": adopted["task_id"],
+                    "pid": proc.pid,
+                    "cmd": cmd,
+                    "message": f"Command moved to background as {adopted['task_id']}.",
+                }
+            if time.time() - start > timeout:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        proc.kill()
+                except Exception:
+                    pass
+                log_file.flush()
+                log_file.seek(0)
+                out = _decode_log_bytes(log_file.read())
+                log_file.close()
+                return {"success": False, "cmd": cmd, "error": f"Command timed out after {timeout}s", "stdout": out}
+            time.sleep(0.1)
+
+        log_file.flush()
+        log_file.seek(0)
+        out = _decode_log_bytes(log_file.read())
+        log_file.close()
+    finally:
+        mgr.unregister_foreground(log_path)
+        if not keep_log_file:
+            try:
+                if os.path.exists(log_path):
+                    os.remove(log_path)
+            except Exception:
+                pass
 
     if proc.returncode == 0:
         for sub_cmd in re.split(r"&&|;", cmd):

@@ -573,26 +573,43 @@ class SettingsModal(ModalScreen[bool]):
             blk[key] = self._cycle_list(choices, cur, step)
         self.settings.save_config()
 
-    def _get_mode_perm(self, pkey: str, default_val: str) -> str:
+    def _get_mode_perm(self, pkey: str, default_val: str, mode_id: Optional[str] = None) -> str:
+        target_mode = (mode_id or self._perm_mode or "auto").lower()
         by_mode = self.settings.config.get("permissions_by_mode") or {}
         if isinstance(by_mode, dict):
-            m_dict = by_mode.get(self._perm_mode)
+            m_dict = by_mode.get(target_mode)
             if isinstance(m_dict, dict) and pkey in m_dict:
-                return str(m_dict[pkey] or default_val).lower()
+                v = m_dict[pkey]
+                if isinstance(v, dict):
+                    return str(v.get("*", default_val) or default_val).lower()
+                return str(v or default_val).lower()
         perms = self.settings.config.get("permissions") or {}
-        return str(perms.get(pkey, default_val) or default_val).lower()
+        v = perms.get(pkey, default_val)
+        if isinstance(v, dict):
+            return str(v.get("*", default_val) or default_val).lower()
+        return str(v or default_val).lower()
 
-    def _cycle_mode_perm(self, pkey: str, default_val: str, step: int) -> None:
+    def _cycle_mode_perm(self, pkey: str, default_val: str, step: int, mode_id: Optional[str] = None) -> None:
+        target_mode = (mode_id or self._perm_mode or "auto").lower()
         by_mode = self.settings.config.setdefault("permissions_by_mode", {})
-        m_dict = by_mode.setdefault(self._perm_mode, {})
-        cur = self._get_mode_perm(pkey, default_val)
+        m_dict = by_mode.setdefault(target_mode, {})
+        cur = self._get_mode_perm(pkey, default_val, mode_id=target_mode)
         nxt = self._cycle_list(["allow", "ask", "deny"], cur, step)
         m_dict[pkey] = nxt
+        self.settings.config.setdefault("mode_permission_presets", {})[target_mode] = "custom"
 
         active_mode = str(self.settings.config.get("agent", {}).get("mode") or "auto").lower()
-        if self._perm_mode == active_mode:
+        if target_mode == active_mode:
             self.settings.config.setdefault("permissions", {})[pkey] = nxt
         self.settings.save_config()
+
+    def _cycle_mode_preset(self, mode_id: str, step: int) -> None:
+        options = ["ask all", "partial", "bypass", "custom"] if mode_id == "plan" else ["partial", "bypass", "ask all", "custom"]
+        cur = self.settings.get_mode_permission_preset(mode_id)
+        nxt = self._cycle_list(options, cur, step)
+        self.settings.set_mode_permission_preset(mode_id, nxt)
+        self._catalog = self._build_catalog()
+        self._rebuild_list()
 
     def cycle_perm_mode(self, step: int = 1) -> None:
         modes = ["auto", "plan", "code"]
@@ -722,6 +739,26 @@ class SettingsModal(ModalScreen[bool]):
                 "kind": "bool",
                 "get": lambda: _bool(bool(self.settings.config.get("settings", {}).get("enable_thinking_animation", True))),
                 "act": lambda _step: self._toggle_bool_path("settings", "enable_thinking_animation", True),
+            },
+            {
+                "id": "agent_enable_teams",
+                "tab": "session",
+                "group": "Subagents & Teams",
+                "label": "Subagent Teams",
+                "desc": "Allow API models to group subagents into collaborative teams with private DMs and reactive wakeup.",
+                "kind": "bool",
+                "get": lambda: _bool(bool(self.settings.config.get("settings", {}).get("enable_teams", True))),
+                "act": lambda _step: self._toggle_bool_path("settings", "enable_teams", True),
+            },
+            {
+                "id": "agent_enable_worktree",
+                "tab": "session",
+                "group": "Subagents & Teams",
+                "label": "Subagent Worktrees",
+                "desc": "Isolate each subagent in its own git worktree branch (disabled by default; uses per-file write locks instead).",
+                "kind": "bool",
+                "get": lambda: _bool(bool(self.settings.config.get("settings", {}).get("enable_worktree", False))),
+                "act": lambda _step: self._toggle_bool_path("settings", "enable_worktree", False),
             },
             {
                 "id": "ui_timestamps",
@@ -954,26 +991,6 @@ class SettingsModal(ModalScreen[bool]):
             },
         ]
 
-        perm_specs = [
-            ("read", "Read File Permission", "Permission policy for the 'read' file inspection tool.", "allow"),
-            ("ls", "List Directory Permission", "Permission policy for the 'ls' directory listing tool.", "allow"),
-            ("glob", "Glob Search Permission", "Permission policy for pattern file matching ('glob').", "allow"),
-            ("search", "Text Search Permission", "Permission policy for content grep ('search').", "allow"),
-            ("write", "Write File Permission", "Permission policy for creating/overwriting files ('write').", "ask"),
-            ("edit", "Edit File Permission", "Permission policy for patching existing files ('edit').", "ask"),
-        ]
-        for pkey, plabel, pdesc, pdef in perm_specs:
-            items.append({
-                "id": f"perm_{pkey}",
-                "tab": "session",
-                "group": "Tool Permissions",
-                "label": plabel,
-                "desc": pdesc,
-                "kind": "cycle",
-                "get": lambda pk=pkey, pd=pdef: self._get_mode_perm(pk, pd),
-                "act": lambda step, pk=pkey, pd=pdef: self._cycle_mode_perm(pk, pd, step),
-            })
-
         # ── KEYBINDS ─────────────────────────────────────────────────────────
         for spec in KEYBIND_SPECS:
             kb_id = spec["id"]
@@ -990,6 +1007,45 @@ class SettingsModal(ModalScreen[bool]):
             })
 
         # ── SYSTEM ───────────────────────────────────────────────────────────
+        mode_perm_specs = [
+            ("auto", "Auto Mode", "Permission preset for Auto mode (partial / bypass / ask all / custom)."),
+            ("code", "Code Mode", "Permission preset for Code mode (partial / bypass / ask all / custom)."),
+            ("plan", "Plan Mode", "Permission preset for Plan mode (ask all / partial / bypass / custom)."),
+        ]
+        perm_tool_specs = [
+            ("read", "Read File Permission", "Permission policy for 'read'.", "allow"),
+            ("ls", "List Directory Permission", "Permission policy for 'ls'.", "allow"),
+            ("glob", "Glob Search Permission", "Permission policy for 'glob'.", "allow"),
+            ("search", "Text Search Permission", "Permission policy for 'search'.", "allow"),
+            ("write", "Write File Permission", "Permission policy for 'write'.", "ask"),
+            ("edit", "Edit File Permission", "Permission policy for 'edit'.", "ask"),
+            ("command", "Command Permission", "Permission policy for shell 'command'.", "ask"),
+        ]
+        for m_id, m_label, m_desc in mode_perm_specs:
+            items.append({
+                "id": f"sys_perm_{m_id}",
+                "tab": "system",
+                "group": "Mode Permissions",
+                "label": m_label,
+                "desc": m_desc,
+                "kind": "cycle",
+                "get": lambda mid=m_id: self.settings.get_mode_permission_preset(mid),
+                "act": lambda step, mid=m_id: self._cycle_mode_preset(mid, step),
+            })
+            if self.settings.get_mode_permission_preset(m_id) == "custom":
+                for pkey, plabel, pdesc, pdef in perm_tool_specs:
+                    dflt = "ask" if m_id == "plan" else pdef
+                    items.append({
+                        "id": f"sys_perm_{m_id}_{pkey}",
+                        "tab": "system",
+                        "group": "Mode Permissions",
+                        "label": f"  ↳ {plabel}",
+                        "desc": f"[{m_label}] {pdesc}",
+                        "kind": "cycle",
+                        "get": lambda pk=pkey, pd=dflt, mid=m_id: self._get_mode_perm(pk, pd, mode_id=mid),
+                        "act": lambda step, pk=pkey, pd=dflt, mid=m_id: self._cycle_mode_perm(pk, pd, step, mode_id=mid),
+                    })
+
         items.extend([
             {
                 "id": "sys_flash_attn",
@@ -1072,6 +1128,36 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda step: self._cycle_path("system", "diag_log_level", ["off", "errors", "warning", "debug"], "errors", step),
             },
             {
+                "id": "sys_idle_sleep_enabled",
+                "tab": "system",
+                "group": "Idle & Power",
+                "label": "Idle Sleep Mode",
+                "desc": "Automatically sleep the UI after inactivity while agents and background tasks keep running.",
+                "kind": "bool",
+                "get": lambda: _bool(bool((self.settings.config.get("settings") or {}).get("idle_sleep_enabled", True))),
+                "act": lambda _step: self._act_toggle_idle_sleep(),
+            },
+            {
+                "id": "sys_idle_sleep_minutes",
+                "tab": "system",
+                "group": "Idle & Power",
+                "label": "Sleep After",
+                "desc": "Minutes of inactivity before entering Sleeping Mode.",
+                "kind": "cycle",
+                "get": lambda: f"{int((self.settings.config.get('settings') or {}).get('idle_sleep_minutes', 15) or 15)} min",
+                "act": lambda step: self._act_cycle_idle_sleep_minutes(step),
+            },
+            {
+                "id": "sys_idle_sleep_wake_on_finish",
+                "tab": "system",
+                "group": "Idle & Power",
+                "label": "Wake on Agent Finish",
+                "desc": "Automatically return to chat when the agent finishes while in Sleeping Mode.",
+                "kind": "bool",
+                "get": lambda: _bool(bool((self.settings.config.get("settings") or {}).get("idle_sleep_wake_on_finish", True))),
+                "act": lambda _step: self._act_toggle_idle_wake_on_finish(),
+            },
+            {
                 "id": "sys_launcher",
                 "tab": "system",
                 "group": "Server & Security",
@@ -1126,6 +1212,31 @@ class SettingsModal(ModalScreen[bool]):
     def _act_install_launcher(self) -> None:
         install_global_launcher(silent=False)
         self._status_notice = ("Global CLI launcher installer finished.", "#8b949e")
+
+    def _notify_idle_sleep_changed(self) -> None:
+        refresh = getattr(self.app, "_refresh_idle_sleep_config", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
+
+    def _act_toggle_idle_sleep(self) -> None:
+        self._toggle_bool_path("settings", "idle_sleep_enabled", True)
+        self._notify_idle_sleep_changed()
+
+    def _act_toggle_idle_wake_on_finish(self) -> None:
+        self._toggle_bool_path("settings", "idle_sleep_wake_on_finish", True)
+        self._notify_idle_sleep_changed()
+
+    def _act_cycle_idle_sleep_minutes(self, step: int) -> None:
+        opts = [5, 10, 15, 30, 60]
+        sdict = self.settings.config.setdefault("settings", {})
+        cur = int(sdict.get("idle_sleep_minutes", 15) or 15)
+        idx = opts.index(cur) if cur in opts else opts.index(15)
+        sdict["idle_sleep_minutes"] = opts[(idx + step) % len(opts)]
+        self.settings.save_config()
+        self._notify_idle_sleep_changed()
 
     # ── Keybinds Helpers ─────────────────────────────────────────────────────
 
@@ -1235,47 +1346,6 @@ class SettingsModal(ModalScreen[bool]):
             if grp_title != last_group:
                 cls = "settings-group-hdr settings-group-hdr-first" if row_idx == 0 else "settings-group-hdr"
                 to_mount.append(Static(self._section_heading(grp_title, avail_w), classes=cls))
-                if it["group"] == "Tool Permissions":
-                    self._rebuild_token += 1
-                    tok = self._rebuild_token
-                    btn_auto = _PermModeBtn(
-                        "auto",
-                        "auto",
-                        id=f"perm-mode-auto-{tok}",
-                        classes="perm-mode-btn is-active" if self._perm_mode == "auto" else "perm-mode-btn",
-                    )
-                    btn_plan = _PermModeBtn(
-                        "plan",
-                        "plan",
-                        id=f"perm-mode-plan-{tok}",
-                        classes="perm-mode-btn is-active" if self._perm_mode == "plan" else "perm-mode-btn",
-                    )
-                    btn_code = _PermModeBtn(
-                        "code",
-                        "code",
-                        id=f"perm-mode-code-{tok}",
-                        classes="perm-mode-btn is-active" if self._perm_mode == "code" else "perm-mode-btn",
-                    )
-                    bar = _PermModeBar(
-                        btn_auto,
-                        btn_plan,
-                        btn_code,
-                        id=f"perm-mode-bar-{tok}",
-                    )
-                    self._perm_btn_map = {"auto": btn_auto, "plan": btn_plan, "code": btn_code}
-                    to_mount.append(bar)
-                    self._row_widgets.append(bar)
-                    self._visible_items.append({
-                        "id": "_perm_mode_bar",
-                        "tab": "session",
-                        "group": "Tool Permissions",
-                        "label": "Permission Mode",
-                        "desc": "Select agent mode (auto / plan / code) to edit its tool permissions (←→ / Enter).",
-                        "kind": "perm_mode",
-                        "get": lambda: self._perm_mode,
-                        "act": lambda step: self.cycle_perm_mode(step),
-                    })
-                    row_idx += 1
                 last_group = grp_title
             row_w = _SettingRow(row_idx, it)
             to_mount.append(row_w)

@@ -217,6 +217,7 @@ def clean_subagent_call(raw: Any) -> Dict[str, str]:
     if not system:
         system = f"You are the autonomous {role} subagent."
 
+    team_name = str(raw.get("team") or raw.get("group") or "").strip()[:48]
     res = dict(raw)
     res.update({
         "name": role,
@@ -226,8 +227,84 @@ def clean_subagent_call(raw: Any) -> Dict[str, str]:
         "system": system,
         "system_prompt": system,
         "background": "true" if is_bg_true else "false",
+        "team": team_name,
     })
     return res
+
+
+def expand_subagent_calls(raw_calls: List[Any]) -> List[Dict[str, Any]]:
+    """Expand a list of subagent tool payloads into individual normalized subagent calls.
+
+    Supports both single-subagent calls (`{"name": ..., "task": ...}`) and
+    multi-subagent calls (`{"subagents": [{"name": ..., "task": ...}, ...]}`),
+    inheriting top-level `background`, `worktree`, and `workdir` defaults when
+    omitted on individual items.
+    """
+    import json
+
+    expanded: List[Dict[str, Any]] = []
+    for raw in (raw_calls or []):
+        if not raw:
+            continue
+        item = raw
+        if isinstance(item, str):
+            try:
+                parsed = json.loads(item)
+                item = parsed
+            except Exception:
+                expanded.append(clean_subagent_call(item))
+                continue
+
+        if isinstance(item, list):
+            for sub in item:
+                if sub:
+                    expanded.append(clean_subagent_call(sub))
+            continue
+
+        if isinstance(item, dict):
+            # Unpack nested JSON/dict payloads if needed before checking for `subagents`
+            unpacked = dict(item)
+            for nest_key in ("live_code", "arguments", "parameters", "input"):
+                val = unpacked.get(nest_key)
+                if isinstance(val, str) and val.strip().startswith("{"):
+                    try:
+                        inner = json.loads(val)
+                        if isinstance(inner, dict):
+                            unpacked = {**unpacked, **inner}
+                    except Exception:
+                        pass
+                elif isinstance(val, dict):
+                    unpacked = {**unpacked, **val}
+
+            sub_list: Any = None
+            for list_key in ("subagents", "agents", "tasks"):
+                candidate = unpacked.get(list_key)
+                if isinstance(candidate, str) and candidate.strip().startswith("["):
+                    try:
+                        candidate = json.loads(candidate)
+                    except Exception:
+                        candidate = None
+                if isinstance(candidate, list) and candidate:
+                    sub_list = candidate
+                    break
+
+            if isinstance(sub_list, list):
+                parent_defaults: Dict[str, Any] = {}
+                for inherit_key in ("background", "worktree", "workdir", "team", "group"):
+                    if inherit_key in unpacked and unpacked[inherit_key] is not None and unpacked[inherit_key] != "":
+                        parent_defaults[inherit_key] = unpacked[inherit_key]
+                for sub in sub_list:
+                    if not sub:
+                        continue
+                    if isinstance(sub, dict):
+                        merged = {**parent_defaults, **sub}
+                    else:
+                        merged = {**parent_defaults, "goal": str(sub)}
+                    expanded.append(clean_subagent_call(merged))
+                continue
+
+        expanded.append(clean_subagent_call(item))
+    return expanded
 
 
 _BARE_RUNNER: Optional["AgentRunner"] = None
@@ -899,6 +976,42 @@ class AgentRunner:
             _normalize_attrs(tool_name, attrs, body)
             raw_matches.append((match.start(), match.end(), tool_name, attrs))
 
+        # DeepSeek DSML syntax: <｜DSML｜invoke name="read" ...> or malformed < | DSML | invoke name="read path="src/player.js" />">
+        dsml_invoke_pattern = re.compile(
+            r'<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s+([^>]+)>(.*?)(?:</\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|$)',
+            re.DOTALL | re.IGNORECASE,
+        )
+        dsml_param_pattern = re.compile(
+            r'<\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</\s*[｜|]\s*DSML\s*[｜|]\s*parameter\s*>',
+            re.DOTALL | re.IGNORECASE,
+        )
+        for match in dsml_invoke_pattern.finditer(text):
+            if _inside_inline_code(match.start()):
+                continue
+            open_tag_body = (match.group(1) or "").strip()
+            inner_body = (match.group(2) or "").strip()
+            nm_m = re.search(r'\bname\s*=\s*["\']?([^\s"\'/>]+)', open_tag_body, re.IGNORECASE)
+            if not nm_m:
+                continue
+            base_name = nm_m.group(1).strip().lower()
+            if base_name.startswith("tool:"):
+                base_name = base_name[5:]
+            tool_name = _NORM_NAMES.get(base_name, base_name)
+            attrs: Dict[str, str] = {}
+            # Parse all key="value" attributes from the remainder of the opening tag
+            # (handles malformed DeepSeek forms like: name="read path="src/player.js" />")
+            rest_tag = open_tag_body[nm_m.end():].lstrip('"\' ').rstrip('/>"\' ')
+            if rest_tag:
+                attrs.update(_parse_attrs(rest_tag))
+            for pm in dsml_param_pattern.finditer(inner_body):
+                pk = pm.group(1).strip().lower()
+                pv = pm.group(2).strip()
+                if pk.startswith("tool:"):
+                    continue
+                attrs[pk] = pv
+            _normalize_attrs(tool_name, attrs, "")
+            raw_matches.append((match.start(), match.end(), tool_name, attrs))
+
         body_pattern = re.compile(
             r'<tool:(\w+)(?:\s+([^>]*?))?\s*/?>(.*?)</(?:tool:)?(?:\1|tool)>',
             re.DOTALL | re.IGNORECASE,
@@ -1051,11 +1164,18 @@ class AgentRunner:
                     segments.append(("text", clean_chunk))
                     last_tool_sig = None
 
-            # Deduplicate immediate identical tool calls (e.g. repeated write calls for same file)
-            cur_path = str(attrs.get("path") or attrs.get("targetfile") or attrs.get("file") or attrs.get("cmd") or "").strip()
-            cur_content = str(attrs.get("content") or attrs.get("code") or attrs.get("codecontent") or "").strip()
+            # Deduplicate immediate identical tool calls (e.g. repeated write calls for same file).
+            # Never collapse consecutive subagents: they carry name/goal instead of path/content.
+            cur_path = str(
+                attrs.get("path") or attrs.get("targetfile") or attrs.get("file") or attrs.get("cmd")
+                or attrs.get("name") or attrs.get("role") or ""
+            ).strip()
+            cur_content = str(
+                attrs.get("content") or attrs.get("code") or attrs.get("codecontent")
+                or attrs.get("goal") or attrs.get("task") or ""
+            ).strip()
             cur_sig = (tool_name, cur_path, cur_content[:100])
-            if last_tool_sig and cur_sig == last_tool_sig:
+            if tool_name != "subagent" and last_tool_sig and cur_sig == last_tool_sig:
                 pos = end
                 continue
 
@@ -1091,32 +1211,30 @@ class AgentRunner:
                 return "deny"
             return "allow"
 
+        ctx = getattr(self, "ctx", None)
+        workdir = getattr(ctx, "workdir", self.workdir) if ctx is not None else self.workdir
+        out_of_workspace = False
+        try:
+            from ..core.sandbox import is_out_of_workspace_tool
+            out_of_workspace, _ = is_out_of_workspace_tool(name, args or {}, workdir)
+        except Exception:
+            out_of_workspace = False
+
         def _resolve_decision(dec: str) -> str:
             d = str(dec or "").lower().strip()
             if d not in ("allow", "ask", "deny"):
                 d = "ask"
-            if mode_low == "auto" and d == "ask":
+            # In auto mode, only allow silently when staying inside the working directory.
+            # Leaving the workspace enforces allow / ask / deny rules.
+            if mode_low == "auto" and d == "ask" and not out_of_workspace:
                 return "allow"
             # In code mode, file edits inside the workspace flow to the live
             # ApprovalBar + post-turn Approve/Remove rollback instead of blocking
             # mid-turn before every write/edit.
-            if mode_low == "code" and d == "ask" and name in ("write", "edit", "multi_edit"):
-                target_path = str((args or {}).get("path") or "").strip()
-                ctx = getattr(self, "ctx", None)
-                workdir = getattr(ctx, "workdir", None) if ctx is not None else None
-                if target_path and workdir:
-                    try:
-                        abs_work = os.path.abspath(workdir)
-                        abs_target = os.path.abspath(os.path.join(abs_work, target_path))
-                        if abs_target == abs_work or abs_target.startswith(abs_work + os.sep):
-                            return "allow"
-                    except Exception:
-                        pass
-                elif target_path and not os.path.isabs(target_path):
-                    return "allow"
+            if mode_low == "code" and d == "ask" and name in ("write", "edit", "multi_edit") and not out_of_workspace:
+                return "allow"
             return d
 
-        ctx = getattr(self, "ctx", None)
         ctx_perms = getattr(ctx, "permissions", None) if ctx is not None else None
         perms: Optional[Dict[str, Any]] = None
         if isinstance(ctx_perms, dict) and ctx_perms:
@@ -1139,6 +1257,8 @@ class AgentRunner:
                     perms = dict(fallback_perms)
 
         if not perms or not isinstance(perms, dict):
+            if out_of_workspace:
+                return "ask"
             if mode_low == "code" and name in self._CMD_ALIASES:
                 return "ask"
             return "allow"
@@ -1150,6 +1270,8 @@ class AgentRunner:
             rule = perms.get("edit")
 
         if rule is None:
+            if out_of_workspace:
+                return "ask"
             if mode_low == "code" and name in self._CMD_ALIASES:
                 return "ask"
             return "allow"
@@ -2020,10 +2142,10 @@ class AgentRunner:
         """
         from .subagents.models import SubagentTask
         from .subagents.orchestrator import SUBAGENT_AVAILABLE_TOOLS, SubagentOrchestrator
-        from .subagents.team_board import TeamBoard
+        from .subagents.team_board import TeamBoard, TeamBoardRegistry
         from .tools import AgentContext
 
-        calls = [clean_subagent_call(c) for c in (calls or []) if c]
+        calls = expand_subagent_calls(calls or [])
         if not calls:
             return {"success": False, "error": "subagent was called without a task", "subagents": []}
 
@@ -2031,23 +2153,49 @@ class AgentRunner:
             self.workdir = self.ctx.workdir
         mode = getattr(self.ctx, "mode", "auto")
         orch = SubagentOrchestrator(engine=None)
-        shared_board = TeamBoard() if len(calls) > 1 else None
+
+        # Teams are available ONLY on API models and when enabled in settings.
+        teams_allowed = not bool(is_local)
+        if teams_allowed:
+            try:
+                from ..core.settings import SettingsManager
+                teams_allowed = bool(
+                    SettingsManager().config.get("settings", {}).get("enable_teams", True)
+                )
+            except Exception:
+                teams_allowed = True
+
+        session_id = str(getattr(self.ctx, "session_id", "") or "default")
+        registry = TeamBoardRegistry.get_instance()
+        ungrouped_count = sum(1 for c in calls if not (teams_allowed and str(c.get("team") or "").strip()))
+        default_shared_board = TeamBoard() if (teams_allowed and ungrouped_count > 1) else None
         tasks: List[SubagentTask] = []
 
         for raw in calls:
             role = raw["role"]
             goal = raw["goal"]
             system = raw["system"]
+            team_name = str(raw.get("team") or "").strip() if teams_allowed else ""
+            if team_name:
+                task_board: Optional[TeamBoard] = registry.get_or_create(session_id, team_name)
+                task_board.register_member(role)
+            else:
+                task_board = default_shared_board
+                if task_board is not None:
+                    task_board.register_member(role)
             call_workdir = normalize_separators(raw.get("workdir") or self.workdir)
             wt_path = ""
             wt_branch = ""
             wt_name = ""
             wt_flag = raw.get("worktree")
-            # Like Claude Code's isolation: worktree: every subagent runs in its
-            # own temporary branch by default. A caller can still opt out with
-            # worktree=false (for a non-git workspace or a truly read-only run).
+            # Worktrees are opt-in via settings (`enable_worktree`, default False) or explicit `worktree=true`.
+            # Collaborative teams share the workspace and serialize conflicting writes via per-file locks.
             if wt_flag is None:
-                use_wt = True
+                try:
+                    from ..core.settings import SettingsManager
+                    use_wt = bool(SettingsManager().config.get("settings", {}).get("enable_worktree", False))
+                except Exception:
+                    use_wt = False
             else:
                 use_wt = str(wt_flag).strip().lower() not in ("false", "0", "no", "off")
             if use_wt:
@@ -2061,7 +2209,7 @@ class AgentRunner:
                         wt_name = str(wt_res.get("name") or "")
                 except Exception:
                     pass
-            task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", "")}
+            task_ctx: Dict[str, Any] = {"workdir": call_workdir, "subagent_id": raw.get("_sid", ""), "team": team_name}
             try:
                 from .subagents.stream import SubagentStream
                 task_ctx["stream"] = SubagentStream(str(raw.get("_sid") or ""))
@@ -2080,7 +2228,7 @@ class AgentRunner:
                 # falls back to SUBAGENT_AVAILABLE_TOOLS when tools is empty.
                 tools=list(SUBAGENT_AVAILABLE_TOOLS),
                 context=task_ctx,
-                team_board=shared_board,
+                team_board=task_board,
             )
             tasks.append(task)
 
@@ -2226,9 +2374,12 @@ class AgentRunner:
             wt_path = str(t_ctx.get("worktree_path") or "")
             wt_name = str(t_ctx.get("worktree_name") or "")
             try:
+                _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                 st = subprocess.run(
                     ["git", "-C", wt_path, "status", "--porcelain"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=15,
+                    creationflags=_flags,
                 )
                 clean = st.returncode == 0 and not (st.stdout or "").strip()
                 if clean:
@@ -2236,11 +2387,15 @@ class AgentRunner:
                     # tree. A commit must keep the branch for review.
                     base_rev = subprocess.run(
                         ["git", "-C", self.workdir, "rev-parse", "HEAD"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=10,
+                        creationflags=_flags,
                     ).stdout.strip()
                     wt_rev = subprocess.run(
                         ["git", "-C", wt_path, "rev-parse", "HEAD"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=10,
+                        creationflags=_flags,
                     ).stdout.strip()
                     clean = bool(base_rev and wt_rev and base_rev == wt_rev)
             except Exception:
@@ -2462,6 +2617,8 @@ class AgentRunner:
                     lines.append(f"Stdout:\n{res['stdout']}")
                 if res.get("stderr"):
                     lines.append(f"Stderr:\n{res['stderr']}")
+                if not res.get("stdout") and not res.get("stderr"):
+                    lines.append("(no output)")
         elif name == "browser":
             if res.get("summary"):
                 lines.append(f"Browser Agent Report ({res.get('steps_count', 0)} steps on {res.get('url', '')}):")
@@ -2737,7 +2894,7 @@ _FULL_DIRECTIVES_BLOCK = (
     "- CRITICAL (ANTI-STALLING): You are an autonomous execution engine, NOT a conversational chatbot. Never output only an announcement of what you plan to do without immediately emitting the corresponding <tool:...> call in the exact same response.\n"
     "- INTERLEAVED EXPLANATIONS & ACTIONS: Always include a brief 1-2 sentence explanation before and between your tool actions, followed by the tool call.\n"
     "- STRUCTURE: Write natural prose before each <tool:...> call, then explain the next finding or final outcome. Do NOT dump a wall of tools without explanations, and never output literal bracket placeholders.\n"
-    "- SUBAGENTS: When the user asks to use or invoke a subagent (e.g. 'wywołaj subagenta', 'use a subagent') or when delegating a review/analysis task, immediately emit `<tool:subagent name=\"Code Reviewer\" system=\"Inspect the project files with ls and read, then provide a detailed evaluation.\">task description</tool:subagent>`. You may emit several in one turn — they run one after another on a local model, or all at once on an API model.\n"
+    "- SUBAGENTS: When the user asks to use or invoke a subagent (e.g. 'wywołaj subagenta', 'use a subagent') or when delegating a review/analysis task, immediately emit `<tool:subagent name=\"Code Reviewer\" system=\"Inspect the project files with ls and read, then provide a detailed evaluation.\">task description</tool:subagent>`. To spawn multiple subagents at once in a single tool call, pass `subagents=[{\"name\": ..., \"task\": ..., \"system\": ...}, ...]` (or emit multiple `<tool:subagent>` calls) — they run one after another on a local model, or all at once on an API model.\n"
     "- BACKGROUND EXECUTION (`background=\"true\"`): Only when the user explicitly asks to run a command or subagent in the background, add `background=\"true\"` to `<tool:command cmd=\"...\" background=\"true\" />` or `<tool:subagent name=\"...\" background=\"true\">...</tool:subagent>`.\n"
     "- SUBAGENT CONTRACT: `name` is the short role shown in the UI (e.g. \"Code Reviewer\"). `system` is the prompt you generate for it, so spell out what it must and must not do. The element body is the task itself, and it is the only text the user sees under TASK. Subagents can use every tool you have except spawning more subagents. They cannot ask the user anything, so never give them a task that needs a decision.\n"
     "- AGENT NOTES: a subagent works in its own context. It cannot spawn more subagents and cannot ask the user anything. What reaches you is its final report, plus any notes it chose to send with <tool:agent_note text=\"...\" />, all arriving when the batch finishes. Treat that report as the subagent's answer, synthesize its findings clearly for the user in your own words, and if files were modified, verify with <tool:bugs />.\n"
