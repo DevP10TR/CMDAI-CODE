@@ -152,7 +152,7 @@ Screen {
     background: #161b22;
     border: none;
     padding: 0;
-    margin-bottom: 1;
+    margin-bottom: 0;
 }
 
 #hero-prompt-input, #hero-prompt-input:focus, #hero-prompt-input.-focus {
@@ -196,9 +196,12 @@ Screen {
 }
 
 #hero-meta-right {
-    width: auto;
+    width: 100%;
+    height: 1;
     color: #484f58;
     text-align: right;
+    margin: 0;
+    padding: 0 1;
 }
 
 /* ═════════════════════════════════════════════════════════════
@@ -225,11 +228,12 @@ Screen {
 
 .timeline-dots-scroll {
     width: 100%;
-    height: 1fr;
+    height: auto;
+    max-height: 5;
     background: #000000;
     scrollbar-size-vertical: 0;
     scrollbar-size-horizontal: 0;
-    align: center middle;
+    align: center top;
     margin: 0;
     padding: 0;
 }
@@ -238,13 +242,13 @@ Screen {
     width: 100%;
     height: 1;
     text-align: center;
-    color: #6e7681;
-    display: none;
+    color: #21262d;
+    display: block;
 }
 
 #chat-timeline-rail:hover .timeline-arrow,
 #chat-timeline-rail.hovered .timeline-arrow {
-    display: block;
+    color: #8b949e;
 }
 
 .timeline-arrow:hover {
@@ -308,7 +312,7 @@ Tooltip.-timeline-tooltip {
     /* Left gutter 2, right 0. Was 2 on both sides, which left the cards one
        column narrower than the input below them and made the right margin read
        as 2 over one card and 1 over the other. */
-    padding: 0 0 0 2;
+    padding: 0 0 1 2;
     margin: 0;
     width: 100%;
     height: 1fr;
@@ -736,10 +740,23 @@ HintRow.selected, .cmd-hint.selected {
     color: #ffffff;
 }
 
+#chat-bottom-row {
+    width: 100%;
+    height: 1;
+    margin: 0;
+    padding: 0;
+}
+
+#chat-bottom-row #bottom-status-bar {
+    width: 1fr;
+}
+
 #input-meta-right {
     width: auto;
+    height: 1;
     color: #484f58;
-    text-align: right;
+    text-align: left;
+    margin: 0 1 0 0;
 }
 
 #hero-meta-mic, #input-meta-mic {
@@ -828,6 +845,10 @@ ModalScreen {
     align: center middle;
     background: rgba(0, 0, 0, 0.88);
     color: #e6edf3;
+}
+
+IdleSleepModal {
+    background: #000000;
 }
 
 #modal-dialog {

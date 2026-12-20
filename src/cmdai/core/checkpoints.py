@@ -279,14 +279,17 @@ class CheckpointManager:
         else:
             git_ok = False
             try:
+                _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                 res = subprocess.run(
                     ["git", "diff", "HEAD"],
                     cwd=self.workdir,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=5,
+                    creationflags=_flags,
                 )
                 if res.returncode == 0:
                     git_ok = True
@@ -294,11 +297,13 @@ class CheckpointManager:
                 st_res = subprocess.run(
                     ["git", "status", "--porcelain"],
                     cwd=self.workdir,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=5,
+                    creationflags=_flags,
                 )
                 if st_res.returncode == 0:
                     git_ok = True
@@ -348,7 +353,14 @@ class CheckpointManager:
         if target_manifest is None:
             # Legacy checkpoint fallback without snapshot manifest
             try:
-                subprocess.run(["git", "checkout", "."], cwd=self.workdir, check=True)
+                _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                subprocess.run(
+                    ["git", "checkout", "."],
+                    cwd=self.workdir,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=_flags,
+                    check=True,
+                )
                 self.active_checkpoint_id = checkpoint_id
                 self._save_checkpoints(cps)
                 return True

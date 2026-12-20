@@ -53,11 +53,23 @@ class SubagentStream:
 
     def append(self, kind: str, **data: Any) -> StreamEvent:
         with self._lock:
+            k_str = str(kind or "event")
+            if (
+                k_str in ("text_delta", "thinking_delta")
+                and self._events
+                and self._events[-1].kind == k_str
+                and "text" in data
+                and "text" in self._events[-1].data
+            ):
+                last_ev = self._events[-1]
+                last_ev.data["text"] = str(last_ev.data.get("text") or "") + str(data.get("text") or "")
+                last_ev.timestamp = time.time()
+                return last_ev
             self._seq += 1
             event = StreamEvent(
                 seq=self._seq,
                 agent_id=self.agent_id,
-                kind=str(kind or "event"),
+                kind=k_str,
                 data=dict(data),
             )
             self._events.append(event)

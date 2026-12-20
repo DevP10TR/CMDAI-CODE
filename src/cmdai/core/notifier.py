@@ -22,6 +22,7 @@ def _send_windows_toast(title: str, message: str) -> None:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         p = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=3.0,
             creationflags=flags,
@@ -41,6 +42,7 @@ def _send_windows_toast(title: str, message: str) -> None:
         )
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", balloon_script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=2.0,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,

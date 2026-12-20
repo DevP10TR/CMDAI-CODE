@@ -1,8 +1,155 @@
 import os
+import threading
+import time
 from itertools import count
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Dict, Any, Callable, Optional
+from typing import List, Dict, Any, Callable, Optional, Tuple
 from .models import SubagentTask, SubagentProgress, SubagentResult
+
+
+class _QueuedSemaphore:
+    """Semaphore that reports 1-based queue position when all slots are busy."""
+
+    def __init__(self, limit: int) -> None:
+        self._sem = threading.Semaphore(max(1, int(limit)))
+        self._lock = threading.Lock()
+        self._waiters = 0
+
+    def acquire_with_position(self, on_queued: Optional[Callable[[int], None]] = None) -> None:
+        if self._sem.acquire(blocking=False):
+            return
+        with self._lock:
+            self._waiters += 1
+            pos = self._waiters
+        if on_queued is not None:
+            try:
+                on_queued(pos)
+            except Exception:
+                pass
+        try:
+            self._sem.acquire()
+        finally:
+            with self._lock:
+                self._waiters = max(0, self._waiters - 1)
+
+    def release(self) -> None:
+        self._sem.release()
+
+
+_COMMAND_SEMAPHORE = _QueuedSemaphore(6)
+_BROWSER_SEMAPHORE = _QueuedSemaphore(1)
+_READ_ONLY_SINGLEFLIGHT_TOOLS = frozenset({"read", "ls", "glob", "search", "code_search"})
+_WRITE_LOCK_TOOLS = frozenset({"write", "edit"})
+_SHELL_CMD_TOOLS = frozenset({"command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"})
+_BROWSER_TOOLS = frozenset({"browser", "screenshot", "shots"})
+
+
+class _FileWriteLockManager:
+    """Thread-safe per-path write lock so concurrent edits to the same file serialize cleanly."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: Dict[str, threading.Lock] = {}
+
+    def _norm_key(self, workdir: str, raw_path: str) -> str:
+        p = str(raw_path or "").strip()
+        if not p:
+            return ""
+        if not os.path.isabs(p) and workdir:
+            p = os.path.join(workdir, p)
+        return os.path.normcase(os.path.abspath(os.path.normpath(p)))
+
+    def acquire(self, workdir: str, raw_path: str) -> Optional[threading.Lock]:
+        key = self._norm_key(workdir, raw_path)
+        if not key:
+            return None
+        with self._guard:
+            lk = self._locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._locks[key] = lk
+        lk.acquire()
+        return lk
+
+
+class _SingleFlightToolCache:
+    """Deduplicate identical concurrent read-only/command tool calls and cache briefly (2s)."""
+
+    def __init__(self, ttl_seconds: float = 2.0) -> None:
+        self._ttl = ttl_seconds
+        self._guard = threading.Lock()
+        self._inflight: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+
+    @staticmethod
+    def make_key(cname: str, cargs: Dict[str, Any], workdir: str) -> Tuple[Any, ...]:
+        norm_wd = os.path.normcase(os.path.abspath(workdir or "."))
+        items = tuple(sorted((str(k), str(v)) for k, v in (cargs or {}).items()))
+        return (cname.lower(), norm_wd, items)
+
+    def invalidate_path(self, workdir: str, raw_path: str) -> None:
+        if not raw_path:
+            return
+        norm_wd = os.path.normcase(os.path.abspath(workdir or "."))
+        p = str(raw_path).strip()
+        abs_p = os.path.normcase(os.path.abspath(os.path.join(norm_wd, p) if not os.path.isabs(p) else p))
+        base = os.path.basename(abs_p)
+        with self._guard:
+            for k in list(self._cache.keys()):
+                if k[1] == norm_wd or any(base and base in str(val) for _, val in k[2]):
+                    self._cache.pop(k, None)
+
+    def run(
+        self,
+        key: Tuple[Any, ...],
+        fn: Callable[[], Dict[str, Any]],
+        allow_ttl_cache: bool = True,
+    ) -> Dict[str, Any]:
+        now = time.monotonic()
+        leader = False
+        slot: Dict[str, Any]
+        with self._guard:
+            if allow_ttl_cache:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    ts, res = cached
+                    if (now - ts) <= self._ttl:
+                        return dict(res)
+                    self._cache.pop(key, None)
+            existing = self._inflight.get(key)
+            if existing is not None:
+                slot = existing
+            else:
+                slot = {"event": threading.Event(), "result": None, "error": None}
+                self._inflight[key] = slot
+                leader = True
+
+        if not leader:
+            slot["event"].wait(timeout=120.0)
+            if slot["error"] is not None:
+                raise slot["error"]
+            res = slot["result"]
+            return dict(res) if isinstance(res, dict) else {"success": False, "error": "empty singleflight result"}
+
+        try:
+            res = fn()
+            with self._guard:
+                slot["result"] = res
+                if allow_ttl_cache and isinstance(res, dict) and res.get("success", True) and "error" not in res:
+                    self._cache[key] = (time.monotonic(), dict(res))
+                self._inflight.pop(key, None)
+                slot["event"].set()
+            return dict(res) if isinstance(res, dict) else res
+        except Exception as exc:
+            with self._guard:
+                slot["error"] = exc
+                self._inflight.pop(key, None)
+                slot["event"].set()
+            raise
+
+
+_FILE_WRITE_LOCKS = _FileWriteLockManager()
+_SINGLE_FLIGHT_CACHE = _SingleFlightToolCache(ttl_seconds=2.0)
 
 # Subagents get every tool the lead agent has, except "subagent" itself (see
 # run_subagent, which discards it from the allowlist). "agent_note" is added
@@ -142,6 +289,7 @@ class SubagentOrchestrator:
         allowed = set(t.lower() for t in (task.tools or SUBAGENT_AVAILABLE_TOOLS))
         if getattr(task, "team_board", None) is not None:
             allowed.add("team_message")
+            allowed.add("message_list")
             allowed.add("team_tasks")
         allowed.discard("subagent")
         allowed.discard("spawn_subagent")
@@ -171,11 +319,19 @@ class SubagentOrchestrator:
         )
 
         team_board = getattr(task, "team_board", None)
-        team_lines = (
-            "- Team Message: <tool:team_message to=\"Role|all\" text=\"...\" /> or <tool:team_message action=\"read\" />\n"
-            "- Team Tasks: <tool:team_tasks action=\"list|add|claim|complete\" id=\"1\" title=\"...\" result=\"...\" />\n"
-            if team_board is not None else ""
-        )
+        if team_board is not None:
+            t_name_lbl = f' "{team_board.team_name}"' if getattr(team_board, "team_name", "") else ""
+            roster_names = [m["role"] for m in team_board.list_members()]
+            roster_str = ", ".join(roster_names) if roster_names else task.role
+            team_lines = (
+                f"- Team{t_name_lbl} Collaboration (members: {roster_str}):\n"
+                "  - List Chats (general + private DMs + unread counts): <tool:message_list /> or <tool:team_message action=\"list\" />\n"
+                "  - Read Chat: <tool:team_message action=\"read\" with=\"Role|all\" />\n"
+                "  - Send Private DM or Group Message: <tool:team_message to=\"Role|all\" text=\"...\" /> (sending a DM to an idle teammate wakes them up!)\n"
+                "  - Team Tasks: <tool:team_tasks action=\"list|add|claim|complete\" id=\"1\" title=\"...\" result=\"...\" />\n"
+            )
+        else:
+            team_lines = ""
         system_content = (
             f"You are {task.role}, a specialized autonomous subagent.\n"
             f"{task.system_prompt}\n\n"
@@ -249,6 +405,7 @@ class SubagentOrchestrator:
             if on_progress:
                 try:
                     elapsed_now = max(0.0, _time.monotonic() - _t0)
+                    is_terminal = status in ("completed", "failed", "cancelled")
                     on_progress(SubagentProgress(
                         role=task.role,
                         status=status,
@@ -257,16 +414,13 @@ class SubagentOrchestrator:
                         thought=thought,
                         goal=task.goal,
                         system_prompt=task.system_prompt,
-                        history=list(history),
-                        findings=list(findings),
+                        history=list(history) if is_terminal else [],
+                        findings=list(findings) if is_terminal else [],
                         note=note,
-                        events=list(events) + list(getattr(task, "events", []) or []),
+                        events=(list(events) + list(getattr(task, "events", []) or [])) if is_terminal else [],
                         elapsed=elapsed_now,
-                        # thinking_elapsed is a reasoning-phase duration, not
-                        # the subagent's runtime. This event carries no phase
-                        # timing (the TUI measures it from the stream), so it
-                        # must stay unset instead of copying elapsed_now.
                         subagent_id=sid,
+                        stream=stream,
                     ))
                 except Exception:
                     pass
@@ -293,255 +447,357 @@ class SubagentOrchestrator:
         failed_tool_counts = {}
         consecutive_tool_failures = 0
 
-        for _turn_idx in count():
-            if max_turns is not None and _turn_idx >= max_turns:
-                break
-            if getattr(task, "abort_requested", False):
-                was_aborted = True
-                last_text = "Subagent was cancelled."
-                break
-
-            sub_history = list(history)
-            if len(sub_history) > 20:
-                # Keep the system prompt, the task, and a longer tail of tool
-                # results. The old cap of 8 (last 6) threw away most tool output,
-                # so a subagent doing real work kept re-reading the same files.
-                sub_history = [sub_history[0], sub_history[1]] + sub_history[-18:]
-            try:
-                # The task travels with the call, so a model backend that runs
-                # its own tools server-side can attribute what ran to the
-                # subagent it ran for. A bare history cannot say that, which is
-                # how server-side tool calls used to vanish: the loop only
-                # understood `<tool:...>` tags in the text, and a model that
-                # calls native tools instead emits none.
-                text = (model_call(sub_history, task) if _takes_task
-                        else model_call(sub_history)) or ""
-            except Exception as e:
-                last_text = f"Subagent {task.role} model error: {e}"
-                break
-
-            if getattr(task, "abort_requested", False):
-                was_aborted = True
-                last_text = "Subagent was cancelled."
-                break
-
-            if not text.strip():
-                has_prior_work = bool(events) or bool(
-                    str(getattr(task, "thinking", "") or "").strip()
-                )
-                if has_prior_work:
-                    history.append({
-                        "role": "user",
-                        "content": (
-                            "You produced only reasoning. Now perform the next "
-                            "concrete step: emit a tool call (e.g. "
-                            "<tool:ls path=\".\" />) or, if the task is complete, "
-                            "write the final report."
-                        ),
-                    })
-                    continue
-                last_text = f"Subagent {task.role} model error: empty response"
-                break
-            if any(text.startswith(p) for p in ("⚠", "Connection error:", "API key required")):
-                last_text = f"Subagent {task.role} model error: {text}"
-                break
-            last_text = text
-            calls = self._extract_calls(text)
-            history.append({"role": "assistant", "content": last_text})
-            if not calls:
-                # The lead agent treats "Let me start by..." as an announcement,
-                # not an answer, and nudges the model to act.  Do the same here
-                # instead of ending the subagent on its first intent-only turn.
-                premature = False
-                try:
-                    from ...core.agent_loop import is_premature_intent_stop
-                    premature = bool(is_premature_intent_stop(
-                        last_text,
-                        task.goal,
-                        turn=_turn_idx + 1,
-                        tools_ran_this_turn=len(events),
-                    ))
-                except Exception:
-                    premature = False
-                if premature:
-                    history.append({
-                        "role": "user",
-                        "content": (
-                            "Continue with the actual tool call; do not stop at "
-                            "announcing intent. Emit the next real <tool:...> call now."
-                        ),
-                    })
-                    continue
-                if (
-                    _turn_idx == 0
-                    and (max_turns is None or max_turns > 1)
-                    and not events
-                    and not any(
-                        isinstance(ev, dict)
-                        and bool(str(ev.get("tool", "") or "").strip())
-                        and ev.get("type") not in ("text", "thinking")
-                        for ev in (getattr(task, "events", None) or [])
-                    )
-                ):
-                    history.append({
-                        "role": "user",
-                        "content": (
-                            "Start by inspecting the workspace files immediately. Emit <tool:ls path=\".\" /> now."
-                        ),
-                    })
-                    continue
-                break
-            done = False
-            for cname, cargs in calls:
+        try:
+            for _turn_idx in count():
+                if max_turns is not None and _turn_idx >= max_turns:
+                    break
                 if getattr(task, "abort_requested", False):
                     was_aborted = True
                     last_text = "Subagent was cancelled."
-                    done = True
                     break
 
-                if cname in ("subagent", "spawn_subagent", "task", "tasks", "bg_task", "background_task"):
-                    history.append({"role": "user", "content": f"[ERROR: Tool '{cname}' is forbidden for subagents. You cannot spawn subagents or background tasks. Execute your task directly using read/edit/write/search.]"})
-                    continue
-                tl = cname.lower().strip()
-                if tl in ("shell", "terminal", "bash", "cmd", "sh", "run_command", "exec"):
-                    cname = "command"
-                elif tl in ("file_read", "read_file"):
-                    cname = "read"
-                elif tl in ("file_write", "write_file"):
-                    cname = "write"
-                elif tl in ("file_edit", "edit_file"):
-                    cname = "edit"
-                if cname not in allowed:
-                    history.append({"role": "user", "content": f"[tool {cname} not allowed for subagents]"})
-                    continue
-                arg_summary = str(
-                    cargs.get("path")
-                    or cargs.get("file")
-                    or cargs.get("filePath")
-                    or cargs.get("target")
-                    or cargs.get("command")
-                    or cargs.get("cmd")
-                    or cargs.get("CommandLine")
-                    or cargs.get("query")
-                    or cargs.get("pattern")
-                    or cargs.get("glob")
-                    or cargs.get("text")
-                    or cargs.get("note")
-                    or (list(cargs.values())[0] if cargs and isinstance(list(cargs.values())[0], str) else "")
-                    or ""
-                )[:80]
-                _emit("running", cname, arg_summary)
+                sub_history = list(history)
+                if len(sub_history) > 20:
+                    # Keep the system prompt, the task, and a longer tail of tool
+                    # results. The old cap of 8 (last 6) threw away most tool output,
+                    # so a subagent doing real work kept re-reading the same files.
+                    sub_history = [sub_history[0], sub_history[1]] + sub_history[-18:]
                 try:
-                    from .stream import stream_from_task
-                    _stream = stream_from_task(task, task.role)
-                    _tid = f"tool_{_turn_idx}_{len(events)}"
-                    if _stream is not None:
-                        _stream.append("tool_start", tool_call_id=_tid, tool=cname, target=arg_summary)
-                except Exception:
-                    _stream = None
-                    _tid = ""
-                try:
-                    if cname == "team_message":
-                        if team_board is None:
-                            res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
-                        else:
-                            act = str(cargs.get("action") or ("read" if not (cargs.get("text") or cargs.get("message") or cargs.get("content")) else "send")).strip().lower()
-                            if act == "read":
-                                unread = str(cargs.get("unread", "true")).strip().lower() not in ("false", "0", "no")
-                                msgs = team_board.read_messages(task.role, unread_only=unread)
-                                res = {"success": True, "messages": msgs}
-                            else:
-                                to_role = str(cargs.get("to") or cargs.get("recipient") or "all").strip()
-                                msg_txt = str(cargs.get("text") or cargs.get("message") or cargs.get("content") or "").strip()
-                                res = team_board.send_message(task.role, to_role, msg_txt)
-                    elif cname == "team_tasks":
-                        if team_board is None:
-                            res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
-                        else:
-                            act = str(cargs.get("action") or "list").strip().lower()
-                            if act == "list":
-                                res = {"success": True, "tasks": team_board.list_tasks()}
-                            elif act == "add":
-                                res = team_board.add_task(
-                                    str(cargs.get("title") or cargs.get("note") or cargs.get("text") or ""),
-                                    owner=str(cargs.get("owner") or ""),
-                                )
-                            elif act == "claim":
-                                tid_raw = cargs.get("id") or cargs.get("task_id") or 0
-                                try:
-                                    res = team_board.claim_task(int(tid_raw), task.role)
-                                except (TypeError, ValueError):
-                                    res = {"success": False, "error": f"Invalid task id: {tid_raw}"}
-                            elif act == "complete":
-                                tid_raw = cargs.get("id") or cargs.get("task_id") or 0
-                                try:
-                                    res = team_board.complete_task(
-                                        int(tid_raw),
-                                        task.role,
-                                        result=str(cargs.get("result") or cargs.get("text") or ""),
-                                    )
-                                except (TypeError, ValueError):
-                                    res = {"success": False, "error": f"Invalid task id: {tid_raw}"}
-                            else:
-                                res = {"success": False, "error": f"Unknown team_tasks action: {act}"}
-                    else:
-                        res = tool_executor(cname, cargs) if tool_executor else {"success": False, "error": "no executor"}
+                    # The task travels with the call, so a model backend that runs
+                    # its own tools server-side can attribute what ran to the
+                    # subagent it ran for. A bare history cannot say that, which is
+                    # how server-side tool calls used to vanish: the loop only
+                    # understood `<tool:...>` tags in the text, and a model that
+                    # calls native tools instead emits none.
+                    text = (model_call(sub_history, task) if _takes_task
+                            else model_call(sub_history)) or ""
                 except Exception as e:
-                    res = {"success": False, "error": str(e)}
-                ok = bool(res.get("success", True)) and "error" not in res
-                events.append({
-                    "tool": cname,
-                    "args": dict(cargs or {}),
-                    "target": arg_summary,
-                    "result": dict(res) if isinstance(res, dict) else {"content": str(res)},
-                    "ok": ok,
-                })
-                try:
-                    if _stream is not None:
-                        _stream.append(
-                            "tool_result",
-                            tool_call_id=_tid,
-                            tool=cname,
-                            target=arg_summary,
-                            result=dict(res) if isinstance(res, dict) else {"content": str(res)},
-                            ok=ok,
+                    last_text = f"Subagent {task.role} model error: {e}"
+                    break
+
+                if getattr(task, "abort_requested", False):
+                    was_aborted = True
+                    last_text = "Subagent was cancelled."
+                    break
+
+                if not text.strip():
+                    has_prior_work = bool(events) or bool(
+                        str(getattr(task, "thinking", "") or "").strip()
+                    )
+                    if has_prior_work:
+                        history.append({
+                            "role": "user",
+                            "content": (
+                                "You produced only reasoning. Now perform the next "
+                                "concrete step: emit a tool call (e.g. "
+                                "<tool:ls path=\".\" />) or, if the task is complete, "
+                                "write the final report."
+                            ),
+                        })
+                        continue
+                    last_text = f"Subagent {task.role} model error: empty response"
+                    break
+                if any(text.startswith(p) for p in ("⚠", "Connection error:", "API key required")):
+                    last_text = f"Subagent {task.role} model error: {text}"
+                    break
+                last_text = text
+                calls = self._extract_calls(text)
+                history.append({"role": "assistant", "content": last_text})
+                if not calls:
+                    # The lead agent treats "Let me start by..." as an announcement,
+                    # not an answer, and nudges the model to act.  Do the same here
+                    # instead of ending the subagent on its first intent-only turn.
+                    premature = False
+                    try:
+                        from ...core.agent_loop import is_premature_intent_stop
+                        premature = bool(is_premature_intent_stop(
+                            last_text,
+                            task.goal,
+                            turn=_turn_idx + 1,
+                            tools_ran_this_turn=len(events),
+                        ))
+                    except Exception:
+                        premature = False
+                    if premature:
+                        history.append({
+                            "role": "user",
+                            "content": (
+                                "Continue with the actual tool call; do not stop at "
+                                "announcing intent. Emit the next real <tool:...> call now."
+                            ),
+                        })
+                        continue
+                    if (
+                        _turn_idx == 0
+                        and (max_turns is None or max_turns > 1)
+                        and not events
+                        and not any(
+                            isinstance(ev, dict)
+                            and bool(str(ev.get("tool", "") or "").strip())
+                            and ev.get("type") not in ("text", "thinking")
+                            for ev in (getattr(task, "events", None) or [])
                         )
-                except Exception:
-                    pass
-                if cname == "agent_note" and ok:
-                    # The executor appended the text to task.notes; surface it in
-                    # the progress stream so the TUI marker and the modal can show
-                    # the note without polling the task object.
-                    _emit("running", "agent_note", str(res.get("note", ""))[:80], note=str(res.get("note", "")))
-                snippet = _format_tool_snippet(cname, res)[:2000]
-                history.append({"role": "user", "content": f"[tool:{cname} result]\n{snippet}"})
-                if not ok:
-                    call_sig = f"{cname}:{arg_summary}"
-                    failed_tool_counts[call_sig] = failed_tool_counts.get(call_sig, 0) + 1
-                    consecutive_tool_failures += 1
-                    if consecutive_tool_failures >= 3:
+                    ):
                         history.append({
                             "role": "user",
                             "content": (
-                                f"[tool:{cname} failed {consecutive_tool_failures} times in a row. "
-                                "Stop retrying the same call. Use a different tool or arguments, "
-                                "or write your final report with what you have.]"
+                                "Start by inspecting the workspace files immediately. Emit <tool:ls path=\".\" /> now."
                             ),
                         })
-                    elif failed_tool_counts[call_sig] >= 2:
+                        continue
+                    break
+                done = False
+                for cname, cargs in calls:
+                    if getattr(task, "abort_requested", False):
+                        was_aborted = True
+                        last_text = "Subagent was cancelled."
+                        done = True
+                        break
+
+                    if cname in ("subagent", "spawn_subagent", "task", "tasks", "bg_task", "background_task"):
+                        history.append({"role": "user", "content": f"[ERROR: Tool '{cname}' is forbidden for subagents. You cannot spawn subagents or background tasks. Execute your task directly using read/edit/write/search.]"})
+                        continue
+                    tl = cname.lower().strip()
+                    if tl in ("shell", "terminal", "bash", "cmd", "sh", "run_command", "exec"):
+                        cname = "command"
+                    elif tl in ("file_read", "read_file"):
+                        cname = "read"
+                    elif tl in ("file_write", "write_file"):
+                        cname = "write"
+                    elif tl in ("file_edit", "edit_file"):
+                        cname = "edit"
+                    if cname not in allowed:
+                        history.append({"role": "user", "content": f"[tool {cname} not allowed for subagents]"})
+                        continue
+                    arg_summary = str(
+                        cargs.get("path")
+                        or cargs.get("file")
+                        or cargs.get("filePath")
+                        or cargs.get("target")
+                        or cargs.get("command")
+                        or cargs.get("cmd")
+                        or cargs.get("CommandLine")
+                        or cargs.get("query")
+                        or cargs.get("pattern")
+                        or cargs.get("glob")
+                        or cargs.get("text")
+                        or cargs.get("note")
+                        or (list(cargs.values())[0] if cargs and isinstance(list(cargs.values())[0], str) else "")
+                        or ""
+                    )[:80]
+                    _emit("running", cname, arg_summary)
+                    try:
+                        from .stream import stream_from_task
+                        _stream = stream_from_task(task, task.role)
+                        _tid = f"tool_{_turn_idx}_{len(events)}"
+                        if _stream is not None:
+                            _stream.append("tool_start", tool_call_id=_tid, tool=cname, target=arg_summary)
+                    except Exception:
+                        _stream = None
+                        _tid = ""
+                    try:
+                        if cname == "message_list":
+                            if team_board is None:
+                                res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
+                            else:
+                                res = {"success": True, "chats": team_board.list_chats(task.role)}
+                        elif cname == "team_message":
+                            if team_board is None:
+                                res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
+                            else:
+                                act = str(cargs.get("action") or ("read" if not (cargs.get("text") or cargs.get("message") or cargs.get("content")) else "send")).strip().lower()
+                                if act == "list":
+                                    res = {"success": True, "chats": team_board.list_chats(task.role)}
+                                elif act == "read":
+                                    unread = str(cargs.get("unread", "false" if cargs.get("with") else "true")).strip().lower() not in ("false", "0", "no")
+                                    with_peer = str(cargs.get("with") or cargs.get("channel") or cargs.get("chat") or "").strip()
+                                    if with_peer:
+                                        msgs = team_board.read_chat(task.role, with_role=with_peer, unread_only=unread)
+                                    else:
+                                        msgs = team_board.read_messages(task.role, unread_only=unread)
+                                    res = {"success": True, "messages": msgs}
+                                else:
+                                    to_role = str(cargs.get("to") or cargs.get("recipient") or "all").strip()
+                                    msg_txt = str(cargs.get("text") or cargs.get("message") or cargs.get("content") or "").strip()
+                                    res = team_board.send_message(task.role, to_role, msg_txt)
+                        elif cname == "team_tasks":
+                            if team_board is None:
+                                res = {"success": False, "error": "No shared TeamBoard attached to this subagent."}
+                            else:
+                                act = str(cargs.get("action") or "list").strip().lower()
+                                if act == "list":
+                                    res = {"success": True, "tasks": team_board.list_tasks()}
+                                elif act == "add":
+                                    res = team_board.add_task(
+                                        str(cargs.get("title") or cargs.get("note") or cargs.get("text") or ""),
+                                        owner=str(cargs.get("owner") or ""),
+                                    )
+                                elif act == "claim":
+                                    tid_raw = cargs.get("id") or cargs.get("task_id") or 0
+                                    try:
+                                        res = team_board.claim_task(int(tid_raw), task.role)
+                                    except (TypeError, ValueError):
+                                        res = {"success": False, "error": f"Invalid task id: {tid_raw}"}
+                                elif act == "complete":
+                                    tid_raw = cargs.get("id") or cargs.get("task_id") or 0
+                                    try:
+                                        res = team_board.complete_task(
+                                            int(tid_raw),
+                                            task.role,
+                                            result=str(cargs.get("result") or cargs.get("text") or ""),
+                                        )
+                                    except (TypeError, ValueError):
+                                        res = {"success": False, "error": f"Invalid task id: {tid_raw}"}
+                                else:
+                                    res = {"success": False, "error": f"Unknown team_tasks action: {act}"}
+                        else:
+                            if not tool_executor:
+                                res = {"success": False, "error": "no executor"}
+                            elif cname in _WRITE_LOCK_TOOLS:
+                                target_path = str((cargs or {}).get("path") or (cargs or {}).get("file") or "")
+                                w_lock = _FILE_WRITE_LOCKS.acquire(workdir, target_path)
+                                try:
+                                    res = tool_executor(cname, cargs)
+                                finally:
+                                    if w_lock is not None:
+                                        w_lock.release()
+                                _SINGLE_FLIGHT_CACHE.invalidate_path(workdir, target_path)
+                            elif cname in _READ_ONLY_SINGLEFLIGHT_TOOLS:
+                                sf_key = _SINGLE_FLIGHT_CACHE.make_key(cname, cargs or {}, workdir)
+                                res = _SINGLE_FLIGHT_CACHE.run(
+                                    sf_key,
+                                    lambda: tool_executor(cname, cargs),
+                                    allow_ttl_cache=True,
+                                )
+                            elif cname in _BROWSER_TOOLS:
+                                def _on_browser_queued(pos: int) -> None:
+                                    _emit("running", "queue", f"· #{pos} in queue")
+                                _BROWSER_SEMAPHORE.acquire_with_position(_on_browser_queued)
+                                try:
+                                    _emit("running", cname, arg_summary)
+                                    res = tool_executor(cname, cargs)
+                                finally:
+                                    _BROWSER_SEMAPHORE.release()
+                            elif cname in _SHELL_CMD_TOOLS:
+                                sf_key = _SINGLE_FLIGHT_CACHE.make_key(cname, cargs or {}, workdir)
+                                def _run_cmd_guarded() -> Dict[str, Any]:
+                                    def _on_cmd_queued(pos: int) -> None:
+                                        _emit("running", "queue", f"· #{pos} in queue")
+                                    _COMMAND_SEMAPHORE.acquire_with_position(_on_cmd_queued)
+                                    try:
+                                        _emit("running", cname, arg_summary)
+                                        return tool_executor(cname, cargs)
+                                    finally:
+                                        _COMMAND_SEMAPHORE.release()
+                                res = _SINGLE_FLIGHT_CACHE.run(
+                                    sf_key,
+                                    _run_cmd_guarded,
+                                    allow_ttl_cache=False,
+                                )
+                            else:
+                                res = tool_executor(cname, cargs)
+                    except Exception as e:
+                        res = {"success": False, "error": str(e)}
+                    ok = bool(res.get("success", True)) and "error" not in res
+                    events.append({
+                        "tool": cname,
+                        "args": dict(cargs or {}),
+                        "target": arg_summary,
+                        "result": dict(res) if isinstance(res, dict) else {"content": str(res)},
+                        "ok": ok,
+                    })
+                    try:
+                        if _stream is not None:
+                            _stream.append(
+                                "tool_result",
+                                tool_call_id=_tid,
+                                tool=cname,
+                                target=arg_summary,
+                                result=dict(res) if isinstance(res, dict) else {"content": str(res)},
+                                ok=ok,
+                            )
+                    except Exception:
+                        pass
+                    if cname == "agent_note" and ok:
+                        # The executor appended the text to task.notes; surface it in
+                        # the progress stream so the TUI marker and the modal can show
+                        # the note without polling the task object.
+                        _emit("running", "agent_note", str(res.get("note", ""))[:80], note=str(res.get("note", "")))
+                    snippet = _format_tool_snippet(cname, res)[:2000]
+                    history.append({"role": "user", "content": f"[tool:{cname} result]\n{snippet}"})
+                    if not ok:
+                        call_sig = f"{cname}:{arg_summary}"
+                        failed_tool_counts[call_sig] = failed_tool_counts.get(call_sig, 0) + 1
+                        consecutive_tool_failures += 1
+                        if consecutive_tool_failures >= 3:
+                            history.append({
+                                "role": "user",
+                                "content": (
+                                    f"[tool:{cname} failed {consecutive_tool_failures} times in a row. "
+                                    "Stop retrying the same call. Use a different tool or arguments, "
+                                    "or write your final report with what you have.]"
+                                ),
+                            })
+                        elif failed_tool_counts[call_sig] >= 2:
+                            history.append({
+                                "role": "user",
+                                "content": (
+                                    f"[tool:{cname} repeated error: '{arg_summary}' failed repeatedly. "
+                                    "Do not retry this exact call; change the arguments or use "
+                                    "another tool, then continue.]"
+                                ),
+                            })
+                    else:
+                        consecutive_tool_failures = 0
+                if team_board is not None and not done:
+                    unread_list = team_board.unread_summary(task.role)
+                    if unread_list:
                         history.append({
                             "role": "user",
                             "content": (
-                                f"[tool:{cname} repeated error: '{arg_summary}' failed repeatedly. "
-                                "Do not retry this exact call; change the arguments or use "
-                                "another tool, then continue.]"
+                                "[Team inbox notification] Unread messages in: "
+                                + ", ".join(unread_list)
+                                + '. Use <tool:message_list /> or <tool:team_message action="read" with="..." /> to read them.'
                             ),
                         })
-                else:
-                    consecutive_tool_failures = 0
-            _emit("running", "thinking", "processing…")
-            if done:
-                break
+                _emit("running", "thinking", "processing…")
+                if done:
+                    # Reactive swarm wakeup: if we are in a multi-member team and not aborted,
+                    # go idle instead of terminating immediately so a teammate's DM can wake us up.
+                    if (
+                        team_board is not None
+                        and getattr(team_board, "team_name", "")
+                        and len(team_board.list_members()) > 1
+                        and not was_aborted
+                        and not getattr(task, "abort_requested", False)
+                    ):
+                        team_board.mark_idle(task.role)
+                        _emit("running", "idle", "Idle")
+                        woken = team_board.wait_for_wakeup_or_team_done(
+                            task.role,
+                            is_aborted=lambda: bool(getattr(task, "abort_requested", False)),
+                        )
+                        if woken:
+                            new_msgs = team_board.read_messages(task.role, unread_only=True)
+                            if new_msgs:
+                                formatted = "\n".join(
+                                    f"- {m['from']} -> {m['to']}: {m['content']}" for m in new_msgs
+                                )
+                                history.append({
+                                    "role": "user",
+                                    "content": (
+                                        "[Team wakeup — new message(s) from your teammate(s)]\n"
+                                        f"{formatted}\n\n"
+                                        "Respond or perform any requested follow-up work, then reply with your updated summary."
+                                    ),
+                                })
+                                done = False
+                                _emit("running", "thinking", "processing…")
+                                continue
+                    break
+        finally:
+            if team_board is not None:
+                team_board.mark_done(task.role)
 
         for line in last_text.splitlines():
             s = line.strip().lstrip("-*• ").strip()
@@ -687,30 +943,43 @@ class SubagentOrchestrator:
         max_turns: Optional[int] = None,
         tool_executor_factory: Optional[Callable[[str], Callable[[str, Dict[str, str]], Dict[str, Any]]]] = None,
     ) -> List[SubagentResult]:
+        import sys
         self._ensure_shared_board(tasks)
         results: List[SubagentResult] = []
-        with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as executor:
-            futures = {
-                executor.submit(self.run_subagent, t, model_call,
-                                tool_executor_factory(t.role) if tool_executor_factory else tool_executor,
-                                max_turns, on_progress): t
-                for t in tasks
-            }
-            for fut in as_completed(futures):
-                try:
-                    res = fut.result()
-                    results.append(res)
-                except Exception as e:
-                    task = futures[fut]
-                    results.append(SubagentResult(
-                        role=task.role,
-                        summary=f"Failed: {e}",
-                        findings=[f"Failed: {e}"],
-                        history=[],
-                        system_prompt=task.system_prompt,
-                        success=False,
-                        status="failed",
-                    ))
+        prev_switch = sys.getswitchinterval()
+        if len(tasks) > 4:
+            try:
+                sys.setswitchinterval(0.002)
+            except Exception:
+                pass
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, len(tasks))) as executor:
+                futures = {
+                    executor.submit(self.run_subagent, t, model_call,
+                                    tool_executor_factory(t.role) if tool_executor_factory else tool_executor,
+                                    max_turns, on_progress): t
+                    for t in tasks
+                }
+                for fut in as_completed(futures):
+                    try:
+                        res = fut.result()
+                        results.append(res)
+                    except Exception as e:
+                        task = futures[fut]
+                        results.append(SubagentResult(
+                            role=task.role,
+                            summary=f"Failed: {e}",
+                            findings=[f"Failed: {e}"],
+                            history=[],
+                            system_prompt=task.system_prompt,
+                            success=False,
+                            status="failed",
+                        ))
+        finally:
+            try:
+                sys.setswitchinterval(prev_switch)
+            except Exception:
+                pass
         return results
 
     def run_concurrent_worktrees(

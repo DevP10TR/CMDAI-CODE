@@ -9,7 +9,7 @@ try:
 except ImportError:
     GGUFReader = None
 
-COMPACTION_THRESHOLD = 0.97
+COMPACTION_THRESHOLD = 0.85
 METADATA_CACHE_FILE = "cache/models_metadata_cache.json"
 
 # Used only when nobody has published a window for the model - not one lookup
@@ -776,10 +776,15 @@ def get_dynamic_context_limit(
     return limit
 
 
-def should_summarize(current_token_count: int, context_limit: int) -> bool:
+def should_summarize(
+    current_token_count: int,
+    context_limit: int,
+    threshold_ratio: Optional[float] = None,
+) -> bool:
     if context_limit <= 0:
         return False
-    threshold = int(context_limit * COMPACTION_THRESHOLD)
+    ratio = COMPACTION_THRESHOLD if threshold_ratio is None else max(0.5, min(0.95, float(threshold_ratio)))
+    threshold = int(context_limit * ratio)
     return current_token_count >= threshold
 
 
@@ -838,9 +843,40 @@ def detect_conversation_language(messages: List[Dict[str, Any]]) -> str:
     return "pl" if score >= 2 else "en"
 
 
+def _extract_text_from_content(content: Any) -> str:
+    """Safely flatten string or multimodal list message content into plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                ptype = str(part.get("type") or "").lower()
+                if ptype in ("image_url", "image"):
+                    parts.append("[image]")
+                else:
+                    txt = str(part.get("text") or part.get("content") or "")
+                    if txt:
+                        parts.append(txt)
+            elif part is not None:
+                parts.append(str(part))
+        return "\n".join(parts)
+    return str(content)
+
+
 def prune_message_for_summarization(msg: Dict[str, Any], max_content_len: int = 1600) -> Dict[str, Any]:
-    role = msg.get("role", "user")
-    content = str(msg.get("content", ""))
+    raw_role = str(msg.get("role", "user") or "user").lower()
+    content = _extract_text_from_content(msg.get("content", ""))
+    if raw_role == "tool":
+        role = "user"
+        if content and not content.lstrip().startswith("[Tool result]"):
+            content = f"[Tool result]\n{content}"
+    elif raw_role in ("user", "assistant", "system"):
+        role = raw_role
+    else:
+        role = "user"
 
     if len(content) > max_content_len:
         head = content[:900]
@@ -873,7 +909,7 @@ def build_summarization_payload(
     pruned_history = []
     total_tokens = 0
     for m in reversed(raw_msgs):
-        m_tok = len(str(m.get("content", "")).split())
+        m_tok = estimate_token_count([m])
         if total_tokens + m_tok <= max_budget_tokens or not pruned_history:
             pruned_history.insert(0, m)
             total_tokens += m_tok

@@ -71,13 +71,16 @@ def verify_code_syntax(filepath: str, content: str) -> Tuple[bool, str]:
             with tempfile.NamedTemporaryFile("w", suffix=ext, encoding="utf-8", delete=False) as tf:
                 tf.write(content)
                 tmp_path = tf.name
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             proc = subprocess.run(
                 [node_bin, "--check", tmp_path],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=3,
+                creationflags=flags,
             )
             if proc.returncode != 0:
                 err_out = (proc.stderr or proc.stdout or "").strip()
@@ -212,15 +215,18 @@ def run_verify_command(workdir: str, command: str, timeout: int = 120) -> Dict[s
         return {"ok": False, "returncode": 1, "elapsed": elapsed, "command": cmd, "output": "\n".join(lines)}
 
     try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         proc = subprocess.run(
             cmd,
             shell=True,
             cwd=wd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=flags,
         )
         elapsed = round(time.perf_counter() - t0, 2)
         combined = "\n".join(part for part in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if part).strip()

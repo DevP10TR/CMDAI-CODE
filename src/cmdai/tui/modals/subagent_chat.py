@@ -1,3 +1,4 @@
+import os
 import time
 from typing import Dict, Any, List, Optional
 from textual import events, on
@@ -62,6 +63,31 @@ SubagentChatModal {
     overflow: hidden hidden;
     scrollbar-size-vertical: 0;
     scrollbar-size-horizontal: 0;
+    layers: base overlay;
+}
+
+#subagent-loading-overlay {
+    layer: overlay;
+    width: 100%;
+    height: 100%;
+    align: center middle;
+    background: #000000;
+}
+
+#subagent-loading-box {
+    width: auto;
+    height: auto;
+    padding: 1 3;
+    background: #0d1117;
+    border: round #30363d;
+    content-align: center middle;
+}
+
+#subagent-loading-label {
+    width: auto;
+    height: auto;
+    color: #e6edf3;
+    text-align: center;
 }
 
 #subagent-chat-scroll {
@@ -312,6 +338,7 @@ class SubagentChatModal(ModalScreen[None]):
         agent_total: int = 1,
         agents: Optional[List[Dict[str, Any]]] = None,
         live_agent: Optional[Any] = None,
+        live_agents: Optional[List[Any]] = None,
         thinking: str = "",
         name: Optional[str] = None,
         id: Optional[str] = None,
@@ -329,7 +356,12 @@ class SubagentChatModal(ModalScreen[None]):
         }]
         self.agent_index = max(1, min(agent_index, len(self.agents)))
         self.agent_total = len(self.agents)
+        self._live_agents: List[Any] = list(live_agents) if live_agents else []
         self.live_agent = live_agent
+        if self.live_agent is None and 0 <= (self.agent_index - 1) < len(self._live_agents):
+            cand_live = self._live_agents[self.agent_index - 1]
+            if cand_live is not None and self._agent_running(cand_live):
+                self.live_agent = cand_live
         self._refresh_timer = None
         # Incremental state for the live window. The window grows the way the
         # lead agent's card grows: new prose and new tools are appended, never
@@ -627,11 +659,59 @@ class SubagentChatModal(ModalScreen[None]):
         return str(payload or ""), 0.0
 
     def _apply_stream_events(self, card: Any, stream: Any, cur: Optional[Dict[str, Any]] = None) -> None:
-        """Apply only the new append-only events, in seq order."""
+        """Apply only the new append-only events, coalescing text/thinking deltas."""
         try:
-            events = stream.since(self._stream_seq) if hasattr(stream, "since") else []
+            if hasattr(stream, "poll_file") and not getattr(self, "_stream_poll_inflight", False):
+                self._stream_poll_inflight = True
+                def _bg_poll(st=stream) -> None:
+                    try:
+                        st.poll_file()
+                    except Exception:
+                        pass
+                    finally:
+                        self._stream_poll_inflight = False
+                import threading as _th
+                _th.Thread(target=_bg_poll, daemon=True).start()
+                events = stream.since(self._stream_seq, poll=False) if hasattr(stream, "since") else []
+            else:
+                events = stream.since(self._stream_seq) if hasattr(stream, "since") else []
         except Exception:
             events = []
+        if not events:
+            return
+
+        pending_think: List[str] = []
+        pending_think_ts: float = 0.0
+        pending_text: List[str] = []
+        pending_text_ts: float = 0.0
+
+        def _flush_pending_think() -> None:
+            nonlocal pending_think, pending_think_ts
+            if not pending_think:
+                return
+            joined = "".join(pending_think)
+            pending_think = []
+            self._stream_has_reasoning = True
+            self._think_feed(card, joined, pending_think_ts or time.time(), cumulative=False)
+
+        def _flush_pending_text() -> None:
+            nonlocal pending_text, pending_text_ts
+            if not pending_text:
+                return
+            joined = "".join(pending_text)
+            pending_text = []
+            ts_val = pending_text_ts or time.time()
+            self._stream_text_buf += joined
+            think, prose = split_thinking_text(self._stream_text_buf)
+            if think:
+                self._stream_has_reasoning = True
+                if self._stream_prose.strip() and prose.strip() != self._stream_prose.strip():
+                    self._move_stream_text_to_thinking(card)
+                self._think_feed(card, think, ts_val, cumulative=True)
+            if prose.strip():
+                self._think_seal(card)
+                self._set_stream_text(card, prose)
+
         for ev in events:
             try:
                 self._stream_seq = int(getattr(ev, "seq", self._stream_seq) or self._stream_seq)
@@ -641,31 +721,21 @@ class SubagentChatModal(ModalScreen[None]):
                 if kind == "thinking_delta":
                     chunk = str(data.get("text") or "")
                     if chunk:
-                        self._stream_has_reasoning = True
-                        self._think_feed(card, chunk, ts, cumulative=False)
+                        pending_think.append(chunk)
+                        pending_think_ts = ts
                 elif kind == "thinking_end":
-                    # The provider switched from reasoning to content. Freeze
-                    # the block now, at the last reasoning chunk, instead of
-                    # waiting for the tool/prose event that comes seconds later.
+                    _flush_pending_think()
                     if self._think_open:
                         self._think_last_ts = max(self._think_last_ts, ts)
                         self._think_seal(card)
                 elif kind == "text_delta":
                     txt = str(data.get("text") or "")
-                    if not txt:
-                        continue
-                    self._stream_text_buf += txt
-                    think, prose = split_thinking_text(self._stream_text_buf)
-                    if think:
-                        self._stream_has_reasoning = True
-                        if self._stream_prose.strip() and prose.strip() != self._stream_prose.strip():
-                            self._move_stream_text_to_thinking(card)
-                        self._think_feed(card, think, ts, cumulative=True)
-                    if prose.strip():
-                        # The answer has started: this reasoning phase is over.
-                        self._think_seal(card)
-                        self._set_stream_text(card, prose)
+                    if txt:
+                        pending_text.append(txt)
+                        pending_text_ts = ts
                 elif kind == "tool_start":
+                    _flush_pending_think()
+                    _flush_pending_text()
                     self._think_seal(card)
                     self._reset_stream_text_turn(card)
                     tid = str(data.get("tool_call_id") or data.get("tool") or "")
@@ -673,12 +743,11 @@ class SubagentChatModal(ModalScreen[None]):
                     if block is not None:
                         self._stream_tools[tid] = block
                 elif kind == "tool_result":
+                    _flush_pending_think()
+                    _flush_pending_text()
                     tid = str(data.get("tool_call_id") or data.get("tool") or "")
                     block = self._stream_tools.get(tid)
                     if block is None:
-                        # A start could have been missed (stream replaced or the
-                        # window opened mid-call). Never leave a spinner behind:
-                        # close the newest open block with the same tool name.
                         want = str(data.get("tool") or "").strip().lower()
                         for cand in reversed(list(getattr(card, "tool_blocks", []) or [])):
                             if (
@@ -693,18 +762,18 @@ class SubagentChatModal(ModalScreen[None]):
                             res = {"success": bool(data.get("ok", True)), "content": str(res or "")}
                         block.finish(res)
                 elif kind == "status":
+                    _flush_pending_think()
+                    _flush_pending_text()
                     st = str(data.get("status") or "")
                     if st:
                         card.current_status = st
-                    # The orchestrator reports "thinking / processing…" after a
-                    # turn's model call returns. That is a turn boundary even
-                    # when the provider never sent a content token, so close
-                    # the reasoning phase here as a fallback.
                     if str(data.get("tool") or "").strip().lower() == "thinking":
                         if self._think_open:
                             self._think_seal(card)
             except Exception:
                 continue
+        _flush_pending_think()
+        _flush_pending_text()
 
     def _current_is_live(self) -> bool:
         if self.live_agent is None:
@@ -726,6 +795,8 @@ class SubagentChatModal(ModalScreen[None]):
                 "elapsed": float(getattr(b, "subagent_elapsed", 0.0) or 0.0),
                 "thinking_elapsed": float(getattr(b, "subagent_thinking_elapsed", 0.0) or 0.0),
                 "stream": getattr(b, "subagent_stream", None),
+                "stream_jsonl_path": str(getattr(b, "stream_jsonl_path", "") or ""),
+                "subagent_id": str(getattr(b, "subagent_id", "") or ""),
                 "tokens": int(getattr(b, "subagent_tokens", 0) or 0),
                 "error": getattr(b, "error_msg", "") if getattr(b, "has_error", False) else "",
                 "status": getattr(b, "subagent_status", "") or getattr(b, "status", "running"),
@@ -747,9 +818,9 @@ class SubagentChatModal(ModalScreen[None]):
                     if data.get("stream") is None:
                         data["stream"] = info.get("stream")
                     for key in ("events", "notes", "history", "findings"):
-                        candidate = list(info.get(key) or [])
+                        candidate = info.get(key) or []
                         if len(candidate) > len(data.get(key) or []):
-                            data[key] = candidate
+                            data[key] = list(candidate)
                     if not data.get("summary"):
                         data["summary"] = str(info.get("result") or info.get("summary") or "")
                     if not data.get("elapsed"):
@@ -761,6 +832,17 @@ class SubagentChatModal(ModalScreen[None]):
                         data["elapsed"] = max(float(data.get("elapsed") or 0.0), wall_elapsed)
                     if data.get("status") in ("", "running") and info.get("status"):
                         data["status"] = str(info.get("status"))
+            if data.get("stream") is None and data.get("stream_jsonl_path"):
+                try:
+                    from ...agent.subagents.worker_proc import FileBackedSubagentStream
+                    fb_stream = FileBackedSubagentStream(data["stream_jsonl_path"], sid)
+                    data["stream"] = fb_stream
+                    try:
+                        b.subagent_stream = fb_stream
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             return data
         return self.agents[self.agent_index - 1]
 
@@ -769,6 +851,9 @@ class SubagentChatModal(ModalScreen[None]):
             with SubagentChatScroll(id="subagent-chat-scroll"):
                 # Real assistant card: tool blocks, text commentary, thinking, and formatted responses
                 yield AssistantTurnCard("Subagent", has_thinking=True, classes="subagent-card", id="subagent-assistant-card")
+            with Vertical(id="subagent-loading-overlay"):
+                with Vertical(id="subagent-loading-box"):
+                    yield Static("[#58a6ff]⌬[/]  [#8b949e]Loading[/]  [#58a6ff]⌬[/]", id="subagent-loading-label")
             # The task dock at the bottom, matching #bottom-dock layout
             with Vertical(id="subagent-task-dock"):
                 with Horizontal(id="subagent-jump-bar"):
@@ -780,15 +865,73 @@ class SubagentChatModal(ModalScreen[None]):
                         yield Static("[dim]k: Stop  ·  esc: Close[/dim]", id="subagent-task-meta")
                     yield Static("", id="subagent-task-body")
 
+    def _needs_loading_overlay(self) -> bool:
+        cur = self._current()
+        if not isinstance(cur, dict):
+            return False
+        stream = cur.get("stream")
+        if stream is not None and len(getattr(stream, "events", None) or []) > 0:
+            return True
+        if (len(cur.get("events") or []) + len(cur.get("history") or [])) > 0:
+            return True
+        jsonl_p = str(cur.get("stream_jsonl_path") or "").strip()
+        if jsonl_p and os.path.exists(jsonl_p):
+            return True
+        if str(cur.get("status") or "").lower() == "running":
+            return True
+        return False
+
     def on_mount(self) -> None:
         self._spin_idx = 0
-        self._spin_timer = self.set_interval(0.18, self._advance_spinner)
-        # After the first refresh the card is mounted, so its blocks are appended
-        # in call order instead of queueing up unordered.
-        self.call_after_refresh(self._render_agent)
+        from ..widgets.helpers import SPINNER_INTERVAL
+        self._spin_timer = self.set_interval(SPINNER_INTERVAL, self._advance_spinner)
+        if self._needs_loading_overlay():
+            self._is_loading_agent = True
+            self.set_timer(0.06, self._render_agent_and_hide_loading)
+        else:
+            self._hide_loading_overlay()
+            self.call_after_refresh(self._render_agent_and_hide_loading)
         self.call_after_refresh(self._focus_chat)
-        if self.live_agent is not None:
-            self._refresh_timer = self.set_interval(0.05, self._refresh_live)
+        if self.live_agent is not None or any(b is not None and self._agent_running(b) for b in self._live_agents):
+            self._refresh_timer = self.set_interval(0.06, self._refresh_live)
+
+    def _show_loading_overlay(self) -> None:
+        self._is_loading_agent = True
+        try:
+            self.query_one("#subagent-loading-overlay", Vertical).styles.display = "block"
+        except Exception:
+            pass
+
+    def _hide_loading_overlay(self) -> None:
+        self._is_loading_agent = False
+        try:
+            self.query_one("#subagent-loading-overlay", Vertical).styles.display = "none"
+        except Exception:
+            pass
+
+    def _ensure_stream_hydrated(self, cur: Dict[str, Any]) -> None:
+        if not isinstance(cur, dict) or cur.get("stream") is not None:
+            return
+        jsonl_p = str(cur.get("stream_jsonl_path") or "").strip()
+        if not jsonl_p:
+            return
+        try:
+            from ...agent.subagents.worker_proc import FileBackedSubagentStream
+            fb_stream = FileBackedSubagentStream(jsonl_p, str(cur.get("subagent_id") or ""))
+            cur["stream"] = fb_stream
+            if self._current_is_live() and self.live_agent is not None:
+                try:
+                    self.live_agent.subagent_stream = fb_stream
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _render_agent_and_hide_loading(self) -> None:
+        try:
+            self._render_agent()
+        finally:
+            self._hide_loading_overlay()
 
     def _focus_chat(self) -> None:
         """Give the chat scroll focus so arrow/Page keys scroll it."""
@@ -798,7 +941,18 @@ class SubagentChatModal(ModalScreen[None]):
             pass
 
     def _advance_spinner(self) -> None:
-        """Animate the TASK header label while the shown subagent is working."""
+        """Animate the loading overlay and TASK header label while the subagent is loading/working."""
+        if getattr(self, "_is_loading_agent", False):
+            try:
+                think_frames = ("⌬", "✻")
+                sym = think_frames[self._spin_idx % len(think_frames)]
+                self._spin_idx += 1
+                self.query_one("#subagent-loading-label", Static).update(
+                    f"[#58a6ff]{sym}[/]  [#8b949e]Loading[/]  [#58a6ff]{sym}[/]"
+                )
+            except Exception:
+                pass
+            return
         cur = self._current()
         if not cur:
             return
@@ -912,7 +1066,13 @@ class SubagentChatModal(ModalScreen[None]):
         """
         from ...agent.runner import _parse_only
 
+        self._ensure_stream_hydrated(cur)
         stream = cur.get("stream")
+        if stream is not None and hasattr(stream, "poll_file") and not getattr(stream, "events", None):
+            try:
+                stream.poll_file()
+            except Exception:
+                pass
         if stream is not None and getattr(stream, "events", None):
             stream_items = SubagentChatModal._stream_items(stream)
             if stream_items:
@@ -1144,7 +1304,13 @@ class SubagentChatModal(ModalScreen[None]):
         self._stored_thinking = ""
         self._stream_has_reasoning = False
 
+        self._ensure_stream_hydrated(cur)
         stream = cur.get("stream")
+        if stream is not None and hasattr(stream, "poll_file") and not getattr(stream, "events", None):
+            try:
+                stream.poll_file()
+            except Exception:
+                pass
         if stream is not None and getattr(stream, "events", None):
             self._reset_stream_state()
             self._apply_stream_events(card, stream, cur)
@@ -1263,6 +1429,7 @@ class SubagentChatModal(ModalScreen[None]):
         card.has_error = bool(failed)
         if failed:
             card.append_error_block(str(cur.get("error") or summary or "Subagent failed."))
+        elif live and not items and not think_val and not notes and not summary:
             try:
                 card.update_header()
             except Exception:
@@ -1305,9 +1472,11 @@ class SubagentChatModal(ModalScreen[None]):
         return card
 
     def _render_agent(self) -> None:
+        cur = self._current()
+        self._ensure_stream_hydrated(cur)
         live = self._current_is_live() and self._agent_running()
         try:
-            self._build_card(self._current(), live=live)
+            self._build_card(cur, live=live)
         except Exception:
             pass
 
@@ -1382,6 +1551,12 @@ class SubagentChatModal(ModalScreen[None]):
         self._update_task_meta(cur, running)
 
         stream = cur.get("stream")
+        if stream is not None and hasattr(stream, "poll_file"):
+            try:
+                if not getattr(stream, "events", None):
+                    stream.poll_file()
+            except Exception:
+                pass
         if stream is not None:
             self._apply_stream_events(card, stream, cur)
             if not self._stream_has_reasoning:
@@ -1726,15 +1901,29 @@ class SubagentChatModal(ModalScreen[None]):
         except Exception:
             pass
 
+    def _switch_agent_index(self, new_index: int) -> None:
+        self.agent_index = new_index
+        self._live_index = self.agent_index - 1
+        if 0 <= self._live_index < len(self._live_agents):
+            cand = self._live_agents[self._live_index]
+            self.live_agent = cand
+            if self._refresh_timer is None and cand is not None and self._agent_running(cand):
+                self._refresh_timer = self.set_interval(0.06, self._refresh_live)
+        self._last_stream_seq = 0
+        if self._needs_loading_overlay():
+            self._show_loading_overlay()
+            self.set_timer(0.06, self._render_agent_and_hide_loading)
+        else:
+            self._hide_loading_overlay()
+            self.call_after_refresh(self._render_agent_and_hide_loading)
+
     def action_prev_agent(self) -> None:
         if len(self.agents) > 1:
-            self.agent_index = (self.agent_index - 2) % len(self.agents) + 1
-            self._render_agent()
+            self._switch_agent_index((self.agent_index - 2) % len(self.agents) + 1)
 
     def action_next_agent(self) -> None:
         if len(self.agents) > 1:
-            self.agent_index = self.agent_index % len(self.agents) + 1
-            self._render_agent()
+            self._switch_agent_index(self.agent_index % len(self.agents) + 1)
 
     def action_kill_agent(self) -> None:
         sid = ""
@@ -1839,4 +2028,10 @@ class SubagentChatModal(ModalScreen[None]):
         if self._refresh_timer:
             self._refresh_timer.stop()
             self._refresh_timer = None
+        if getattr(self, "_spin_timer", None):
+            try:
+                self._spin_timer.stop()
+            except Exception:
+                pass
+            self._spin_timer = None
         self.dismiss()

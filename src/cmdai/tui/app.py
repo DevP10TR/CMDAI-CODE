@@ -300,6 +300,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         Binding("alt+up", "edit_queued_prompt", "Edit Queued Prompt", show=False, priority=True),
         Binding("alt+t", "toggle_tools", "Toggle Tools", show=False, priority=True),
         Binding("ctrl+b", "send_to_background", "Send to Background", show=False, priority=True),
+        Binding("ctrl+t", "open_teams_hub", "Teams & Cross-Team Messages", show=False, priority=True),
         Binding("alt+b", "open_background_tasks", "Background Tasks", show=False, priority=True),
         Binding("f2", "toggle_voice_dictation", "Voice Dictation", show=False, priority=True),
         Binding("f3", "open_sessions", "Sessions", show=False, priority=True),
@@ -316,16 +317,19 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
     ASK_TIMEOUT = 180.0
     META_MARKERS = ["⌬", "✻"]
     THINKING_MARKERS = ["⌬", "✻"]
-    # CMDAI's own two-glyph spinner, made visible with a soft colour pulse
-    # instead of replacing it with another client's braille frames.
-    # Blue-only palette: no purple/pink anywhere in the model bar spinner.
-    META_SPIN_COLORS = ["#58a6ff", "#388bfd", "#58a6ff", "#79c0ff"]
+    # Solid blue palette: no pulsing or brightening on the input/meta spinner.
+    META_SPIN_COLORS = ["#58a6ff"]
     _MENTION_SKIP_DIRS = {
         ".git", ".hg", ".svn", "__pycache__", "node_modules", "venv", ".venv",
         "env", "dist", "build", "target", ".mypy_cache", ".pytest_cache",
         ".ruff_cache", "models", "logs", "cache", ".freebuff",
     }
 
+
+    def _drain_ui_bus(self) -> None:
+        bus = getattr(self, "_ui_bus", None)
+        if bus is not None:
+            bus.drain()
 
     @property
     def is_generating(self) -> bool:
@@ -417,6 +421,20 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._pending_approval_details: Optional[Dict[str, Any]] = None
         self._prompt_queues: Dict[str, List[str]] = {}
         self._meta_spinner_timer = None
+        from .ui_bus import UIUpdateBus, TeamStateStore
+        self._ui_bus = UIUpdateBus()
+        self._team_state_store = TeamStateStore()
+        self._ui_bus_timer = None
+        self._ui_thread_id: int = threading.get_ident()
+
+        self._last_user_activity: float = time.monotonic()
+        self._is_sleeping: bool = False
+        self._sleep_started_at: float = 0.0
+        self._sleep_modal: Optional[Any] = None
+        self._sleep_had_active_agent: bool = False
+        self._sleep_paused_timers: List[Tuple[Any, Any]] = []
+        self._input_health_timer = None
+        self._idle_sleep_timer = None
 
         self.system_prompt: str = self._build_base_system_prompt()
 
@@ -499,9 +517,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                         yield Static("", id="hero-meta-thinking", classes="meta-clickable")
                         yield Static("", id="hero-meta-spacer")
                         yield Static("[#8b949e]● voice[/]", id="hero-meta-mic", classes="meta-clickable")
-                        yield Static(" [dim #6e7681]·[/] ", classes="meta-sep")
-                        rel_work = os.path.basename(self.workdir) or self.workdir
-                        yield Static(f"[dim]{rel_work}[/dim]", id="hero-meta-right")
+                rel_work = os.path.basename(self.workdir) or self.workdir
+                yield Static(f"[dim]{rel_work}[/dim]", id="hero-meta-right")
             yield Static("", id="hero-version")
 
         with Vertical(id="chat-view", classes="hidden"):
@@ -536,9 +553,9 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                         yield Static("", id="input-meta-thinking", classes="meta-clickable")
                         yield Static("", id="input-meta-spacer")
                         yield Static("[#8b949e]● voice[/]", id="input-meta-mic", classes="meta-clickable")
-                        yield Static(" [dim #6e7681]·[/] ", id="input-meta-right-sep", classes="meta-sep")
-                        yield Static("", id="input-meta-right")
-                yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
+                with Horizontal(id="chat-bottom-row"):
+                    yield Static("", id="input-meta-right")
+                    yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
 
 
     def on_mount(self) -> None:
@@ -581,7 +598,12 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._refresh_capabilities()
         self.apply_configured_keybinds()
         self._update_meta_bars()
-        self._meta_spinner_timer = self.set_interval(0.16, self._tick_meta_spinner)
+        from .widgets.helpers import SPINNER_INTERVAL
+        self._ui_thread_id = threading.get_ident()
+        self._meta_spinner_timer = self.set_interval(SPINNER_INTERVAL, self._tick_meta_spinner)
+        self._ui_bus_timer = self.set_interval(0.033, self._drain_ui_bus)
+        self._input_health_timer = self.set_interval(5.0, self._check_input_health)
+        self._idle_sleep_timer = self.set_interval(10.0, self._check_idle_sleep)
         try:
             self.screen_change_signal.subscribe(self, lambda _s: self._sync_modal_visibility())
         except Exception:
@@ -1169,6 +1191,242 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
     @on(TextArea.Changed, "#hero-prompt-input")
     @on(TextArea.Changed, "#prompt-input")
     def on_input_changed(self, event: TextArea.Changed) -> None:
+        self._touch_user_activity()
         super().on_input_changed(event)
+
+    # ── Input Health Watchdog & Idle Sleep Mode ──────────────────────────────
+
+    def _touch_user_activity(self) -> None:
+        self._last_user_activity = time.monotonic()
+
+    def on_key(self, event: events.Key) -> None:
+        self._touch_user_activity()
+        super().on_key(event)
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._touch_user_activity()
+
+    def on_click(self, event: events.Click) -> None:
+        self._touch_user_activity()
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._touch_user_activity()
+        super().on_mouse_scroll_up(event)
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self._touch_user_activity()
+        super().on_mouse_scroll_down(event)
+
+    def on_paste(self, event: events.Paste) -> None:
+        self._touch_user_activity()
+        super().on_paste(event)
+
+    def on_app_focus(self, event: events.AppFocus) -> None:
+        self._touch_user_activity()
+        try:
+            from .input_health import reassert_terminal_modes
+            reassert_terminal_modes(self)
+        except Exception:
+            pass
+
+    def _check_input_health(self) -> None:
+        try:
+            from .input_health import ensure_event_monitor_alive, ensure_windows_console_input_mode
+            ensure_windows_console_input_mode()
+            ensure_event_monitor_alive(self)
+        except Exception:
+            pass
+
+    def _refresh_idle_sleep_config(self) -> None:
+        self._touch_user_activity()
+
+    def _idle_sleep_settings(self) -> Tuple[bool, int, bool]:
+        sdict = (self.settings.config.get("settings") or {}) if hasattr(self, "settings") else {}
+        enabled = bool(sdict.get("idle_sleep_enabled", True))
+        try:
+            minutes = max(1, int(sdict.get("idle_sleep_minutes", 15) or 15))
+        except Exception:
+            minutes = 15
+        wake_on_finish = bool(sdict.get("idle_sleep_wake_on_finish", True))
+        return enabled, minutes, wake_on_finish
+
+    def _check_idle_sleep(self) -> None:
+        enabled, minutes, wake_on_finish = self._idle_sleep_settings()
+
+        if getattr(self, "_is_sleeping", False):
+            if getattr(self, "_sleep_had_active_agent", False) and not self.is_generating:
+                self._sleep_had_active_agent = False
+                modal = getattr(self, "_sleep_modal", None)
+                if wake_on_finish:
+                    if modal is not None:
+                        try:
+                            modal.dismiss(None)
+                        except Exception:
+                            self._wake_from_idle_sleep()
+                    else:
+                        self._wake_from_idle_sleep()
+                elif modal is not None:
+                    try:
+                        modal.mark_agent_finished()
+                    except Exception:
+                        pass
+            return
+
+        if not enabled:
+            return
+
+        elapsed = time.monotonic() - float(getattr(self, "_last_user_activity", time.monotonic()))
+        if elapsed >= (minutes * 60):
+            self._enter_idle_sleep(manual=False)
+
+    def _enter_idle_sleep(self, manual: bool = False) -> None:
+        if getattr(self, "_is_sleeping", False):
+            return
+        if not manual:
+            enabled, _, _ = self._idle_sleep_settings()
+            if not enabled:
+                return
+            if getattr(self, "_pending_approval_evt", None) is not None:
+                return
+            try:
+                if any(isinstance(s, AskModal) for s in (getattr(self, "screen_stack", []) or [])):
+                    return
+            except Exception:
+                pass
+
+        self._is_sleeping = True
+        self._sleep_started_at = time.monotonic()
+        self._sleep_had_active_agent = bool(self.is_generating)
+
+        for t_attr in ("_meta_spinner_timer", "_ui_bus_timer"):
+            t = getattr(self, t_attr, None)
+            if t is not None:
+                try:
+                    t.pause()
+                except Exception:
+                    pass
+        self._pause_local_widget_timers()
+        bus = getattr(self, "_ui_bus", None)
+        if bus is not None:
+            try:
+                bus.set_paused(True)
+            except Exception:
+                pass
+
+        try:
+            from .modals.idle_sleep import IdleSleepModal
+            modal = IdleSleepModal(started_at=self._sleep_started_at)
+            self._sleep_modal = modal
+            self.push_screen(modal, self._wake_from_idle_sleep)
+        except Exception:
+            self._wake_from_idle_sleep()
+
+    def _wake_from_idle_sleep(self, _res: Any = None) -> None:
+        if not getattr(self, "_is_sleeping", False):
+            return
+        self._is_sleeping = False
+        self._sleep_modal = None
+        self._sleep_had_active_agent = False
+        self._touch_user_activity()
+
+        try:
+            from .input_health import reassert_terminal_modes
+            reassert_terminal_modes(self)
+        except Exception:
+            pass
+
+        bus = getattr(self, "_ui_bus", None)
+        if bus is not None:
+            try:
+                bus.set_paused(False)
+            except Exception:
+                pass
+        for t_attr in ("_ui_bus_timer", "_meta_spinner_timer"):
+            t = getattr(self, t_attr, None)
+            if t is not None:
+                try:
+                    t.resume()
+                except Exception:
+                    pass
+        self._resume_local_widget_timers()
+
+        try:
+            self._drain_ui_bus()
+        except Exception:
+            pass
+        try:
+            self._sync_subagent_bg_hints()
+        except Exception:
+            pass
+        try:
+            self._restore_live_view()
+        except Exception:
+            pass
+        try:
+            sel = "#prompt-input" if getattr(self, "in_chat_mode", False) else "#hero-prompt-input"
+            inp = self.query_one(sel, AutoExpandingInput)
+            self.set_focus(inp)
+        except Exception:
+            pass
+
+    def _pause_local_widget_timers(self) -> None:
+        paused: List[Tuple[Any, Any]] = []
+        try:
+            from .widgets.thinking_block import LoadingBlock
+            widget_specs = (
+                (ToolBlock, "_spinner_timer"),
+                (AssistantTurnCard, "_spinner_timer"),
+                (ThinkingBlock, "_timer"),
+                (LoadingBlock, "_timer"),
+                (BottomStatusBar, "_anim_timer"),
+            )
+            for cls, attr in widget_specs:
+                try:
+                    for w in self.query(cls):
+                        t = getattr(w, attr, None)
+                        if t is not None:
+                            try:
+                                t.pause()
+                                paused.append((w, t))
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self._sleep_paused_timers = paused
+
+    def _resume_local_widget_timers(self) -> None:
+        paused = list(getattr(self, "_sleep_paused_timers", []) or [])
+        self._sleep_paused_timers = []
+        for w, t in paused:
+            try:
+                if not getattr(w, "is_mounted", True):
+                    continue
+                if isinstance(w, ToolBlock) and not getattr(w, "tool_running", False):
+                    continue
+                t.resume()
+                if isinstance(w, ToolBlock):
+                    w.update_header()
+            except Exception:
+                pass
+
+    def _sync_subagent_bg_hints(self) -> None:
+        try:
+            running_subs = [
+                b for b in self.query(ToolBlock)
+                if getattr(b, "tool_running", False)
+                and not getattr(b, "is_backgrounded", False)
+                and (bool(getattr(b, "subagent_role", "")) or (getattr(b, "tool_name", "") or "").lower() in ("subagent", "task"))
+            ]
+            for idx, b in enumerate(running_subs):
+                hint_w = getattr(b, "bg_hint_widget", None)
+                if hint_w is None:
+                    continue
+                if idx < len(running_subs) - 1:
+                    hint_w.styles.display = "none"
+        except Exception:
+            pass
+
 
 

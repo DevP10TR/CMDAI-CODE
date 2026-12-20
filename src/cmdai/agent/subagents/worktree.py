@@ -18,13 +18,19 @@ class WorktreeInfo:
     branch: str
 
 
+def _win_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
 def is_git_repo(path: str) -> bool:
     try:
         proc = subprocess.run(
             ["git", "-C", path, "rev-parse", "--is-inside-work-tree"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
+            creationflags=_win_flags(),
         )
         return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
     except Exception:
@@ -43,9 +49,11 @@ def create_worktree(repo_dir: str, label: str = "agent") -> WorktreeInfo:
 
     proc = subprocess.run(
         ["git", "-C", abs_repo, "worktree", "add", "-b", branch, wt_path],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=20,
+        creationflags=_win_flags(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
@@ -56,9 +64,11 @@ def worktree_changed_files(wt: WorktreeInfo) -> List[str]:
     """Return list of modified/untracked files inside `wt.path`."""
     proc = subprocess.run(
         ["git", "-C", wt.path, "status", "--porcelain"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=10,
+        creationflags=_win_flags(),
     )
     if proc.returncode != 0:
         return []
@@ -73,14 +83,18 @@ def remove_worktree(wt: WorktreeInfo, delete_branch: bool = True) -> None:
     """Remove the git worktree and optionally its temporary branch."""
     subprocess.run(
         ["git", "-C", wt.repo_dir, "worktree", "remove", "--force", wt.path],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=15,
+        creationflags=_win_flags(),
     )
     if delete_branch and wt.branch:
         subprocess.run(
             ["git", "-C", wt.repo_dir, "branch", "-D", wt.branch],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=_win_flags(),
         )
