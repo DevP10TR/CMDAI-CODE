@@ -121,14 +121,14 @@ class MemoryAddModal(ModalScreen[Optional[str]]):
         width: 100%;
         height: 1;
         min-height: 1;
-        background: #1b3826;
-        color: #7ee787;
+        background: #1f2d3d;
+        color: #58a6ff;
         border: none !important;
         text-style: bold;
     }
     MemoryAddModal #mem-save-btn:hover,
     MemoryAddModal #mem-save-btn:focus {
-        background: #234730;
+        background: #2b3d52;
         color: #ffffff;
         border: none !important;
     }

@@ -8,6 +8,56 @@ INSTALL_DIR="${CMDAI_INSTALL_DIR:-$HOME/.cmdai-code}"
 VENV_DIR="$INSTALL_DIR/venv"
 BIN_DIR="${CMDAI_BIN_DIR:-$HOME/.local/bin}"
 
+# Which part to install: cli (terminal app), web (Rust web UI) or all.
+# Anything already installed is skipped - this never reinstalls.
+COMPONENT="all"
+# Release channel: main (stable) or demo (beta).
+CHANNEL="main"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --component|-c) COMPONENT="${2:-all}"; shift 2 ;;
+    --component=*) COMPONENT="${1#*=}"; shift ;;
+    --channel|-b)   CHANNEL="${2:-main}"; shift 2 ;;
+    --channel=*)    CHANNEL="${1#*=}"; shift ;;
+    --help|-h)
+      echo "Usage: install.sh [--component cli|web|all] [--channel main|demo]"
+      exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$COMPONENT" in cli|web|all) ;; *) echo "Invalid --component: $COMPONENT" >&2; exit 2 ;; esac
+case "$CHANNEL" in main|demo) ;; *) echo "Invalid --channel: $CHANNEL" >&2; exit 2 ;; esac
+
+BRANCH_CLI="$CHANNEL"
+# The web UI lives on one dedicated branch holding only the web code.
+BRANCH_WEB="web"
+
+web_built() {
+  [ -f "$INSTALL_DIR/web/target/release/cmdai-web" ]
+}
+
+install_web_component() {
+  if web_built; then
+    echo "==> Web UI already installed - skipping."
+    return 0
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "==> Rust/cargo not found - skipping Web UI build." >&2
+    echo "    Install Rust, or run 'cmdai code web' for the exact command." >&2
+    return 1
+  fi
+  echo "==> Building Web UI ($BRANCH_WEB)..."
+  # The web branch holds only the web code: pull it into web/, leaving the
+  # rest of the working tree (the CLI) untouched.
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    git -C "$INSTALL_DIR" fetch origin "$BRANCH_WEB" --quiet || true
+    git -C "$INSTALL_DIR" checkout "origin/$BRANCH_WEB" -- web || true
+  fi
+  cargo build --release --manifest-path "$INSTALL_DIR/web/Cargo.toml"
+}
+
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
@@ -44,18 +94,31 @@ fi
 
 "$VENV_DIR/bin/python" -m pip install --upgrade pip >/dev/null
 
-# 3. Install from local checkout if pyproject.toml is present, else from GitHub
-if [ -f "./pyproject.toml" ] && grep -q "cmdai" "./pyproject.toml" 2>/dev/null; then
-  echo "==> Installing from local directory..."
-  "$VENV_DIR/bin/pip" install -e .
+# 3. CLI component (skipped when only the web UI was requested)
+if [ "$COMPONENT" = "cli" ] || [ "$COMPONENT" = "all" ]; then
+  if [ -f "./pyproject.toml" ] && grep -q "cmdai" "./pyproject.toml" 2>/dev/null; then
+    echo "==> Installing CLI from local directory..."
+    "$VENV_DIR/bin/pip" install -e .
+  else
+    echo "==> Installing CLI from $REPO_URL ($BRANCH_CLI)..."
+    "$VENV_DIR/bin/pip" install "git+${REPO_URL}@${BRANCH_CLI}"
+  fi
 else
-  echo "==> Installing from $REPO_URL ..."
-  "$VENV_DIR/bin/pip" install "git+${REPO_URL}"
+  echo "==> CLI not requested - skipping."
 fi
 
-# 4. Link global `cmdai` launcher
-ln -sf "$VENV_DIR/bin/cmdai" "$BIN_DIR/cmdai"
-chmod +x "$BIN_DIR/cmdai"
+# 3b. Web UI component (only when missing)
+if [ "$COMPONENT" = "web" ] || [ "$COMPONENT" = "all" ]; then
+  install_web_component || true
+fi
+
+# 4. Link global `cmdai` launcher (only when the CLI was installed)
+if [ -x "$VENV_DIR/bin/cmdai" ]; then
+  ln -sf "$VENV_DIR/bin/cmdai" "$BIN_DIR/cmdai"
+  chmod +x "$BIN_DIR/cmdai"
+else
+  echo "==> No CLI launcher to link (CLI not installed)."
+fi
 
 echo ""
 echo "CMDAI CODE installed to $BIN_DIR/cmdai"

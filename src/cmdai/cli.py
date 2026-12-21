@@ -2,7 +2,7 @@ import argparse
 import os
 import sys
 import traceback
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 REPO_URL = "https://github.com/DevP10TR/CMDAI-CODE.git"
 FIXED_ROOT_NAME = "CMDAI-CODE"
@@ -163,15 +163,133 @@ class _CliReporter:
             print(text)
 
 
-def handle_update():
-    """Updates CMDAI CODE from GitHub repository with CC branding and animated progress bar."""
+def _arg_value(argv: List[str], name: str) -> str:
+    """Value of `--name value` or `--name=value`, case-insensitive; "" if absent."""
+    low = [str(a).lower() for a in argv]
+    target = name.lower()
+    for i, arg in enumerate(low):
+        if arg == target and i + 1 < len(argv):
+            return str(argv[i + 1]).strip()
+        if arg.startswith(target + "="):
+            return str(argv[i]).split("=", 1)[1].strip()
+    return ""
+
+
+def handle_update(argv: Optional[List[str]] = None) -> int:
+    """Updates CMDAI CODE from GitHub, optionally one component at a time.
+
+    `--component cli|web|all` picks what to update, `--channel main|demo`
+    picks the channel for that component. Without flags the whole checkout is
+    updated, which is what the command has always done.
+    """
+    from cmdai.core import components as comps
     from cmdai.core.updater import run_cli_update
 
-    return run_cli_update(APP_ROOT)
+    args = list(argv if argv is not None else sys.argv[1:])
+    raw_comp = _arg_value(args, "--component") or _arg_value(args, "--components")
+    raw_channel = _arg_value(args, "--channel")
+
+    names: Optional[List[str]] = None
+    channels: Optional[Dict[str, str]] = None
+
+    if raw_comp or raw_channel:
+        picked: List[str] = []
+        for part in (raw_comp or "all").replace(",", " ").split():
+            if part.strip().lower() == "all":
+                picked = [c.name for c in comps.list_components()]
+                break
+            key = comps.resolve_component_name(part)
+            if key is None:
+                print(f"[!] Unknown component: {part} (expected cli, web or all)")
+                return 1
+            if key not in picked:
+                picked.append(key)
+        names = picked or None
+
+        if raw_channel:
+            ch = comps.normalize_channel(raw_channel)
+            channels = {}
+            for name in (names or [c.name for c in comps.list_components()]):
+                channels[name] = ch
+                try:
+                    from cmdai.core.settings import get_settings
+                    comps.save_component_channel(get_settings(), name, ch)
+                except Exception:
+                    pass
+
+    return run_cli_update(APP_ROOT, components=names, channels=channels)
+
+
+def _fmt_exit_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _fmt_exit_tokens(n: int) -> str:
+    v = max(0, int(n or 0))
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.1f}M"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f}K"
+    return str(v)
+
+
+def print_exit_summary(
+    session_name: str,
+    duration_sec: float,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    console=None,
+) -> None:
+    """Print centered OpenCode-style exit summary (Session, Duration, Tokens — no Continue)."""
+    from .core.branding import get_hero_logo
+
+    t_in = max(0, int(tokens_in or 0))
+    t_out = max(0, int(tokens_out or 0))
+    t_total = t_in + t_out
+    if t_total > 0:
+        tok_str = f"{_fmt_exit_tokens(t_total)} ({_fmt_exit_tokens(t_in)} in · {_fmt_exit_tokens(t_out)} out)"
+    else:
+        tok_str = "0"
+    dur_str = _fmt_exit_duration(duration_sec)
+    sess_str = str(session_name or "New session").strip() or "New session"
+
+    try:
+        from rich.align import Align
+        from rich.console import Console
+        from rich.table import Table
+        from rich.text import Text
+
+        out_console = console if console is not None else Console(highlight=False)
+        out_console.print()
+        for line in get_hero_logo().splitlines():
+            out_console.print(Align.center(Text.from_markup(line)))
+        out_console.print()
+
+        tbl = Table(box=None, show_header=False, padding=(0, 2), expand=False)
+        tbl.add_column("Label", style="#8b949e", justify="right", no_wrap=True)
+        tbl.add_column("Value", style="bold #e6edf3", justify="left")
+        tbl.add_row("Session", sess_str)
+        tbl.add_row("Duration", dur_str)
+        tbl.add_row("Tokens", tok_str)
+        tbl.add_row("Continue", f'cmdai code --resume "{sess_str}"')
+        out_console.print(Align.center(tbl))
+        out_console.print()
+    except Exception:
+        print(f"\nSession   {sess_str}")
+        print(f"Duration  {dur_str}")
+        print(f"Tokens    {tok_str}")
+        print(f'Continue  cmdai code --resume "{sess_str}"\n')
 
 
 def handle_mcp(argv: List[str]):
-    """`cmdai mcp <subcommand>` - manage MCP servers from the command line.
+    """`cmdai code mcp <subcommand>` - manage MCP servers from the command line.
 
     Servers are added here or by editing mcp_config.json directly. The model
     has no way to add one: a model that can register its own tool endpoints
@@ -186,12 +304,33 @@ def handle_mcp(argv: List[str]):
     args = argv[1:]
 
     if sub in ("list", "ls", "status"):
+        try:
+            from rich.console import Console
+            from rich.table import Table
+            from rich import box
+            console = Console(highlight=False)
+        except Exception:
+            console = None
+
         if not os.path.isfile(path):
-            print(f"[i] No MCP config yet at {path}")
-            print("    Add one with:  cmdai mcp add <name> <command> [args...]")
-            print("               or:  cmdai mcp add <name> --url http://127.0.0.1:8765/mcp")
+            if console is not None:
+                console.print(f"\n  [bold #58a6ff]CMDAI CODE · MCP Servers[/]\n")
+                console.print(f"  [#8b949e]No MCP config yet at {path}[/]\n")
+                tbl = Table(box=box.SIMPLE_HEAD, show_header=False, pad_edge=True, padding=(0, 2), expand=False)
+                tbl.add_column("Cmd", style="bold #e6edf3", no_wrap=True)
+                tbl.add_column("Desc", style="#8b949e")
+                tbl.add_row("cmdai code mcp add <name> <command> [args...]", "Add stdio MCP server")
+                tbl.add_row("cmdai code mcp add <name> --url http://127.0.0.1:8765/mcp", "Add HTTP MCP server")
+                console.print(tbl)
+            else:
+                print(f"[i] No MCP config yet at {path}")
+                print("    Add one with:  cmdai code mcp add <name> <command> [args...]")
+                print("               or:  cmdai code mcp add <name> --url http://127.0.0.1:8765/mcp")
             return 0
-        print(f"\n[*] {path}\n")
+        if console is not None:
+            console.print(f"\n  [bold #58a6ff]CMDAI CODE · MCP Servers[/]  [dim]{path}[/]\n")
+        else:
+            print(f"\n[*] {path}\n")
         cfg = client.load_config(APP_ROOT)
         if client.load_error:
             # A file that exists but will not parse must not look the same as
@@ -205,29 +344,48 @@ def handle_mcp(argv: List[str]):
             print(f"{path}'" + r''','w',encoding='utf-8').write(json.dumps(d,indent=2))"''')
             return 1
         if not cfg:
-            print("[i] Config is empty.")
+            print("  Config is empty.")
             return 0
-        print(f"[*] {len(cfg)} server(s) configured\n")
-        for name in sorted(cfg):
-            entry = cfg[name] or {}
-            kind = "http" if entry.get("url") else "stdio"
-            if entry.get("type"):
-                kind = entry["type"]
-            flag = "" if entry.get("enabled", True) else "  [disabled]"
-            if kind == "stdio":
-                target = " ".join([entry.get("command", "")] + list(entry.get("args") or []))
-            else:
-                target = entry.get("url", "")
-            auto = "" if entry.get("autostart", True) else "  [no autostart]"
-            print(f"  {name}")
-            print(f"      {kind}: {target}{flag}{auto}")
-        print("\n[i] Connect state is reported by the app; run /mcp inside CMDAI CODE.")
+        if console is not None:
+            tbl = Table(box=box.SIMPLE_HEAD, show_header=False, pad_edge=True, padding=(0, 2), expand=False)
+            tbl.add_column("Name", style="bold #e6edf3", no_wrap=True)
+            tbl.add_column("Spec", style="#8b949e")
+            for name in sorted(cfg):
+                entry = cfg[name] or {}
+                kind = "http" if entry.get("url") else "stdio"
+                if entry.get("type"):
+                    kind = entry["type"]
+                flag = "" if entry.get("enabled", True) else "  [disabled]"
+                if kind == "stdio":
+                    target = " ".join([entry.get("command", "")] + list(entry.get("args") or []))
+                else:
+                    target = entry.get("url", "")
+                auto = "" if entry.get("autostart", True) else "  [no autostart]"
+                tbl.add_row(name, f"{kind}: {target}{flag}{auto}")
+            console.print(tbl)
+            console.print("  [dim]Connect state is reported inside the app via /mcp.[/]\n")
+        else:
+            print(f"[*] {len(cfg)} server(s) configured\n")
+            for name in sorted(cfg):
+                entry = cfg[name] or {}
+                kind = "http" if entry.get("url") else "stdio"
+                if entry.get("type"):
+                    kind = entry["type"]
+                flag = "" if entry.get("enabled", True) else "  [disabled]"
+                if kind == "stdio":
+                    target = " ".join([entry.get("command", "")] + list(entry.get("args") or []))
+                else:
+                    target = entry.get("url", "")
+                auto = "" if entry.get("autostart", True) else "  [no autostart]"
+                print(f"  {name}")
+                print(f"      {kind}: {target}{flag}{auto}")
+            print("\n[i] Connect state is reported by the app; run /mcp inside CMDAI CODE.")
         return 0
 
     if sub == "add":
         # Split out only the flags this command owns. Stripping every token
         # starting with "-" would eat the server's own options, so
-        # `cmdai mcp add s python -c "print(1)"` would silently lose "-c".
+        # `cmdai code mcp add s python -c "print(1)"` would silently lose "-c".
         raw = list(args)
         url = ""
         env: Dict[str, str] = {}
@@ -265,8 +423,8 @@ def handle_mcp(argv: List[str]):
             index += 1
 
         if not positional:
-            print("[!] Usage: cmdai mcp add <name> <command> [args...]")
-            print("    or:     cmdai mcp add <name> --url <url>")
+            print("[!] Usage: cmdai code mcp add <name> <command> [args...]")
+            print("    or:     cmdai code mcp add <name> --url <url>")
             return 2
 
         name = sanitize_name(positional[0])
@@ -275,7 +433,7 @@ def handle_mcp(argv: List[str]):
             return 2
         cfg = client.load_config(APP_ROOT)
         if name in cfg:
-            print(f"[!] '{name}' already exists. Remove it first: cmdai mcp remove {name}")
+            print(f"[!] '{name}' already exists. Remove it first: cmdai code mcp remove {name}")
             return 2
 
         rest = positional[1:]
@@ -289,8 +447,8 @@ def handle_mcp(argv: List[str]):
             entry = {"command": rest[0], "args": rest[1:]}
         else:
             print("[!] Give either a command to run or --url <url>.")
-            print("    Usage: cmdai mcp add <name> <command> [args...]")
-            print("           cmdai mcp add <name> --url <url>")
+            print("    Usage: cmdai code mcp add <name> <command> [args...]")
+            print("           cmdai code mcp add <name> --url <url>")
             return 2
 
         if env:
@@ -314,7 +472,7 @@ def handle_mcp(argv: List[str]):
 
     if sub in ("remove", "rm", "delete"):
         if not args:
-            print("[!] Usage: cmdai mcp remove <name>")
+            print("[!] Usage: cmdai code mcp remove <name>")
             return 2
         name = sanitize_name(args[0])
         cfg = client.load_config(APP_ROOT)
@@ -331,7 +489,7 @@ def handle_mcp(argv: List[str]):
 
     if sub in ("enable", "disable"):
         if not args:
-            print(f"[!] Usage: cmdai mcp {sub} <name>")
+            print(f"[!] Usage: cmdai code mcp {sub} <name>")
             return 2
         name = sanitize_name(args[0])
         cfg = client.load_config(APP_ROOT)
@@ -348,7 +506,7 @@ def handle_mcp(argv: List[str]):
         print(f"[OK] '{name}' is now {sub}d")
         return 0
 
-    print(f"[!] Unknown: cmdai mcp {sub}")
+    print(f"[!] Unknown: cmdai code mcp {sub}")
     print("    Subcommands: list, add, remove, enable, disable")
     return 2
 
@@ -358,10 +516,22 @@ def handle_add_local_model():
     import shutil
     import json
 
-    print("\n" + "=" * 65)
-    print("  CMDAI CODE - Add Local Model (GGUF)")
-    print("=" * 65 + "\n")
-    print("[*] Opening Windows File Explorer to select a model file...")
+    try:
+        from .core.branding import get_hero_logo, get_plain_logo
+        from rich.console import Console
+        _c = Console(highlight=False)
+        _logo = get_hero_logo()
+        _plain = get_plain_logo().splitlines()
+        _w = max((len(l) for l in _plain), default=0)
+        _tag = "Add Local Model (GGUF)"
+        _pad = " " * max(0, (_w - len(_tag)) // 2)
+        for _line in _logo.splitlines():
+            _c.print(_line)
+        _c.print(f"\n{_pad}[bold white]{_tag}[/]\n", markup=True, highlight=False)
+        _c.print("  [#8b949e]Opening Windows File Explorer to select a model file...[/]\n")
+    except Exception:
+        print("\n  CMDAI CODE · Add Local Model (GGUF)\n")
+        print("  Opening Windows File Explorer to select a model file...\n")
 
     selected_file = ""
     try:
@@ -397,7 +567,11 @@ def handle_add_local_model():
             return 1
 
     if not selected_file or not os.path.exists(selected_file):
-        print("[!] Model file selection cancelled.")
+        try:
+            from rich.console import Console
+            Console(highlight=False).print("  [#8b949e]Model selection cancelled.[/]\n")
+        except Exception:
+            print("  Model selection cancelled.\n")
         return 0
 
     model_filename = os.path.basename(selected_file)
@@ -702,7 +876,7 @@ def main():
         return
 
     if "update" in words:
-        sys.exit(handle_update())
+        sys.exit(handle_update(sys.argv[1:]))
 
     if "tunnel" in words or "tunel" in words:
         import secrets
@@ -947,6 +1121,9 @@ def main():
         if getattr(args, "continue_last", False)
         else str(getattr(args, "resume", "") or "").strip()
     )
+    import time as _time
+    _started_at = _time.monotonic()
+    app = None
     try:
         app = CMDAICodeTUI(workdir=workdir, resume_session=resume_target)
         app.run()
@@ -958,6 +1135,18 @@ def main():
             sys.stdout.flush()
         except Exception:
             pass
+        if app is not None:
+            try:
+                _stats = getattr(app, "stats", {}) or {}
+                _sess_name = str(getattr(app, "session_title", "") or getattr(app, "current_session_id", "") or "New session")
+                print_exit_summary(
+                    session_name=_sess_name,
+                    duration_sec=_time.monotonic() - _started_at,
+                    tokens_in=int(_stats.get("tokens_in", 0) or 0),
+                    tokens_out=int(_stats.get("tokens_out", 0) or 0),
+                )
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

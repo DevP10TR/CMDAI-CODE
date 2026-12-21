@@ -98,6 +98,24 @@ LOGO_HERO = _LOGO_HERO
 class UIMixin:
     """Mixin for CMDAICodeTUI."""
 
+    def _format_hero_version_markup(self, ver: str) -> str:
+        from ..modals.update_settings import get_update_config
+
+        try:
+            ucfg = get_update_config(getattr(self, "settings", None))
+            ch = str(ucfg.get("channel", "stable") or "stable").lower()
+        except Exception:
+            ch = "stable"
+        parts = []
+        if ver:
+            parts.append(f"[#6e7681]{ver}[/]")
+        if ch == "demo":
+            parts.append("[#6e7681]demo[/]")
+        badge = str(getattr(self, "_pending_update_badge", "") or "").strip()
+        if badge:
+            parts.append(f"[b #f0883e]{badge}[/]")
+        return " [dim]·[/] ".join(parts)
+
     def _refresh_hero_version(self) -> None:
         try:
             from ...core.releases import get_display_version
@@ -106,7 +124,7 @@ class UIMixin:
                 ver = f"v{ver}"
             self.query_one("#hero-logo", Static).update(get_hero_logo())
             try:
-                self.query_one("#hero-version", Static).update(f"[#6e7681]{ver}[/]" if ver else "")
+                self.query_one("#hero-version", Static).update(self._format_hero_version_markup(ver))
             except Exception:
                 pass
         except Exception:
@@ -190,10 +208,28 @@ class UIMixin:
             bg_active = mgr.has_active_background(session_id=curr_sid)
             has_notifs = mgr.has_finished_notifications(session_id=curr_sid)
             try:
-                bg_count = sum(
+                task_cnt = sum(
                     1 for t in mgr.list_tasks()
                     if str(t.get("status") or "").lower() == "running"
+                    and (not curr_sid or str(t.get("session_id") or "") == curr_sid)
                 )
+                bg_teams = set()
+                standalone_subs = 0
+                for s in mgr.list_subagents():
+                    if str(s.get("status") or "").lower() != "running":
+                        continue
+                    if not bool(s.get("background", False)):
+                        continue
+                    if curr_sid and str(s.get("session_id") or "") != curr_sid:
+                        continue
+                    team_name = str(s.get("team") or s.get("team_name") or "").strip().lower()
+                    if team_name:
+                        bg_teams.add(team_name)
+                    else:
+                        standalone_subs += 1
+                bg_count = task_cnt + len(bg_teams) + standalone_subs
+                if bg_count == 0 and bg_active:
+                    bg_count = 1
             except Exception:
                 bg_count = 1 if bg_active else 0
         except Exception:
@@ -1001,19 +1037,48 @@ class UIMixin:
         except Exception:
             pass
 
+        def _toast_line_len(text: str) -> int:
+            raw = str(text or "")
+            if not raw:
+                return 0
+            if markup and "[" in raw:
+                try:
+                    raw = Text.from_markup(raw).plain
+                except Exception:
+                    raw = re.sub(r"\[[^\]]*\]", "", raw)
+            return max((len(line) for line in raw.splitlines()), default=0)
+
+        def _compute_toast_width(title_s: str, msg_s: str) -> int:
+            screen_w = int(getattr(getattr(self, "size", None), "width", 120) or 120)
+            min_w = 24
+            max_w = max(min_w, min(56, screen_w // 2))
+            longest = max(_toast_line_len(title_s), _toast_line_len(msg_s))
+            return max(min_w, min(max_w, longest + 6))
+
+        target_w = _compute_toast_width(clean_title, clean_msg)
+
         def _position_rack() -> None:
             try:
-                from textual.screen import ModalScreen
-                if not any(isinstance(s, ModalScreen) for s in getattr(self, "screen_stack", [])):
-                    return
                 from textual.widgets._toast import ToastRack
                 rack = self.screen.get_child_by_type(ToastRack)
-                # Same toast look as always, top-right. The rack stays full
-                # width and aligns its children right, so the toast sits in
-                # the true top-right corner instead of drifting left.
+                rack_w = target_w
+                try:
+                    notifs = getattr(self, "_notifications", None)
+                    if notifs is not None:
+                        for n in list(notifs):
+                            w = _compute_toast_width(
+                                getattr(n, "title", "") or "",
+                                getattr(n, "message", "") or "",
+                            )
+                            if w > rack_w:
+                                rack_w = w
+                except Exception:
+                    pass
+                # Keep the toast rack strictly in the top-right corner sized
+                # to fit the visible notification text.
                 rack.styles.height = "auto"
-                rack.styles.dock = "top"
-                rack.styles.width = "1fr"
+                rack.styles.dock = "right"
+                rack.styles.width = rack_w
                 rack.styles.align_horizontal = "right"
                 rack.styles.align_vertical = "top"
                 rack.styles.margin = (0, 1, 0, 0)
@@ -2244,7 +2309,14 @@ class UIMixin:
             now = time.time()
             cache = getattr(self, "_custom_cmds_cache", None)
             if cache is None or cache[0] != getattr(self, "workdir", "") or (now - cache[1]) > 5.0:
-                all_docs = dict(COMMANDS_DOC)
+                try:
+                    from ...core.components import WEB_COMMANDS, web_ui_ready
+                    from ...core.tunnel import get_app_root
+                    _web_ok = web_ui_ready(get_app_root())
+                except Exception:
+                    WEB_COMMANDS, _web_ok = frozenset(), True
+                all_docs = {k: v for k, v in COMMANDS_DOC.items()
+                            if _web_ok or k not in WEB_COMMANDS}
                 try:
                     from ...core.custom_extensions import list_custom_commands
                     for cc in list_custom_commands(self.workdir):

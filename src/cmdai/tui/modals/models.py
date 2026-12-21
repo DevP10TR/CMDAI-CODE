@@ -107,7 +107,8 @@ _OPENCODE_MODAL_CSS = """
 #modal-dialog.models-oc-dialog #btn-models-add-model {
     margin-right: 1;
 }
-#modal-dialog.models-oc-dialog .models-action-btn:hover {
+#modal-dialog.models-oc-dialog .models-action-btn:hover,
+#modal-dialog.models-oc-dialog .models-action-btn:focus {
     background: #30363d;
     color: #ffffff;
 }
@@ -119,18 +120,20 @@ _OPENCODE_MODAL_CSS = """
     display: none;
 }
 #modal-dialog.models-oc-dialog #btn-models-save-orch {
-    background: #1b3826;
-    color: #7ee787;
+    background: #1f2d3d;
+    color: #58a6ff;
 }
-#modal-dialog.models-oc-dialog #btn-models-save-orch:hover {
-    background: #234730;
+#modal-dialog.models-oc-dialog #btn-models-save-orch:hover,
+#modal-dialog.models-oc-dialog #btn-models-save-orch:focus {
+    background: #2b3d52;
     color: #ffffff;
 }
 #modal-dialog.models-oc-dialog #btn-models-save-orch.disabled-btn {
     background: #161b22;
     color: #6e7681;
 }
-#modal-dialog.models-oc-dialog #btn-models-save-orch.disabled-btn:hover {
+#modal-dialog.models-oc-dialog #btn-models-save-orch.disabled-btn:hover,
+#modal-dialog.models-oc-dialog #btn-models-save-orch.disabled-btn:focus {
     background: #161b22;
     color: #6e7681;
 }
@@ -215,14 +218,14 @@ class OrchestratorNameModal(ModalScreen[Optional[str]]):
         width: 100%;
         height: 1;
         min-height: 1;
-        background: #1b3826;
-        color: #7ee787;
+        background: #1f2d3d;
+        color: #58a6ff;
         border: none !important;
         text-style: bold;
     }
     OrchestratorNameModal #orch-name-save-btn:hover,
     OrchestratorNameModal #orch-name-save-btn:focus {
-        background: #234730;
+        background: #2b3d52;
         color: #ffffff;
         border: none !important;
     }
@@ -319,6 +322,20 @@ class ModelSearchInput(Input):
                 action()
 
 
+class _FocusableActionButton(Static):
+    """Keyboard-focusable action button styled like a flat Static row."""
+
+    can_focus = True
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("enter", "space"):
+            event.stop()
+            event.prevent_default()
+            scr = self.screen
+            if hasattr(scr, "_activate_action_button"):
+                scr._activate_action_button(self.id or "")
+
+
 class ModelSelectModal(ModalScreen[Tuple[str, str]]):
     """Single-modal provider and model picker in OpenCode style."""
 
@@ -333,7 +350,7 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
         Binding("ctrl+o", "open_orchestrator", "Orchestrator", priority=True),
         Binding("ctrl+n", "new_orchestrator_preset", "New", show=False),
         Binding("ctrl+e", "edit_orchestrator_preset", "Edit", show=False),
-        Binding("ctrl+s", "save_orchestrator_preset", "Save", show=False),
+        Binding("ctrl+s", "save_orchestrator_preset", "Save", show=False, priority=True),
         Binding("delete", "delete_orchestrator_preset", "Delete", show=False),
         Binding("ctrl+d", "configure_key", "Set API Key"),
         Binding("ctrl+r", "refresh_all", "Refresh"),
@@ -373,10 +390,10 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
             yield OptionList(id="modal-list")
 
             with Horizontal(id="models-provider-actions"):
-                yield Static("Add Model", id="btn-models-add-model", classes="models-action-btn")
-                yield Static("Add API Key", id="btn-models-api-key", classes="models-action-btn")
-                yield Static("Add Configuration", id="btn-models-add-orch", classes="models-action-btn")
-                yield Static("Save", id="btn-models-save-orch", classes="models-action-btn")
+                yield _FocusableActionButton("Add Model", id="btn-models-add-model", classes="models-action-btn")
+                yield _FocusableActionButton("Add API Key", id="btn-models-api-key", classes="models-action-btn")
+                yield _FocusableActionButton("Add Configuration", id="btn-models-add-orch", classes="models-action-btn")
+                yield _FocusableActionButton("Save", id="btn-models-save-orch", classes="models-action-btn")
 
             with Horizontal(id="modal-footer"):
                 yield Static(_PROVIDERS_FOOTER_HINT, id="models-footer-text")
@@ -656,7 +673,10 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
                 is_editing = bool((self._orch_draft or {}).get("id"))
                 edit_title.update("Edit Configuration" if is_editing else "New Configuration")
                 edit_title.styles.display = "block"
-                footer.styles.display = "none"
+                footer.styles.display = "block"
+                self.query_one("#models-footer-text", Static).update(
+                    "[#8b949e]↑↓[/] [#6e7681]Navigate[/]   [#8b949e]Enter[/] [#6e7681]Edit[/]   [#8b949e]Tab[/] [#6e7681]Save[/]   [#8b949e]Ctrl+S[/] [#6e7681]Save[/]   [#8b949e]Esc[/] [#6e7681]Back[/]"
+                )
                 self.query_one("#models-provider-actions").styles.display = "block"
                 self.query_one("#btn-models-add-model").styles.display = "none"
                 self.query_one("#btn-models-api-key").styles.display = "none"
@@ -1365,11 +1385,8 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
     def on_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.action_activate()
 
-    def on_click(self, event) -> None:
-        wid = getattr(getattr(event, "widget", None), "id", "")
-        if wid == "modal-esc":
-            self.action_cancel()
-        elif wid == "btn-models-add-model":
+    def _activate_action_button(self, wid: str) -> None:
+        if wid == "btn-models-add-model":
             self.action_add_model()
         elif wid == "btn-models-api-key":
             self.action_configure_key()
@@ -1377,6 +1394,13 @@ class ModelSelectModal(ModalScreen[Tuple[str, str]]):
             self.action_new_orchestrator_preset()
         elif wid == "btn-models-save-orch":
             self.action_save_orchestrator_preset()
+
+    def on_click(self, event) -> None:
+        wid = getattr(getattr(event, "widget", None), "id", "")
+        if wid == "modal-esc":
+            self.action_cancel()
+        else:
+            self._activate_action_button(wid)
 
 
 # Kept for backwards compatibility if imported directly by external extensions.

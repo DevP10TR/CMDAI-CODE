@@ -1159,6 +1159,12 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             except Exception:
                 pass
 
+    @on(events.Click, "#hero-version")
+    def on_hero_version_clicked(self, event: events.Click) -> None:
+        if str(getattr(self, "_pending_update_badge", "") or "").strip():
+            event.stop()
+            self._cmd_update("")
+
     @on(events.Click, "#input-meta-mic")
     @on(events.Click, "#hero-meta-mic")
     def on_mic_clicked(self, event: events.Click) -> None:

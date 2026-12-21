@@ -366,3 +366,63 @@ def test_sanitize_model_session_title_rejects_thinking_and_echoes():
         )
         == "Naprawa wykresu Overview"
     )
+
+
+def test_bg_count_excludes_foreground_subagents():
+    from cmdai.tui.app import CMDAICodeTUI
+
+    mgr = MagicMock()
+    mgr.has_active_background.return_value = True
+    mgr.has_finished_notifications.return_value = False
+    mgr.list_tasks.return_value = [{"status": "running", "session_id": "s1"}]
+    mgr.list_subagents.return_value = [
+        {"status": "running", "background": False, "session_id": "s1"},
+        {"status": "running", "background": False, "session_id": "s1"},
+        {"status": "running", "background": False, "session_id": "s1"},
+    ]
+
+    bar = MagicMock()
+    app = CMDAICodeTUI.__new__(CMDAICodeTUI)
+    app.current_session_id = "s1"
+    app._active_generation_sessions = set()
+    app._last_bg_active = False
+    app._last_bottom_bg_count = None
+    app._meta_spinner_idx = 0
+    app._current_assistant_card = None
+    app.in_chat_mode = False
+    app._get_cached_meta_widget = lambda sel, cls=None: bar if sel == "#bottom-status-bar" else None
+    app._update_meta_bars = MagicMock()
+    app.query = MagicMock(return_value=[])
+
+    with patch("cmdai.agent.tasks.BackgroundTaskManager.get_instance", return_value=mgr):
+        app._tick_meta_spinner()
+    bar.set_bg_count.assert_called_with(1)
+
+    mgr.list_subagents.return_value[0]["background"] = True
+    with patch("cmdai.agent.tasks.BackgroundTaskManager.get_instance", return_value=mgr):
+        app._tick_meta_spinner()
+    bar.set_bg_count.assert_called_with(2)
+
+    # A 3-member backgrounded team counts as 1 (plus 1 task = 2 total)
+    mgr.list_subagents.return_value = [
+        {"status": "running", "background": True, "session_id": "s1", "team": "Audyt Koled"},
+        {"status": "running", "background": True, "session_id": "s1", "team": "Audyt Koled"},
+        {"status": "running", "background": True, "session_id": "s1", "team": "Audyt Koled"},
+    ]
+    app._last_bottom_bg_count = None
+    with patch("cmdai.agent.tasks.BackgroundTaskManager.get_instance", return_value=mgr):
+        app._tick_meta_spinner()
+    bar.set_bg_count.assert_called_with(2)
+
+
+def test_ui_update_bus_preserves_chronological_order():
+    bus = UIUpdateBus()
+    order = []
+    bus.set_paused(True)
+    bus.post(lambda: order.append("tool_gen_1"), coalesce_key="tool_gen:s1")
+    bus.post(lambda: order.append("tool_gen_2"), coalesce_key="tool_gen:s1")
+    bus.post(lambda: order.append("card_finish"))
+    bus.set_paused(False)
+    bus.drain()
+    # Coalesced tool_gen posted BEFORE card_finish must run BEFORE card_finish
+    assert order == ["tool_gen_2", "card_finish"]

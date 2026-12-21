@@ -271,8 +271,44 @@ class NullReporter:
         pass
 
 
-def _run(args: List[str], app_root: str):
-    return subprocess.run(args, cwd=app_root, text=True, capture_output=True)
+def _run(args: List[str], app_root: str, timeout: Optional[float] = None):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    return subprocess.run(
+        args,
+        cwd=app_root,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        creationflags=flags,
+    )
+
+
+def get_current_branch(app_root: str) -> str:
+    """Return the active git branch name, or empty string if unavailable."""
+    try:
+        res = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], app_root, timeout=5)
+        if res.returncode == 0:
+            name = (res.stdout or "").strip()
+            return "" if name == "HEAD" else name
+    except Exception:
+        pass
+    return ""
+
+
+def check_remote_commits_behind(app_root: str, branch: str = "main") -> int:
+    """Fetch `origin/<branch>` quietly and return how many commits HEAD is behind."""
+    target = (branch or "main").strip()
+    try:
+        fetch = _run(["git", "fetch", "origin", target, "--quiet"], app_root, timeout=10)
+        if fetch.returncode != 0:
+            return 0
+        cnt = _run(["git", "rev-list", "--count", f"HEAD..origin/{target}"], app_root, timeout=5)
+        if cnt.returncode == 0:
+            return max(0, int((cnt.stdout or "0").strip() or "0"))
+    except Exception:
+        pass
+    return 0
 
 
 def _git_available() -> bool:
@@ -400,8 +436,11 @@ def run_update(
     releases_module=None,
     repo_url: str = REPO_URL,
     on_updated: Optional[Callable[[str, str], None]] = None,
+    target_branch: Optional[str] = None,
+    components: Optional[List[str]] = None,
+    channels: Optional[Dict[str, str]] = None,
 ) -> UpdateResult:
-    """Pull the latest CMDAI CODE without touching the user's personal config.
+    """Pull the latest CMDAI CODE (or switch channel branch) without touching user config.
 
     on_updated(version_before, version_after) fires only when the run landed
     and the version actually moved, which is the signal the post-update
@@ -411,6 +450,19 @@ def run_update(
         reporter = NullReporter()
     if releases_module is None:
         from . import releases as releases_module  # noqa: PLC0415
+
+    # Component-aware mode: each component follows its own channel branch and
+    # is skipped when already current. The default stays the whole-checkout
+    # update so `cmdai update` behaves exactly as before.
+    if components:
+        return run_component_updates(
+            app_root,
+            components=components,
+            channels=channels,
+            reporter=reporter,
+            releases_module=releases_module,
+            on_updated=on_updated,
+        )
 
     result = UpdateResult(ok=False)
     app_root = resolve_app_root(app_root)
@@ -429,13 +481,37 @@ def run_update(
 
     result.version_before = _display_version(app_root, releases_module)
 
-    # ---------------------------------------------------------------- pull
+    cur_branch = get_current_branch(app_root)
+    want_branch = (target_branch or "").strip()
+    switching = bool(want_branch and cur_branch != want_branch)
+
+    # ---------------------------------------------------------------- pull / switch
     def _pull_work() -> Tuple[str, str]:
+        if switching:
+            f_res = _run(["git", "fetch", "origin", want_branch], app_root)
+            if f_res.returncode != 0:
+                return ("FAIL", f"{f_res.stdout or ''}\n{f_res.stderr or ''}")
+            dirty = _run(["git", "status", "--porcelain"], app_root)
+            stashed = False
+            if dirty.returncode == 0 and (dirty.stdout or "").strip():
+                st_res = _run(
+                    ["git", "stash", "push", "--include-untracked", "-m", "cmdai-channel-switch"],
+                    app_root,
+                )
+                stashed = st_res.returncode == 0
+            co_res = _run(["git", "checkout", "-B", want_branch, f"origin/{want_branch}"], app_root)
+            _run(["git", "branch", f"--set-upstream-to=origin/{want_branch}", want_branch], app_root)
+            out_txt = f"{co_res.stdout or ''}\n{co_res.stderr or ''}"
+            if stashed:
+                pop_res = _run(["git", "stash", "pop"], app_root)
+                out_txt += f"\n{pop_res.stdout or ''}\n{pop_res.stderr or ''}"
+            return ("OK" if co_res.returncode == 0 else "FAIL", out_txt)
         res = _run(["git", "pull", "--rebase", "--autostash"], app_root)
         return ("OK" if res.returncode == 0 else "FAIL", f"{res.stdout or ''}\n{res.stderr or ''}")
 
+    step_label = f"Switching to {want_branch} channel" if switching else "Pulling latest changes"
     status, out = reporter.step(
-        "Pulling latest changes", _pull_work,
+        step_label, _pull_work,
         min_time=1.2, timeout=300.0,
         header="update cmdai code", gap=3,
     )
@@ -501,12 +577,224 @@ def run_update(
     return result
 
 
-def run_cli_update(app_root: Optional[str] = None) -> int:
-    """CLI entry point for cmdai update / cmdai code update with CC banner & progress animation."""
+def update_component(
+    name: str,
+    app_root: str,
+    channel: str = "stable",
+    reporter=None,
+) -> Tuple[bool, str]:
+    """Install a component when missing, otherwise move it to its branch tip.
+
+    The component's own branch is used (cli -> main/demo, web_ui ->
+    web-main/web-demo), so refreshing the web UI never drags the CLI onto a
+    different branch. A component that is already at the tip is skipped
+    without touching the working tree.
+    """
+    from . import components as comps
+
+    if reporter is None:
+        reporter = NullReporter()
+    comp = comps.get_component(name)
+    branch = comp.branch_for(channel)
+    app_root = resolve_app_root(app_root)
+
+    # 1. install only when missing
+    if not comp.is_installed(app_root):
+        def _install_work() -> Tuple[str, str]:
+            done, detail = comps.ensure_installed(name, app_root)
+            return ("OK" if done else "FAIL", detail)
+
+        status, detail = reporter.step(
+            f"Installing {comp.label}", _install_work,
+            min_time=0.4, timeout=1800.0,
+        )
+        return status == "OK", detail
+
+    # 2. already at the tip? skip without touching anything
+    needs, _behind = comps.needs_update(name, app_root, channel)
+    if not needs:
+        return True, "already up to date"
+
+    def _sync_work() -> Tuple[str, str]:
+        if not os.path.isdir(os.path.join(app_root, ".git")):
+            return "FAIL", "not a git checkout"
+        fetch = _run(["git", "fetch", "origin", branch], app_root, timeout=120)
+        if fetch.returncode != 0:
+            return "FAIL", f"{fetch.stdout or ''}\n{fetch.stderr or ''}"
+        dirty = _run(["git", "status", "--porcelain"], app_root)
+        stashed = False
+        if dirty.returncode == 0 and (dirty.stdout or "").strip():
+            st = _run(["git", "stash", "push", "--include-untracked",
+                       "-m", "cmdai-component-update"], app_root)
+            stashed = st.returncode == 0
+        if comp.git_branch:
+            co = _run(["git", "checkout", "-B", branch, f"origin/{branch}"], app_root)
+            _run(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], app_root)
+        else:
+            # Artifact component: pull just its own paths, leaving the rest of
+            # the working tree (the CLI) exactly where it is.
+            co = _run(["git", "checkout", f"origin/{branch}", "--"] + list(comp.paths), app_root)
+        out_txt = f"{co.stdout or ''}\n{co.stderr or ''}"
+        if stashed:
+            pop = _run(["git", "stash", "pop"], app_root)
+            out_txt += f"\n{pop.stdout or ''}\n{pop.stderr or ''}"
+        if co.returncode != 0:
+            return "FAIL", out_txt
+        rev = _run(["git", "rev-parse", f"origin/{branch}"], app_root)
+        rev_s = (rev.stdout or "").strip() if rev.returncode == 0 else ""
+        comps._write_stamp(comp, app_root, rev_s)
+        return "OK", out_txt
+
+    status, detail = reporter.step(
+        f"Updating {comp.label} ({branch})", _sync_work,
+        min_time=0.4, timeout=600.0,
+    )
+    if status != "OK":
+        return False, detail
+
+    # 3. dependencies / build, ran only for the component that actually moved
+    if name == "cli":
+        req = os.path.join(app_root, "requirements.txt")
+        if os.path.isfile(req):
+            def _pip_work() -> Tuple[str, str]:
+                p = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-r", req,
+                     "--quiet", "--disable-pip-version-check"],
+                    cwd=app_root, text=True, capture_output=True,
+                )
+                return ("OK" if p.returncode == 0 else "FAIL",
+                        _filter_pip_output(f"{p.stdout or ''}\n{p.stderr or ''}"))
+
+            reporter.step("Synchronizing packages", _pip_work,
+                          min_time=0.4, timeout=900.0)
+    elif comp.binary:
+        def _build_work() -> Tuple[str, str]:
+            done, det = comps._run_cargo_build(comp, app_root)
+            return ("OK" if done else "FAIL", det)
+
+        b_status, b_detail = reporter.step(
+            f"Building {comp.label}", _build_work,
+            min_time=0.4, timeout=1800.0,
+        )
+        if b_status != "OK":
+            return False, b_detail
+
+    return True, "updated"
+
+
+def run_component_updates(
+    app_root: str,
+    components: Optional[List[str]] = None,
+    channels: Optional[Dict[str, str]] = None,
+    reporter=None,
+    releases_module=None,
+    on_updated: Optional[Callable[[str, str], None]] = None,
+) -> UpdateResult:
+    """Update every requested component on its own channel.
+
+    This is the path `/update` takes. It installs what is missing, fast-forwards
+    what is behind and skips what is already current, so a second run in a row
+    does almost nothing.
+    """
+    from . import components as comps
+
+    if reporter is None:
+        reporter = NullReporter()
+    if releases_module is None:
+        from . import releases as releases_module  # noqa: PLC0415
+
+    result = UpdateResult(ok=False)
+    app_root = resolve_app_root(app_root)
+
+    if not _git_available():
+        reporter.message("[!] Error: Git is not installed or not found in system PATH.")
+        reporter.message(f"[!] You can re-clone manually: git clone {REPO_URL}")
+        return result
+    if not _ensure_git_repo(app_root, repo_url=REPO_URL):
+        reporter.message(f"[!] Error: Not a git repository: {app_root}")
+        return result
+    _ensure_safe_directory(app_root)
+    _ensure_upstream(app_root)
+
+    result.version_before = _display_version(app_root, releases_module)
+
+    names = list(components) if components else [c.name for c in comps.list_components()]
+    chans = channels or {}
+    failures: List[str] = []
+
+    for name in names:
+        ch = chans.get(name) or "stable"
+        done, detail = update_component(name, app_root, channel=ch, reporter=reporter)
+        result.steps.append(f"{name}:{'ok' if done else 'fail'}")
+        if not done:
+            failures.append(name)
+            text = (detail or "").strip()
+            if text:
+                reporter.message(text[-400:])
+
+    result.ok = not failures
+
+    def _refresh_work() -> Tuple[str, str]:
+        try:
+            releases_module.get_releases(refresh=True)
+        except Exception:
+            pass
+        return "OK", _display_version(app_root, releases_module)
+
+    _st, version_after = reporter.step("Refreshing version", _refresh_work,
+                                       min_time=0.4, timeout=120.0)
+    result.version_after = version_after or result.version_before
+
+    reporter.finish(result.summary if result.ok else "Error: update failed.")
+
+    if result.changed and on_updated:
+        try:
+            on_updated(result.version_before, result.version_after)
+        except Exception:
+            pass
+
+    return result
+
+
+def run_cli_update(
+    app_root: Optional[str] = None,
+    components: Optional[List[str]] = None,
+    channels: Optional[Dict[str, str]] = None,
+) -> int:
+    """CLI entry point for cmdai update / cmdai code update.
+
+    Without `components` this updates the whole checkout, exactly as before.
+    With component names (`cli`, `web_ui`, `web`) each one follows its own
+    channel branch and is skipped when already up to date.
+    """
+    from . import components as comps
     from .releases import write_pending_notice
 
     resolved = resolve_app_root(app_root)
     reporter = CliCCReporter()
+
+    names: List[str] = []
+    for raw in (components or []):
+        key = comps.resolve_component_name(raw)
+        if key is None:
+            print(f"[!] Unknown component: {raw} (expected cli, web or all)")
+            return 1
+        if raw.strip().lower() == "all":
+            names = [c.name for c in comps.list_components()]
+            break
+        if key not in names:
+            names.append(key)
+
+    if names:
+        result = run_update(
+            resolved,
+            reporter=reporter,
+            on_updated=write_pending_notice,
+            components=names,
+            channels=channels,
+        )
+        return 0 if result.ok else 1
+
     result = run_update(resolved, reporter=reporter, on_updated=write_pending_notice)
     return 0 if result.ok else 1
 

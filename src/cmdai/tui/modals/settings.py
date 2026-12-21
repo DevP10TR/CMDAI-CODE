@@ -1158,6 +1158,46 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda _step: self._act_toggle_idle_wake_on_finish(),
             },
             {
+                "id": "sys_update_channel",
+                "tab": "system",
+                "group": "Updates",
+                "label": "CLI Update Channel",
+                "desc": "Branch for the CLI component: stable (main) or demo (beta). The web UI has its own channel below.",
+                "kind": "cycle",
+                "get": lambda: "demo (beta)" if str((self.settings.config.get("updates") or {}).get("channel", "stable") or "stable").lower() == "demo" else "stable (main)",
+                "act": lambda step: self._act_cycle_update_channel(step),
+            },
+            {
+                "id": "sys_update_auto",
+                "tab": "system",
+                "group": "Updates",
+                "label": "Automatic Updates",
+                "desc": "Updates are always checked when CMDAI CODE starts. With this on, a found update installs by itself - no confirmation, no notification.",
+                "kind": "bool",
+                "get": lambda: _bool(bool((self.settings.config.get("updates") or {}).get("auto_update", False))),
+                "act": lambda _step: self._toggle_bool_path("updates", "auto_update", False),
+            },
+            {
+                "id": "sys_update_check_now",
+                "tab": "system",
+                "group": "Updates",
+                "label": "Check for Updates",
+                "desc": "Check GitHub Releases and commits on the selected channel now.",
+                "kind": "action",
+                "get": lambda: "Check now",
+                "act": lambda _step: self._act_check_updates_now(),
+            },
+            {
+                "id": "sys_update_run",
+                "tab": "system",
+                "group": "Updates",
+                "label": "Install / Switch Channel Now",
+                "desc": "Pull latest changes or switch to the selected Update Channel.",
+                "kind": "action",
+                "get": lambda: "Run update",
+                "act": lambda _step: self._act_run_update_now(),
+            },
+            {
                 "id": "sys_launcher",
                 "tab": "system",
                 "group": "Server & Security",
@@ -1166,6 +1206,36 @@ class SettingsModal(ModalScreen[bool]):
                 "kind": "action",
                 "get": lambda: "Run installer",
                 "act": lambda _step: self._act_install_launcher(),
+            },
+            {
+                "id": "sys_web_ui_channel",
+                "tab": "system",
+                "group": "Web UI",
+                "label": "Web UI Branch",
+                "desc": "The web UI lives on its own dedicated branch 'web', holding only the web code. It has no stable/demo split.",
+                "kind": "readonly",
+                "get": lambda: self._web_ui_channel_label(),
+                "act": lambda _step: None,
+            },
+            {
+                "id": "sys_web_ui_status",
+                "tab": "system",
+                "group": "Web UI",
+                "label": "Web UI Status",
+                "desc": "Whether the web UI host is installed and which revision it reports.",
+                "kind": "readonly",
+                "get": lambda: self._web_ui_status_label(),
+                "act": lambda _step: None,
+            },
+            {
+                "id": "sys_web_ui_install",
+                "tab": "system",
+                "group": "Web UI",
+                "label": "Install / Update Web UI",
+                "desc": "Install the web UI only if it is missing, otherwise update it to the newest revision on the 'web' branch.",
+                "kind": "action",
+                "get": lambda: "Install / Update",
+                "act": lambda step: self._act_web_install_or_update(step),
             },
         ])
         return items
@@ -1212,6 +1282,87 @@ class SettingsModal(ModalScreen[bool]):
     def _act_install_launcher(self) -> None:
         install_global_launcher(silent=False)
         self._status_notice = ("Global CLI launcher installer finished.", "#8b949e")
+
+    def _act_cycle_update_channel(self, step: int) -> None:
+        opts = ["stable", "demo"]
+        udict = self.settings.config.setdefault("updates", {})
+        cur = str(udict.get("channel", "stable") or "stable").strip().lower()
+        idx = opts.index(cur) if cur in opts else 0
+        udict["channel"] = opts[(idx + step) % len(opts)]
+        self.settings.save_config()
+        refresh_ver = getattr(self.app, "_refresh_hero_version", None)
+        if callable(refresh_ver):
+            try:
+                refresh_ver()
+            except Exception:
+                pass
+
+    def _web_ui_root(self) -> str:
+        base = getattr(self.settings, "base_dir", None)
+        try:
+            from ...core.updater import resolve_app_root
+            return resolve_app_root(base)
+        except Exception:
+            return base or "."
+
+    def _act_web_install_or_update(self, _step: int = 0) -> None:
+        """Install the web UI if missing, otherwise update it to its branch tip.
+
+        Never reinstalls a build that is already present.
+        """
+        import threading
+
+        from ...core.components import ensure_installed
+        from ...core.updater import update_component
+
+        root = self._web_ui_root()
+        ch = "stable"  # the web component is always the `web` branch
+        self._status_notice = ("Web UI: installing / updating...", "#8b949e")
+
+        def _work() -> None:
+            try:
+                done, detail = ensure_installed("web_ui", root)
+                if done and detail == "already installed":
+                    done, detail = update_component("web_ui", root, channel=ch)
+                msg = ("Web UI is up to date." if done
+                       else f"Web UI failed: {detail or 'unknown error'}")
+                color = "#3fb950" if done else "#f85149"
+            except Exception as exc:
+                msg = f"Web UI failed: {exc}"
+                color = "#f85149"
+            self._status_notice = (msg, color)
+            try:
+                self._refresh_visible_rows()
+                self._update_footer()
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _act_check_updates_now(self) -> None:
+        fn = getattr(self.app, "_check_for_updates", None)
+        if callable(fn):
+            fn(silent_if_current=False)
+            self._status_notice = ("Checking GitHub for updates...", "#8b949e")
+
+    def _web_ui_channel_label(self) -> str:
+        """The web UI has no channels - it tracks its own `web` branch."""
+        from ...core.components import WEB_BRANCH_LABEL
+        return WEB_BRANCH_LABEL
+
+    def _web_ui_status_label(self) -> str:
+        from ...core.components import status_line
+        try:
+            return status_line("web_ui", self._web_ui_root(), "stable")
+        except Exception:
+            return "unknown"
+
+    def _act_run_update_now(self) -> None:
+        app = self.app
+        self.dismiss(False)
+        fn = getattr(app, "_cmd_update", None)
+        if callable(fn):
+            fn("")
 
     def _notify_idle_sleep_changed(self) -> None:
         refresh = getattr(self.app, "_refresh_idle_sleep_config", None)

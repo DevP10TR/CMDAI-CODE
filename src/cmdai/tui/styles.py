@@ -1785,13 +1785,14 @@ ContextDirectoryTree:focus {
 }
 
 ToastRack {
-    dock: top;
+    dock: right;
     align: right top;
     margin-top: 0;
     margin-right: 0;
     margin-bottom: 0;
     max-height: 80%;
-    width: 1fr;
+    width: 44;
+    height: auto;
     background: transparent;
     overflow-x: hidden;
     overflow-y: hidden;
@@ -1801,13 +1802,14 @@ ToastRack {
 
 ToastHolder {
     align-horizontal: right;
-    width: 1fr;
+    width: 100%;
     height: auto;
     background: transparent;
 }
 
 Toast {
-    width: 44;
+    width: 100%;
+    max-width: 100%;
     min-height: 4;
     max-height: 8;
     height: auto;
@@ -1815,7 +1817,6 @@ Toast {
     color: #c9d1d9;
     padding: 1 2;
     margin: 0;
-    margin-bottom: 1;
     border-left: tall #58a6ff;
     border-top: none;
     border-right: none;
