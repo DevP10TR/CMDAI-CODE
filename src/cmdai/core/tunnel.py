@@ -30,14 +30,41 @@ def get_local_cloudflared_path() -> str:
     return os.path.join(get_app_root(), "bin", exe)
 
 
-def get_rust_web_binary() -> Optional[str]:
+def get_rust_web_binary(channel: Optional[str] = None) -> Optional[str]:
+    """Locate the built `cmdai-web` host.
+
+    Resolution goes through the component registry so a channel-specific build
+    (`web-demo/target/release/cmdai-web.exe`) wins over the default one when the
+    web UI is on the demo channel. Returns None when nothing is built - callers
+    then call `ensure_installed("web_ui", ...)`, which builds it once.
+    """
     root = get_app_root()
     exe = "cmdai-web.exe" if sys.platform == "win32" else "cmdai-web"
-    candidates = [
-        os.path.join(root, "web", "target", "release", exe),
-        os.path.join(root, "bin", exe),
-    ]
+
+    try:
+        from .components import get_component, normalize_channel as _norm
+    except Exception:
+        get_component = None  # type: ignore[assignment]
+        _norm = None  # type: ignore[assignment]
+
+    candidates: List[str] = []
+    if get_component is not None:
+        try:
+            comp = get_component("web_ui")
+            for rel in (comp.binary,) + tuple(comp.binary_fallbacks):
+                candidates.append(os.path.join(root, rel.replace("cmdai-web.exe", exe)
+                                               .replace("cmdai-web", exe)))
+        except Exception:
+            pass
+    candidates.append(os.path.join(root, "web", "target", "release", exe))
+    candidates.append(os.path.join(root, "bin", exe))
+
+    seen = set()
     for path in candidates:
+        key = os.path.normcase(path)
+        if key in seen:
+            continue
+        seen.add(key)
         if os.path.isfile(path):
             return path
     return None

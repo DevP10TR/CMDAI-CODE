@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, demo]
+    branches: [main, demo, web-main, web-demo]
   pull_request:
-    branches: [main, demo]
+    branches: [main, demo, web-main, web-demo]
 
 jobs:
   test:
@@ -27,3 +27,20 @@ jobs:
         run: ruff check src/cmdai/core/diag_log.py src/cmdai/tui/widgets/
       - name: Run tests
         run: pytest tests/ -q
+
+  # The web UI is a separate component on its own branches (web-main, web-demo).
+  # Building it here means users never need a Rust toolchain: the artifact is
+  # what `cmdai update --component web` and the Settings row install.
+  web-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Build cmdai-web
+        run: cargo build --release --manifest-path web/Cargo.toml
+      - name: Upload cmdai-web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmdai-web-${{ github.ref_name }}
+          path: web/target/release/cmdai-web
+          if-no-files-found: error

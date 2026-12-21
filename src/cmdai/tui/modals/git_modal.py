@@ -81,8 +81,8 @@ GitBranchesModal {
     width: auto;
     height: 1;
     min-height: 1;
-    background: #1b3826;
-    color: #7ee787;
+    background: #1f2d3d;
+    color: #58a6ff;
     border: none !important;
     padding: 0 2;
     text-style: bold;
@@ -90,7 +90,7 @@ GitBranchesModal {
 
 #git-create-btn:hover,
 #git-create-btn:focus {
-    background: #234730;
+    background: #2b3d52;
     color: #ffffff;
     border: none !important;
 }

@@ -1438,13 +1438,14 @@ class WorkerMixin:
                 live_state["loading_msg"] = ""
                 if not live_state.get("thinking_started_at"):
                     live_state["thinking_started_at"] = now_t
-                live_state["thinking_finished"] = False
                 step_thinking.append(chunk)
+                full_think = "".join(step_thinking)
+                live_state["live_thinking"] = full_think
+                if live_state.get("thinking_finished") or step_chunks:
+                    return
                 now = time.time()
                 if now - last_thinking_render[0] >= 0.05:
                     last_thinking_render[0] = now
-                    full_think = "".join(step_thinking)
-                    live_state["live_thinking"] = full_think
                     _post_card(
                         "sync_thinking",
                         full_think,

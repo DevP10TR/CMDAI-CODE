@@ -77,17 +77,129 @@ def _resolve_initial_web_workdir(explicit_workdir: str) -> str:
     return get_app_root()
 
 
+def print_web_start_screen(web_url: str, backend_port: int, workdir: str,
+                           branch: str = "web") -> None:
+    """Hero screen for the running web UI, in the same shape as `cmdai --help`.
+
+    Falls back to plain lines when rich/branding are unavailable, so the web UI
+    still starts on a bare interpreter.
+    """
+    try:
+        from .branding import get_hero_logo, get_plain_logo
+
+        logo = get_hero_logo()
+        plain_lines = get_plain_logo().splitlines()
+        width = max((len(l) for l in plain_lines), default=0)
+        tagline = "CMDAI CODE Web UI  ·  Rust host for the browser interface"
+        pad = " " * max(0, (width - len(tagline)) // 2)
+        header = f"\n{pad}[bold white]{tagline}[/]\n"
+    except Exception:
+        logo = ""
+        header = ""
+
+    try:
+        from rich.console import Console
+        from rich.table import Table
+        from rich import box
+
+        console = Console(highlight=False)
+        if logo:
+            for line in logo.splitlines():
+                console.print(line)
+            console.print(header, markup=True, highlight=False)
+
+        def _section(title, rows):
+            tbl = Table(title=f"[bold #58a6ff]{title}[/]", title_justify="left",
+                        box=box.SIMPLE_HEAD, show_header=False, pad_edge=True,
+                        padding=(0, 2), expand=False)
+            tbl.add_column("Left", style="bold #e6edf3", no_wrap=True)
+            tbl.add_column("Right", style="#8b949e")
+            for left, right in rows:
+                tbl.add_row(left, right)
+            console.print(tbl)
+
+        _section("Web UI", [
+            ("Web UI", web_url),
+            ("Workspace", os.path.abspath(workdir)),
+            ("Branch", branch),
+            ("Backend", f"127.0.0.1:{backend_port}"),
+        ])
+        _section("Controls", [
+            ("Ctrl+C", "stop the web UI and its backend"),
+            ("cmdai code web", "open another window on a different port"),
+            ("/tunnel", "expose this session through a Cloudflare tunnel"),
+        ])
+    except Exception:
+        print(f"\n  CMDAI CODE Web UI  [branch: {branch}]")
+        print(f"  ● Web UI    : {web_url}")
+        print(f"  ● Workspace : {os.path.abspath(workdir)}")
+        print("  Press Ctrl+C to stop.\n")
+
+
+def install_web_ui(app_root: str = "") -> int:
+    """Explicitly install (or update) the Rust web UI on its `web` branch.
+
+    `cmdai code web` only STARTS the web UI, so installing has its own command.
+    Installs only when the binary is missing, otherwise fast-forwards the web
+    branch - the same rule the rest of the component system follows.
+    """
+    from .components import ensure_installed, get_component, print_web_install_screen
+    from .updater import update_component
+
+    root = app_root or get_app_root()
+    comp = get_component("web_ui")
+
+    if comp.is_installed(root):
+        print("\n  Web UI is already installed - checking for updates...")
+        done, detail = update_component("web_ui", root, channel="stable")
+        if done:
+            print("  ✔ Web UI is up to date." if detail == "already up to date"
+                  else "  ✔ Web UI updated.")
+            return 0
+        print(f"  [!] update failed: {detail}")
+        return 1
+
+    print_web_install_screen(comp, root, channel="stable")
+    print(f"\n  · Installing the Web UI from branch '{comp.branch_for('stable')}'...")
+    print("    First build takes a few minutes; later launches are instant.\n")
+
+    ok, detail = ensure_installed("web_ui", root)
+    if not ok:
+        print(f"  [!] install failed: {detail}")
+        return 1
+    print("  ✔ Web UI installed. Start it with: cmdai code web")
+    return 0
+
+
 def run_web_ui(
     workdir: str = "",
     port: int = 8787,
     open_browser: bool = True,
     provider: str = "",
     model: str = "",
+    install: bool = False,
 ) -> int:
+    app_root = get_app_root()
+
+    # `cmdai code web install` is the ONLY path that builds the Rust host.
+    if install:
+        return install_web_ui(app_root)
+
+    # The web UI has its own branch ('web'), no channel split.
+    web_branch = "web"
     rust_bin = get_rust_web_binary()
+
+    # This command only STARTS the web UI. If it is missing, print the install
+    # panel and stop: building Rust is a multi-minute job and nobody expects a
+    # launch command to start compiling. Installation is a separate, explicit
+    # step - `cmdai update --component web` or the Settings row.
     if not rust_bin:
-        print("\n  [!] Rust web host binary (web/target/release/cmdai-web.exe) not found.")
-        print("      Build it with: cargo build --release --manifest-path web/Cargo.toml")
+        try:
+            from .components import get_component, print_web_install_screen
+            print_web_install_screen(get_component("web_ui"), app_root, channel="stable")
+        except Exception:
+            print("\n  CMDAI CODE Web UI is not installed.")
+            print("  Install it with: cmdai update --component web")
         return 1
 
     workdir = _resolve_initial_web_workdir(workdir)
@@ -96,12 +208,13 @@ def run_web_ui(
     web_port = _pick_free_port(port)
     web_url = f"http://127.0.0.1:{web_port}"
 
-    print(f"\n  ⌬  CMDAI CODE · Rust Web UI")
-    print(f"  {'━' * 54}")
-    print(f"  · Starting CMDAI CODE backend (127.0.0.1:{backend_port})...")
+    print(f"\n  · Starting CMDAI CODE backend (127.0.0.1:{backend_port})...")
 
     bridge_proc = start_desktop_bridge_process(workdir, backend_port)
-    if not _wait_for_http(f"http://127.0.0.1:{backend_port}/api/bootstrap", timeout=15.0):
+    # A cold start imports gguf/whisper and friends, which can take well over
+    # 15 s on a first run; the old fixed limit reported a failure for a backend
+    # that was still booting.
+    if not _wait_for_http(f"http://127.0.0.1:{backend_port}/api/bootstrap", timeout=60.0):
         print("  [!] Backend failed to start in time.")
         try:
             bridge_proc.terminate()
@@ -120,9 +233,7 @@ def run_web_ui(
         stderr=subprocess.DEVNULL,
     )
 
-    print(f"  ● Web UI    : {web_url}")
-    print(f"  ● Workspace : {os.path.abspath(workdir)}")
-    print(f"  Press Ctrl+C to stop.\n")
+    print_web_start_screen(web_url, backend_port, workdir, branch=web_branch)
 
     if open_browser:
         time.sleep(0.35)

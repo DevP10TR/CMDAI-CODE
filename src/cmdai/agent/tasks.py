@@ -390,6 +390,7 @@ class BackgroundTaskManager:
                 "status": s["status"],
                 "elapsed": round(time.time() - s["start_time"], 1),
                 "background": bool(s.get("background", False)),
+                "team": str(s.get("team") or s.get("team_name") or ""),
             })
         return res
 

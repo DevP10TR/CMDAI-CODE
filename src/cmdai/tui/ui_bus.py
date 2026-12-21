@@ -28,8 +28,7 @@ class UIUpdateBus:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._coalesced: Dict[str, Callable[[], None]] = {}
-        self._ordered: List[_PendingOp] = []
+        self._ops: List[_PendingOp] = []
         self._scroll_fn: Optional[Callable[[], None]] = None
         self._last_frame_sec: float = 0.0
         self._backoff_ticks: int = 0
@@ -51,15 +50,18 @@ class UIUpdateBus:
         coalesce_key: Optional[str] = None,
         scroll_fn: Optional[Callable[[], None]] = None,
     ) -> None:
-        """Queue a UI callback without blocking the caller thread."""
+        """Queue a UI callback in chronological order without blocking the caller thread."""
         with self._lock:
             if coalesce_key:
-                self._coalesced[coalesce_key] = fn
+                # Replace any earlier pending op with the same key, placing the
+                # latest update at its true chronological position.
+                self._ops = [op for op in self._ops if op.key != coalesce_key]
+                self._ops.append(_PendingOp(fn=fn, key=coalesce_key))
             else:
-                self._ordered.append(_PendingOp(fn=fn))
-                if self._paused and len(self._ordered) > self.MAX_ORDERED_WHILE_PAUSED:
-                    overflow = len(self._ordered) - self.MAX_ORDERED_WHILE_PAUSED
-                    del self._ordered[:overflow]
+                self._ops.append(_PendingOp(fn=fn))
+                if self._paused and len(self._ops) > self.MAX_ORDERED_WHILE_PAUSED:
+                    overflow = len(self._ops) - self.MAX_ORDERED_WHILE_PAUSED
+                    del self._ops[:overflow]
             if scroll_fn is not None:
                 self._scroll_fn = scroll_fn
 
@@ -73,10 +75,10 @@ class UIUpdateBus:
 
     def has_pending(self) -> bool:
         with self._lock:
-            return bool(self._coalesced or self._ordered or self._scroll_fn is not None)
+            return bool(self._ops or self._scroll_fn is not None)
 
     def drain(self) -> int:
-        """Execute pending coalesced updates on the main thread.
+        """Execute pending updates in chronological order on the main thread.
 
         Returns the number of callbacks executed.
         """
@@ -86,26 +88,18 @@ class UIUpdateBus:
             if self._backoff_ticks > 0:
                 self._backoff_ticks -= 1
                 return 0
-            ordered = self._ordered
-            coalesced = self._coalesced
+            ops = self._ops
             scroll_fn = self._scroll_fn
-            if not ordered and not coalesced and scroll_fn is None:
+            if not ops and scroll_fn is None:
                 return 0
-            self._ordered = []
-            self._coalesced = {}
+            self._ops = []
             self._scroll_fn = None
 
         t0 = time.perf_counter()
         count = 0
-        for op in ordered:
+        for op in ops:
             try:
                 op.fn()
-            except Exception:
-                pass
-            count += 1
-        for fn in coalesced.values():
-            try:
-                fn()
             except Exception:
                 pass
             count += 1

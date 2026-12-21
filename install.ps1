@@ -1,6 +1,47 @@
 ﻿param(
-    [switch]$Local
+    [switch]$Local,
+    # Which part to install: cli (terminal app), web (Rust web UI) or all.
+    # Installed components are skipped - this never reinstalls what is present.
+    [ValidateSet("cli", "web", "all")]
+    [string]$Component = "all",
+    # Release channel: main (stable) or demo (beta).
+    [ValidateSet("main", "demo")]
+    [string]$Channel = "main"
 )
+
+# Channel -> branch map per component (mirrors cmdai.core.components).
+$BranchCli = $Channel
+# The web UI lives on one dedicated branch holding only the web code.
+$BranchWeb = "web"
+$ZipBase   = "https://github.com/DevP10TR/CMDAI-CODE/archive/refs/heads"
+
+function Test-WebBuilt {
+    param([string]$Dir)
+    $exe = Join-Path $Dir "web\target\release\cmdai-web.exe"
+    return (Test-Path $exe)
+}
+
+function Install-WebComponent {
+    param([string]$Dir, [string]$Branch)
+    if (Test-WebBuilt -Dir $Dir) {
+        Write-Host "  [=] Web UI already installed - skipping."
+        return $true
+    }
+    Write-Host "  [>] Installing Web UI ($Branch)..."
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) {
+        Write-Host "  [!] Rust/cargo not found. Install Rust to build the Web UI," -ForegroundColor Yellow
+        Write-Host "      or run: cmdai code web  (it prints the exact command)." -ForegroundColor Yellow
+        return $false
+    }
+    # The web branch holds only the web code: pull it into web/, leaving the
+    # rest of the working tree (the CLI) untouched.
+    & git -C $Dir fetch origin $Branch --quiet 2>$null
+    & git -C $Dir checkout "origin/$Branch" -- web 2>$null
+    $manifest = Join-Path $Dir "web\Cargo.toml"
+    & cargo build --release --manifest-path $manifest
+    return (Test-WebBuilt -Dir $Dir)
+}
 
 $ErrorActionPreference = "Stop"
 
@@ -107,9 +148,9 @@ if ($Local) {
 
     Render-Progress -Percent 20
 
-    # Download main branch ZIP
-    $zipUrl = "https://github.com/DevP10TR/CMDAI-CODE/archive/refs/heads/main.zip"
-    $zipFile = Join-Path $env:TEMP "cmdai-main.zip"
+    # Download the ZIP for the selected channel branch
+    $zipUrl = "$ZipBase/$BranchCli.zip"
+    $zipFile = Join-Path $env:TEMP "cmdai-$BranchCli.zip"
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -UseBasicParsing
@@ -164,6 +205,11 @@ $cfgFile = Join-Path $installDir "config.json"
 $cfgExample = Join-Path $installDir "config.example.json"
 if (-not (Test-Path $cfgFile) -and (Test-Path $cfgExample)) {
     Copy-Item -Path $cfgExample -Destination $cfgFile -Force
+}
+
+# 4b. Web UI component (only when missing)
+if ($Component -eq "web" -or $Component -eq "all") {
+    Install-WebComponent -Dir $installDir -Branch $BranchWeb | Out-Null
 }
 
 # 5. Add to User PATH if remote install
