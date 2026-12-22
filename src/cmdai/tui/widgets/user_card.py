@@ -66,6 +66,12 @@ class UserMessageCard(Vertical):
         try:
             if self.turn_id < 0:
                 return
+            node = getattr(self, "parent", None)
+            while node is not None:
+                if getattr(node, "id", "") == "side-chat-pane" and hasattr(node, "show_user_actions"):
+                    node.show_user_actions(self.turn_id)
+                    return
+                node = getattr(node, "parent", None)
             app = getattr(self, "app", None)
             if app and hasattr(app, "show_user_actions"):
                 app.show_user_actions(self.turn_id)

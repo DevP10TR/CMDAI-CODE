@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, demo, web-main, web-demo]
+    branches: [main, demo, web, web-main, web-demo]
   pull_request:
-    branches: [main, demo, web-main, web-demo]
+    branches: [main, demo, web, web-main, web-demo]
 
 jobs:
   test:
@@ -32,6 +32,7 @@ jobs:
   # Building it here means users never need a Rust toolchain: the artifact is
   # what `cmdai update --component web` and the Settings row install.
   web-ui:
+    if: github.ref_name == 'web' || startsWith(github.ref_name, 'web-')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

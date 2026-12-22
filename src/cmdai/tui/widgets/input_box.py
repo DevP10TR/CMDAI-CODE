@@ -396,7 +396,9 @@ class AutoExpandingInput(TextArea):
             self._update_auto_height()
             if app is not None:
                 app._pending_user_images = submitted_images
-            if app and hasattr(app, "handle_submit"):
+            if self.id == "side-prompt-input":
+                self.post_message(self.Submitted(self, text))
+            elif app and hasattr(app, "handle_submit"):
                 app.handle_submit(text)
             else:
                 self.post_message(self.Submitted(self, text))

@@ -1852,4 +1852,140 @@ Toast.-error {
 Toast.-error .toast--title {
     color: #f85149;
 }
+
+/* ═════════════════════════════════════════════════════════════
+   SIDE CHAT SPLIT PANE (/side, Alt+S)
+   ═════════════════════════════════════════════════════════════ */
+#chat-workspace {
+    width: 100%;
+    height: 1fr;
+    background: #000000;
+}
+
+#chat-main {
+    width: 1fr;
+    height: 100%;
+    background: #000000;
+}
+
+#side-chat-pane {
+    display: none;
+    width: 42%;
+    min-width: 36;
+    height: 100%;
+    background: #000000;
+    border-left: solid #21262d;
+    padding: 0 1;
+}
+
+#side-chat-scroll {
+    width: 100%;
+    height: 1fr;
+    background: #000000;
+    padding: 0 0 1 1;
+    margin: 0;
+    scrollbar-size: 0 0;
+    scrollbar-size-vertical: 0;
+    scrollbar-size-horizontal: 0;
+    scrollbar-gutter: auto;
+}
+
+#side-cmd-hints {
+    height: auto;
+    max-height: 6;
+    background: #161b22;
+    border: none;
+    padding: 1 3 0 3;
+    color: #e6edf3;
+    display: none;
+    scrollbar-size: 0 0;
+    scrollbar-size-vertical: 0;
+    scrollbar-size-horizontal: 0;
+    scrollbar-gutter: auto;
+}
+
+#side-bottom-dock {
+    height: auto;
+    width: 100%;
+    background: #000000;
+    padding: 0;
+    margin: 0;
+}
+
+#side-input-card {
+    height: auto;
+    width: 100%;
+    background: #161b22;
+    border: none;
+    padding: 0;
+    margin: 0;
+}
+
+#side-prompt-input, #side-prompt-input:focus, #side-prompt-input.-focus {
+    background: #161b22;
+    border: none;
+    outline: none;
+    padding: 1 3 1 3;
+    height: 3;
+    min-height: 3;
+    max-height: 10;
+    width: 100%;
+    color: #e6edf3;
+}
+
+#side-input-meta-bar {
+    height: auto;
+    padding: 0 3 1 3;
+    background: #161b22;
+    color: #8b949e;
+}
+
+#side-meta-left {
+    width: auto;
+    color: #58a6ff;
+    margin-right: 1;
+}
+
+#side-meta-thinking-sep {
+    width: auto;
+    margin-right: 1;
+    color: #6e7681;
+}
+
+#side-meta-thinking {
+    width: auto;
+    margin-right: 1;
+}
+
+#side-meta-spacer {
+    width: 1fr;
+}
+
+#side-meta-mic {
+    width: auto;
+    color: #8b949e;
+}
+
+#side-chat-bottom-row {
+    height: 1;
+    width: 100%;
+    background: #000000;
+    padding: 0;
+    margin: 0;
+}
+
+#side-meta-right {
+    width: auto;
+    height: 1;
+    color: #484f58;
+    text-align: left;
+    margin: 0 1 0 0;
+}
+
+#side-bottom-info {
+    width: 1fr;
+    height: 1;
+    content-align: right middle;
+    color: #6e7681;
+}
 """
