@@ -471,6 +471,10 @@ class UIMixin:
         except Exception:
             pass
         self._update_bottom_token_bar()
+        try:
+            self.query_one("#side-chat-pane").refresh_meta()
+        except Exception:
+            pass
 
         if not getattr(self, "in_chat_mode", False):
             try:
@@ -1855,6 +1859,27 @@ class UIMixin:
             self._hide_hints()
             return
 
+        # Escape while focused inside Side Chat: abort generation first, else close it.
+        try:
+            pane = self.query_one("#side-chat-pane")
+            if pane.styles.display == "block":
+                focused = getattr(self, "focused", None)
+                node = focused
+                in_side = False
+                while node is not None:
+                    if node is pane:
+                        in_side = True
+                        break
+                    node = getattr(node, "parent", None)
+                if in_side:
+                    if hasattr(pane, "handle_escape") and pane.handle_escape():
+                        return
+                    if hasattr(self, "close_side_chat"):
+                        self.close_side_chat()
+                        return
+        except Exception:
+            pass
+
         if getattr(self, "_loop_locked", False):
             import time as _time
             now_m = _time.monotonic()
@@ -2272,6 +2297,7 @@ class UIMixin:
 
     @on(TextArea.Changed, "#hero-prompt-input")
     @on(TextArea.Changed, "#prompt-input")
+    @on(TextArea.Changed, "#side-prompt-input")
     def on_input_changed(self, event: TextArea.Changed) -> None:
         if isinstance(event.text_area, AutoExpandingInput):
             event.text_area._update_auto_height()
@@ -2289,12 +2315,14 @@ class UIMixin:
         text = inp.text
         val = text.strip()
         mention = self._mention_query(text)
+        hash_q = self._hash_mention_query(text)
         container_map = {
             "hero-prompt-input": "#hero-cmd-hints",
             "prompt-input": "#cmd-hints",
+            "side-prompt-input": "#side-cmd-hints",
         }
         active_hid = container_map.get(self._hint_input_id)
-        if not val.startswith("/") and mention is None:
+        if not val.startswith("/") and mention is None and hash_q is None:
             if not getattr(self, "_hint_matches", None):
                 try:
                     if active_hid and self.query_one(active_hid, VerticalScroll).styles.display != "block":
@@ -2333,6 +2361,13 @@ class UIMixin:
                     matches.append(c)
             self._hint_matches = matches
             self._custom_hint_docs = all_docs
+        elif hash_q is not None:
+            self._hint_kind = "file"
+            self._hint_matches = []
+            if self._hint_input_id != "side-prompt-input":
+                q_low = hash_q.strip().lower()
+                if not q_low or "side".startswith(q_low):
+                    self._hint_matches = ["#side"]
         else:
             self._hint_kind = "file"
             self._hint_matches = self._match_workspace_files(mention)
@@ -2340,18 +2375,29 @@ class UIMixin:
         self._hint_top = 0
 
         if self._hint_kind == "file":
-            lines = [f"[b #58a6ff]{path}[/]  [dim]file[/]" for path in self._hint_matches]
+            has_side_msgs = False
+            try:
+                has_side_msgs = bool(getattr(self.query_one("#side-chat-pane"), "_messages", None))
+            except Exception:
+                has_side_msgs = False
+            side_desc = "side chat transcript" if has_side_msgs else "side chat (empty)"
+            lines = [
+                f"[b #58a6ff]{path}[/]  [dim]{side_desc if path == '#side' else 'file'}[/]"
+                for path in self._hint_matches
+            ]
         else:
             docs_map = getattr(self, "_custom_hint_docs", None) or COMMANDS_DOC
             lines = [f"[b #58a6ff]{cmd}[/]  [dim]{docs_map.get(cmd, '')}[/]"
                      for cmd in self._hint_matches]
-        other_hid = "#cmd-hints" if active_hid == "#hero-cmd-hints" else "#hero-cmd-hints"
-        try:
-            other_w = self.query_one(other_hid, VerticalScroll)
-            if other_w.styles.display != "none":
-                other_w.styles.display = "none"
-        except Exception:
-            pass
+        for other_hid in ("#cmd-hints", "#hero-cmd-hints", "#side-cmd-hints"):
+            if other_hid == active_hid:
+                continue
+            try:
+                other_w = self.query_one(other_hid, VerticalScroll)
+                if other_w.styles.display != "none":
+                    other_w.styles.display = "none"
+            except Exception:
+                pass
 
         self._hint_rows = {}
         if active_hid:
@@ -2381,6 +2427,7 @@ class UIMixin:
         container_map = {
             "hero-prompt-input": "#hero-cmd-hints",
             "prompt-input": "#cmd-hints",
+            "side-prompt-input": "#side-cmd-hints",
         }
         active_hid = container_map.get(self._hint_input_id)
         if active_hid is None or active_hid not in self._hint_rows:
@@ -2413,7 +2460,7 @@ class UIMixin:
         self._hint_top = 0
         self._hint_rows = {}
         self._hint_kind = "command"
-        for hid in ("#cmd-hints", "#hero-cmd-hints"):
+        for hid in ("#cmd-hints", "#hero-cmd-hints", "#side-cmd-hints"):
             try:
                 self.query_one(hid, VerticalScroll).styles.display = "none"
             except Exception:
@@ -2446,6 +2493,16 @@ class UIMixin:
             return token[1:]
         return None
 
+    @staticmethod
+    def _hash_mention_query(text: str) -> Optional[str]:
+        """Text after trailing `#` (e.g. `#side`), or None when no `#` mention is active."""
+        if not text or text[-1].isspace():
+            return None
+        token = text.rsplit(None, 1)[-1]
+        if token.startswith("#"):
+            return token[1:]
+        return None
+
 
     def _workspace_files(self) -> List[str]:
         """Project-relative posix paths, refreshed off-thread so `@` never blocks UI."""
@@ -2474,6 +2531,19 @@ class UIMixin:
                 self._file_cache = found
                 self._file_cache_at = time.time()
                 self._file_cache_refreshing = False
+                try:
+                    hid = getattr(self, "_hint_input_id", None)
+                    if hid:
+                        def _retrigger() -> None:
+                            try:
+                                inp_w = self.query_one(f"#{hid}", AutoExpandingInput)
+                                if self._mention_query(inp_w.text) is not None:
+                                    self._refresh_command_hints(inp_w)
+                            except Exception:
+                                pass
+                        self.call_from_thread(_retrigger)
+                except Exception:
+                    pass
 
             threading.Thread(target=_scan_bg, daemon=True).start()
         return self._file_cache or []
@@ -2494,8 +2564,9 @@ class UIMixin:
 
     @staticmethod
     def _replace_mention(text: str, completion: str) -> str:
-        """Swap the trailing `@token` for `completion`, keeping earlier text."""
-        head, sep, tail = text.rpartition("@")
+        """Swap the trailing `@token` or `#token` for `completion`, keeping earlier text."""
+        marker = "#" if str(completion or "").startswith("#") else "@"
+        head, sep, tail = text.rpartition(marker)
         if not sep or any(ch.isspace() for ch in tail):
             return text + completion + " "
         return head + completion + " "
@@ -2581,6 +2652,22 @@ class UIMixin:
     # ── Voice Dictation (◉ F2 -> ● 0:04 -> Transcribing...) ──────────────────
 
     def _active_voice_input(self) -> Optional[AutoExpandingInput]:
+        forced_id = str(getattr(self, "_voice_target_input_id", "") or "").strip()
+        if forced_id:
+            try:
+                return self.query_one(f"#{forced_id}", AutoExpandingInput)
+            except Exception:
+                pass
+        try:
+            focused = getattr(self, "focused", None)
+            pane = self.query_one("#side-chat-pane")
+            node = focused
+            while node is not None:
+                if node is pane:
+                    return self.query_one("#side-prompt-input", AutoExpandingInput)
+                node = getattr(node, "parent", None)
+        except Exception:
+            pass
         inp_id = "#prompt-input" if getattr(self, "in_chat_mode", False) else "#hero-prompt-input"
         try:
             return self.query_one(inp_id, AutoExpandingInput)
@@ -2588,9 +2675,31 @@ class UIMixin:
             return None
 
     def _set_mic_label(self, markup: str) -> None:
-        for wid in ("#hero-meta-mic", "#input-meta-mic"):
+        vstate = str(getattr(self, "_voice_state", "idle") or "idle")
+        idle_markup = "[#8b949e]● voice[/]"
+        if vstate == "idle":
+            self._voice_target_input_id = ""
+            for wid in ("#hero-meta-mic", "#input-meta-mic", "#side-meta-mic"):
+                try:
+                    self.query_one(wid, Static).update(markup)
+                except Exception:
+                    pass
+            return
+
+        target_id = str(getattr(self, "_voice_target_input_id", "") or "").strip()
+        if not target_id:
+            target_id = str(getattr(getattr(self, "_voice_target_input", None), "id", "") or "").strip()
+        is_side = (target_id == "side-prompt-input")
+        active_wids = ("#side-meta-mic",) if is_side else ("#hero-meta-mic", "#input-meta-mic")
+        inactive_wids = ("#hero-meta-mic", "#input-meta-mic") if is_side else ("#side-meta-mic",)
+        for wid in active_wids:
             try:
                 self.query_one(wid, Static).update(markup)
+            except Exception:
+                pass
+        for wid in inactive_wids:
+            try:
+                self.query_one(wid, Static).update(idle_markup)
             except Exception:
                 pass
 

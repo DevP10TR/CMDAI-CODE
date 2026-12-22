@@ -10,6 +10,7 @@ from textual.widgets.option_list import Option
 
 COMMANDS_DOC: Dict[str, str] = {
     "/help": "Browse commands by category — enter opens, enter runs",
+    "/side": "Toggle side chat (Ctrl+\\ / Alt+S)",
     "/new": "Start a fresh conversation — previous stays saved in /sessions",
     "/models": "Open model picker and switch engines (Local + 33 API providers)",
     "/hf": "Browse and download GGUF models from Hugging Face (/pull, /installmodels)",
@@ -250,7 +251,7 @@ def visible_help_categories() -> List[Tuple[str, List[str]]]:
     return out
 
 HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
-    ("Chat & Sessions", ["/new", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
+    ("Chat & Sessions", ["/new", "/side", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
     ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),

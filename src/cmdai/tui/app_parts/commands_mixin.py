@@ -186,7 +186,18 @@ class CommandsMixin:
                     timeout=4.0,
                 )
 
-        user_entry: Dict[str, Any] = {"role": "user", "content": prompt, "turn_id": self._turn_counter, "time": now_str, "timestamp": now_ts}
+        model_prompt = prompt
+        if re.search(r"(?:^|\s)#side\b", prompt, re.IGNORECASE):
+            try:
+                side_pane = self.query_one("#side-chat-pane")
+                if hasattr(side_pane, "format_transcript_for_main"):
+                    side_ctx = side_pane.format_transcript_for_main()
+                    if side_ctx:
+                        model_prompt = f"{prompt}\n\n{side_ctx}"
+            except Exception:
+                pass
+
+        user_entry: Dict[str, Any] = {"role": "user", "content": model_prompt, "turn_id": self._turn_counter, "time": now_str, "timestamp": now_ts}
         if pending_imgs:
             user_entry["images"] = pending_imgs
         self.messages.append(user_entry)
@@ -203,7 +214,7 @@ class CommandsMixin:
                 self._maybe_auto_name_session()
         self._save_current_session()
         self._refresh_session_tabs()
-        self.start_generation(prompt)
+        self.start_generation(model_prompt)
 
 
     def handle_submit(self, text: str) -> None:
@@ -217,6 +228,7 @@ class CommandsMixin:
 
         handlers = {
             "/help": self._cmd_help,
+            "/side": self._cmd_side,
             "/mode": self._cmd_mode,
             "/thinking": self._cmd_thinking,
             "/new": self._cmd_new,
@@ -644,6 +656,10 @@ class CommandsMixin:
     def _cmd_quit(self, arg: str = "") -> None:
         self.action_quit_app()
 
+
+    def _cmd_side(self, arg: str = "") -> None:
+        if hasattr(self, "action_toggle_side_chat"):
+            self.action_toggle_side_chat()
 
     def _cmd_help(self, arg: str = "") -> None:
         self.push_screen(HelpModal(), self._on_help_command)
