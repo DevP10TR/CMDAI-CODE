@@ -57,10 +57,22 @@ def handle_add_local_model():
     import shutil
     import json
 
-    print("\n" + "=" * 65)
-    print("  ⌬  CMDAI CODE — Add Local Model (GGUF)")
-    print("=" * 65 + "\n")
-    print("[*] Opening Windows File Explorer to select a model file...")
+    try:
+        from cmdai.core.branding import get_hero_logo, get_plain_logo
+        from rich.console import Console
+        _c = Console(highlight=False)
+        _logo = get_hero_logo()
+        _plain = get_plain_logo().splitlines()
+        _w = max((len(l) for l in _plain), default=0)
+        _tag = "Add Local Model (GGUF)"
+        _pad = " " * max(0, (_w - len(_tag)) // 2)
+        for _line in _logo.splitlines():
+            _c.print(_line)
+        _c.print(f"\n{_pad}[bold white]{_tag}[/]\n", markup=True, highlight=False)
+        _c.print("  [#8b949e]Opening Windows File Explorer to select a model file...[/]\n")
+    except Exception:
+        print("\n  CMDAI CODE — Add Local Model (GGUF)\n")
+        print("  Opening Windows File Explorer to select a model file...\n")
 
     selected_file = ""
     try:
@@ -96,7 +108,11 @@ def handle_add_local_model():
             return 1
 
     if not selected_file or not os.path.exists(selected_file):
-        print("[!] Model file selection cancelled.")
+        try:
+            from rich.console import Console
+            Console(highlight=False).print("  [#8b949e]Model selection cancelled.[/]\n")
+        except Exception:
+            print("  Model selection cancelled.\n")
         return 0
 
     model_filename = os.path.basename(selected_file)
@@ -160,13 +176,13 @@ def handle_mcp(mcp_args: list) -> int:
         print("=" * 65 + "\n")
         print(f"  Plik konfiguracyjny / Config: {cfg_path}\n")
         print("Użycie / Usage:")
-        print("  cmdai mcp list                  Lista skonfigurowanych serwerów MCP")
-        print("  cmdai mcp add <nazwa> --url <url>   Dodanie serwera HTTP (np. xph-docs)")
-        print("  cmdai mcp add <nazwa> <komenda> [arg...]  Dodanie serwera stdio")
-        print("  cmdai mcp remove <nazwa>        Usunięcie serwera")
-        print("  cmdai mcp enable <nazwa>        Włączenie serwera")
-        print("  cmdai mcp disable <nazwa>       Wyłączenie serwera")
-        print("  cmdai mcp test <nazwa>          Test połączenia i lista narzędzi")
+        print("  cmdai code mcp list                  Lista skonfigurowanych serwerów MCP")
+        print("  cmdai code mcp add <nazwa> --url <url>   Dodanie serwera HTTP (np. xph-docs)")
+        print("  cmdai code mcp add <nazwa> <komenda> [arg...]  Dodanie serwera stdio")
+        print("  cmdai code mcp remove <nazwa>        Usunięcie serwera")
+        print("  cmdai code mcp enable <nazwa>        Włączenie serwera")
+        print("  cmdai code mcp disable <nazwa>       Wyłączenie serwera")
+        print("  cmdai code mcp test <nazwa>          Test połączenia i lista narzędzi")
         print()
         return 0
 
@@ -179,7 +195,7 @@ def handle_mcp(mcp_args: list) -> int:
         print(f"  Konfiguracja / Config: {cfg_path}\n")
         if not servers:
             print("  [i] Brak skonfigurowanych serwerów MCP.")
-            print("      Dodaj serwer np.: cmdai mcp add xph-docs --url http://127.0.0.1:8765/mcp\n")
+            print("      Dodaj serwer np.: cmdai code mcp add xph-docs --url http://127.0.0.1:8765/mcp\n")
             return 0
 
         print(f"  {'Nazwa / Name':<18} {'Typ':<8} {'Status/URL/Komenda':<32} {'Autostart':<10}")
@@ -198,7 +214,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub == "add":
         if len(mcp_args) < 2:
-            print("[!] Użycie: cmdai mcp add <nazwa> [--url <url> | <komenda> [args]]")
+            print("[!] Użycie: cmdai code mcp add <nazwa> [--url <url> | <komenda> [args]]")
             return 1
         name = sanitize_name(mcp_args[1])
         rest = mcp_args[2:]
@@ -236,7 +252,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub in ("remove", "rm", "delete"):
         if len(mcp_args) < 2:
-            print("[!] Użycie: cmdai mcp remove <nazwa>")
+            print("[!] Użycie: cmdai code mcp remove <nazwa>")
             return 1
         name = sanitize_name(mcp_args[1])
         if name not in servers:
@@ -252,7 +268,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub in ("enable", "disable"):
         if len(mcp_args) < 2:
-            print(f"[!] Użycie: cmdai mcp {sub} <nazwa>")
+            print(f"[!] Użycie: cmdai code mcp {sub} <nazwa>")
             return 1
         name = sanitize_name(mcp_args[1])
         if name not in servers:
@@ -269,7 +285,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub in ("test", "check"):
         if len(mcp_args) < 2:
-            print("[!] Użycie: cmdai mcp test <nazwa>")
+            print("[!] Użycie: cmdai code mcp test <nazwa>")
             return 1
         name = sanitize_name(mcp_args[1])
         if name not in servers:
@@ -295,7 +311,7 @@ def handle_mcp(mcp_args: list) -> int:
             print(f"[!] Błąd połączenia z '{name}': {server.error}\n")
             return 1
 
-    print(f"[!] Nieznane polecenie mcp: '{sub}'. Wpisz: cmdai mcp help")
+    print(f"[!] Nieznane polecenie mcp: '{sub}'. Wpisz: cmdai code mcp help")
     return 1
 
 
@@ -355,6 +371,7 @@ def main():
     parser.add_argument("--port", type=int, default=8787, help="Port for `cmdai code web` (default: 8787)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in `cmdai code web`")
     parser.add_argument("-p", "--prompt", default="", help="Run a single headless prompt and exit")
+    parser.add_argument("--resume", "-r", default="", help="Resume a saved session by title or ID")
     parser.add_argument("--continue", dest="continue_session", action="store_true", help="Continue the latest session")
     parser.add_argument("--output-format", default="text", choices=["text", "json"], help="Headless output format")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
@@ -404,6 +421,17 @@ def main():
                 continue_session=args.continue_session,
             )
         )
+
+    web_target = args.command == "web" or (
+        args.command == "code" and str(args.path or "").lower() in ("web", "webui")
+    )
+    wants_install = "install" in [str(u).lower() for u in unknown]
+
+    if web_target and wants_install:
+        # `cmdai code web install` - an explicit install, never triggered by
+        # merely starting the web UI.
+        from cmdai.core.web_runner import install_web_ui
+        sys.exit(install_web_ui())
 
     if args.command == "web" or (args.command == "code" and str(args.path or "").lower() == "web"):
         from cmdai.core.web_runner import run_web_ui
@@ -510,6 +538,7 @@ def main():
     --provider <id>                LLM provider ID (e.g. local_gguf, localllmapi, openrouter)
     --model <id>                   Model filename or provider model ID
     -p, --prompt <text>            Headless mode (run prompt without TUI)
+    --resume, -r <id|title>        Resume a saved session by title or ID
     --continue                     Continue the latest session
     --output-format <fmt>          Headless output format: text | json
     -h, --help                     Show this help message
@@ -569,8 +598,16 @@ def main():
     except Exception:
         pass
 
+    resume_target = (
+        "__latest__"
+        if getattr(args, "continue_session", False)
+        else str(getattr(args, "resume", "") or "").strip()
+    )
+    import time as _time
+    _started_at = _time.monotonic()
+    app = None
     try:
-        app = CMDAICodeTUI(workdir=workdir)
+        app = CMDAICodeTUI(workdir=workdir, resume_session=resume_target)
         app.run()
     except KeyboardInterrupt:
         pass
@@ -580,6 +617,19 @@ def main():
             sys.stdout.flush()
         except Exception:
             pass
+        if app is not None:
+            try:
+                from cmdai.cli import print_exit_summary
+                _stats = getattr(app, "stats", {}) or {}
+                _sess_name = str(getattr(app, "session_title", "") or getattr(app, "current_session_id", "") or "New session")
+                print_exit_summary(
+                    session_name=_sess_name,
+                    duration_sec=_time.monotonic() - _started_at,
+                    tokens_in=int(_stats.get("tokens_in", 0) or 0),
+                    tokens_out=int(_stats.get("tokens_out", 0) or 0),
+                )
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

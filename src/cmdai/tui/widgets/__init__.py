@@ -24,6 +24,7 @@ from .input_box import (
     HintRow,
     QueueBar,
 )
+from .side_chat import SideChatPane
 from .status_bars import (
     BottomStatusBar,
     SessionNewTabBtn,
@@ -50,6 +51,7 @@ __all__ = [
     "SessionTabCloseBtn",
     "SessionTabItem",
     "SessionTabsBar",
+    "SideChatPane",
     "ThinkingBlock",
     "TimelineArrow",
     "TimelineDot",

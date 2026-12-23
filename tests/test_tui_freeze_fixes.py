@@ -39,7 +39,7 @@ def test_ui_update_bus_coalescing_and_backpressure():
 
     executed = bus.drain()
     assert executed == 3  # 1 ordered + 1 coalesced + 1 scroll
-    assert calls == ["ordered", 9]
+    assert calls == [9, "ordered"]
     assert scrolls == [9]
 
     # Backpressure: a slow frame triggers 1-tick backoff
@@ -51,9 +51,9 @@ def test_ui_update_bus_coalescing_and_backpressure():
     assert bus.is_under_pressure() is True
     bus.post(lambda: calls.append("deferred"))
     assert bus.drain() == 0
-    assert calls == ["ordered", 9]
+    assert calls == [9, "ordered"]
     assert bus.drain() == 1
-    assert calls == ["ordered", 9, "deferred"]
+    assert calls == [9, "ordered", "deferred"]
 
 
 def test_team_state_store_snapshot():

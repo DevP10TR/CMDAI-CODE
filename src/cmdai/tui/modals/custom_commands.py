@@ -19,11 +19,26 @@ from ...core.custom_extensions import (
 )
 
 
+class _FocusableLink(Static):
+    """Keyboard-focusable link styled like a Static action."""
+
+    can_focus = True
+
+    def on_key(self, event) -> None:
+        if getattr(event, "key", "") in ("enter", "space"):
+            event.stop()
+            event.prevent_default()
+            scr = self.screen
+            if hasattr(scr, "_activate_link"):
+                scr._activate_link(self.id or "")
+
+
 class CustomCommandsModal(ModalScreen):
     """Modal for creating/inspecting custom slash commands and lifecycle hooks."""
 
     BINDINGS = [
         Binding("escape", "dismiss_modal", "Close"),
+        Binding("ctrl+s", "submit_form", "Save / Run", priority=True),
         Binding("1", "action_manual_cmd", "New command", show=False),
         Binding("2", "action_manual_hook", "New hook", show=False),
         Binding("3", "action_ai_gen", "Generate with AI", show=False),
@@ -75,8 +90,10 @@ class CustomCommandsModal(ModalScreen):
         padding: 0 2 0 0;
         color: #58a6ff;
     }
-    .custom-action-link:hover {
+    .custom-action-link:hover,
+    .custom-action-link:focus {
         text-style: bold underline;
+        color: #ffffff;
     }
     #custom-status {
         height: auto;
@@ -102,8 +119,8 @@ class CustomCommandsModal(ModalScreen):
                 yield Input(placeholder="Name (review) or Event:matcher (PreToolUse:write|edit)", id="custom-name-input")
                 yield TextArea("", id="custom-body")
                 with Horizontal(id="custom-form-actions"):
-                    yield Static("[bold #7ee787]Save / Run[/]", id="act-submit", classes="custom-action-link")
-                    yield Static("[dim]Cancel[/]", id="act-cancel", classes="custom-action-link")
+                    yield _FocusableLink("[bold #58a6ff]Save / Run[/]", id="act-submit", classes="custom-action-link")
+                    yield _FocusableLink("[dim]Cancel[/]", id="act-cancel", classes="custom-action-link")
             yield Static("", id="custom-status")
 
     def on_mount(self) -> None:
@@ -248,8 +265,11 @@ class CustomCommandsModal(ModalScreen):
                 f"[#7ee787]{ev_name} hook active[/] [dim]— runs automatically on {ev_name}[/]"
             )
 
-    def on_click(self, event) -> None:
-        wid = getattr(getattr(event, "widget", None), "id", "")
+    def action_submit_form(self) -> None:
+        if self.query_one("#custom-form", Vertical).has_class("visible"):
+            self._submit_form()
+
+    def _activate_link(self, wid: str) -> None:
         if wid == "act-submit":
             self._submit_form()
         elif wid == "act-cancel":
@@ -258,5 +278,10 @@ class CustomCommandsModal(ModalScreen):
                 self.query_one("#custom-list", OptionList).focus()
             except Exception:
                 pass
-        elif wid == "modal-esc":
+
+    def on_click(self, event) -> None:
+        wid = getattr(getattr(event, "widget", None), "id", "")
+        if wid == "modal-esc":
             self.dismiss(None)
+        else:
+            self._activate_link(wid)

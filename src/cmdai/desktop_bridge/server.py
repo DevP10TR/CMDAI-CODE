@@ -834,9 +834,8 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
         "auto_copy_selection": bool(set_cfg.get("auto_copy_selection", True)),
         "enable_thinking_animation": bool(set_cfg.get("enable_thinking_animation", True)),
         "hide_context_on_type": bool(set_cfg.get("hide_context_on_type", True)),
-        "check_on_start": bool(upd_cfg.get("check_on_start", True)),
+        # Updates are checked on every start; only auto_update is configurable.
         "auto_update": bool(upd_cfg.get("auto_update", False)),
-        "interval_hours": int(upd_cfg.get("interval_hours") or 24),
         "cli_repo_path": default_cli_path,
         "server_enabled": bool(srv_cfg.get("enabled", True)),
         "server_host": str(srv_cfg.get("host") or "127.0.0.1"),

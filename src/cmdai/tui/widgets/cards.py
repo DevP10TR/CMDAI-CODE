@@ -178,6 +178,7 @@ class AssistantTurnCard(Vertical):
 
         self.loading_block: Optional[LoadingBlock] = None
         self.thinking_block: Optional[ThinkingBlock] = None
+        self._thinking_closed_for_turn: bool = False
 
         self.live_tool_widget = LiveToolIndicator()
         self.generating_tool_name: str = ""
@@ -280,6 +281,8 @@ class AssistantTurnCard(Vertical):
         call_idx: Optional[Any] = None,
         gen_epoch: Optional[int] = None,
     ) -> None:
+        if not getattr(self, "is_generating", True):
+            return
         if gen_epoch is not None and int(gen_epoch) < int(getattr(self, "_tool_gen_epoch", 0)):
             return
         tool_name = _canonical_tool_name(tool_name)
@@ -313,6 +316,25 @@ class AssistantTurnCard(Vertical):
                     target = os.path.normpath(os.path.join(wdir, target))
             except Exception:
                 pass
+
+        # Avoid painting a duplicate live indicator row below an already-running
+        # ToolBlock for the same tool (e.g. stale `set_generating_tool("browser", "")`).
+        if call_idx is None and tool_name.lower() not in ("subagent", "spawn_subagent", "task"):
+            existing_blocks = list(dict.fromkeys([*list(self.tool_blocks), *list(self.flow_container.query(ToolBlock))]))
+            for existing_b in reversed(existing_blocks):
+                if getattr(existing_b, "subagent_role", "") or getattr(existing_b, "is_backgrounded", False):
+                    continue
+                if (
+                    (getattr(existing_b, "tool_name", "") or "").lower() == tool_name.lower()
+                    and getattr(existing_b, "tool_running", False)
+                ):
+                    if target and not str(getattr(existing_b, "target", "") or "").strip():
+                        existing_b.target = target
+                        try:
+                            existing_b.update_header()
+                        except Exception:
+                            pass
+                    return
 
         if call_idx is not None:
             for existing_b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
@@ -539,15 +561,22 @@ class AssistantTurnCard(Vertical):
             self.loading_block.finish(elapsed)
 
     def start_thinking(self, message: str = "Thinking…") -> Optional[ThinkingBlock]:
-        if not self.has_thinking:
+        if not self.has_thinking or not getattr(self, "is_generating", True):
             return None
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
         if self.thinking_block is None or self.thinking_block.is_finished:
+            self._thinking_closed_for_turn = False
             self.thinking_block = ThinkingBlock()
             # Round 1 (before any flow items): mount at top in thinking_container.
             # Subsequent rounds (after text/tools): mount chronologically in flow_container.
             use_flow = (self.flow_container.styles.display == "block") or bool(self.flow_container.children)
+            if use_flow:
+                # Detach any previous body widget so subsequent prose renders
+                # below this ThinkingBlock instead of updating text above it.
+                self.current_body_widget = None
+                self._pre_tool_body_widget = None
+                self.raw_text = ""
             target_container = self.flow_container if use_flow else self.thinking_container
             target_container.styles.display = "block"
             blk = self.thinking_block
@@ -564,7 +593,7 @@ class AssistantTurnCard(Vertical):
         return self.thinking_block
 
     def append_thinking(self, chunk: str) -> None:
-        if not self.has_thinking:
+        if not self.has_thinking or not getattr(self, "is_generating", True):
             return
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
@@ -575,7 +604,9 @@ class AssistantTurnCard(Vertical):
 
     def sync_thinking(self, full_text: str) -> None:
         """Set full thinking text idempotently across tab switches."""
-        if not full_text:
+        if not full_text or not getattr(self, "is_generating", True):
+            return
+        if getattr(self, "_thinking_closed_for_turn", False) and self.thinking_block is None:
             return
         self.has_thinking = True
         if self.loading_block and not self.loading_block.is_finished:
@@ -593,6 +624,7 @@ class AssistantTurnCard(Vertical):
                     self.thinking_block._update_body()
 
     def finish_thinking(self) -> None:
+        self._thinking_closed_for_turn = True
         block = self.thinking_block
         if block:
             try:
@@ -600,12 +632,13 @@ class AssistantTurnCard(Vertical):
             except Exception:
                 elapsed = 0.0
             elapsed = max(elapsed, float(getattr(block, "elapsed", 0.0) or 0.0))
-            if not block.thinking_text.strip() and elapsed < 0.2:
-                # A block that never rendered anything is noise.
+            if not block.thinking_text.strip():
+                # A block that never rendered anything is noise (including after sleep).
                 try:
                     block.remove()
                 except Exception:
                     pass
+                self.thinking_block = None
             else:
                 # Keep the visible Thinking header even when the provider did
                 # not expose the reasoning text. Removing it here made it look
@@ -660,6 +693,20 @@ class AssistantTurnCard(Vertical):
         self._tool_gen_epoch = int(getattr(self, "_tool_gen_epoch", 0)) + 1
         self.clear_generating_tool()
         self._tool_generation_start = None
+
+        # If a tool block for the same name is already running and this call has
+        # an empty target, reuse the running block instead of closing it and
+        # mounting a duplicate empty row below it.
+        if not target and tool_name.lower() not in ("subagent", "spawn_subagent", "task"):
+            existing_blocks = list(dict.fromkeys([*list(self.tool_blocks), *list(self.flow_container.query(ToolBlock))]))
+            for existing_b in reversed(existing_blocks):
+                if getattr(existing_b, "subagent_role", "") or getattr(existing_b, "is_backgrounded", False):
+                    continue
+                if (
+                    (getattr(existing_b, "tool_name", "") or "").lower() == tool_name.lower()
+                    and getattr(existing_b, "tool_running", False)
+                ):
+                    return existing_b
 
         # Finish any previous lingering read/write/inspect tools so they don't spin forever
         if not allow_concurrent:
@@ -1351,8 +1398,11 @@ class AssistantTurnCard(Vertical):
                 app._update_bottom_token_bar()
 
     def update_content(self, text: str) -> None:
+        clean_check = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
+        if clean_check:
+            self.finish_thinking()
         if self.current_body_widget is None and getattr(self, "_pre_tool_body_widget", None) is not None:
-            clean = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
+            clean = clean_check
             last_final = str(getattr(self, "_last_finalized_text", "") or "").strip()
             if clean and last_final and (
                 clean == last_final
@@ -1387,6 +1437,7 @@ class AssistantTurnCard(Vertical):
             # Empty final text must not wipe a body that still holds streamed
             # content; that was another way an answer disappeared after Done.
             return
+        self.finish_thinking()
         if self.current_body_widget is None and getattr(self, "_pre_tool_body_widget", None) is not None:
             self.update_pre_tool_content(text)
             return
@@ -1495,6 +1546,7 @@ class AssistantTurnCard(Vertical):
         # the model repeated a sentence from the previous turn.
         self._last_finalized_text = ""
         self._pre_tool_body_widget = None
+        self._thinking_closed_for_turn = False
         self._tool_generation_start = None
         self.generating_tool_call_idx = None
         self._live_tool_codes = {}
@@ -2750,6 +2802,18 @@ class ToolBlock(Vertical):
         self._stop_spinner()
         if isinstance(result, dict):
             self.result_data = result
+            if not str(self.target or "").strip():
+                inferred_tgt = (
+                    result.get("path")
+                    or result.get("file")
+                    or result.get("target")
+                    or result.get("cmd")
+                    or result.get("query")
+                    or result.get("url")
+                    or ""
+                )
+                if inferred_tgt:
+                    self.target = str(inferred_tgt).strip()
             if (self.tool_name or "").lower().strip() in ("screenshot", "shots") and result.get("path"):
                 self.screenshot_path = str(result.get("path"))
         if hasattr(self, "bg_hint_widget"):
@@ -2891,6 +2955,20 @@ class ToolBlock(Vertical):
         elif self.tool_name.lower() in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"):
             stdout = result.get("stdout") or result.get("output") or result.get("result") or result.get("content") or ""
             stderr = result.get("stderr") or ""
+            msg_val = str(result.get("message") or "")
+            if msg_val.startswith("Command moved to background as "):
+                msg_val = ""
+            bg_id = str(result.get("task_id") or getattr(self, "bg_task_id", "") or "")
+            if not str(stdout).strip() and not str(stderr).strip() and bg_id:
+                try:
+                    from ...agent.tasks import BackgroundTaskManager
+                    live_out, _ = BackgroundTaskManager.get_instance().read_live_output(
+                        task_id=bg_id, cmd=str(self.target or ""), max_lines=50
+                    )
+                    if live_out.strip():
+                        stdout = live_out
+                except Exception:
+                    pass
             self._safe_update_details(
                 render_command_output(
                     str(stdout),
@@ -2898,7 +2976,7 @@ class ToolBlock(Vertical):
                     cmd=self.target,
                     returncode=result.get("returncode"),
                     error=str(result.get("error") or ""),
-                    message=str(result.get("message") or ""),
+                    message=msg_val,
                 )
             )
         elif self.tool_name == "read" and "content" in result:

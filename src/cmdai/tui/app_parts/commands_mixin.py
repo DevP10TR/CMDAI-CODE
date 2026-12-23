@@ -186,7 +186,18 @@ class CommandsMixin:
                     timeout=4.0,
                 )
 
-        user_entry: Dict[str, Any] = {"role": "user", "content": prompt, "turn_id": self._turn_counter, "time": now_str, "timestamp": now_ts}
+        model_prompt = prompt
+        if re.search(r"(?:^|\s)#side\b", prompt, re.IGNORECASE):
+            try:
+                side_pane = self.query_one("#side-chat-pane")
+                if hasattr(side_pane, "format_transcript_for_main"):
+                    side_ctx = side_pane.format_transcript_for_main()
+                    if side_ctx:
+                        model_prompt = f"{prompt}\n\n{side_ctx}"
+            except Exception:
+                pass
+
+        user_entry: Dict[str, Any] = {"role": "user", "content": model_prompt, "turn_id": self._turn_counter, "time": now_str, "timestamp": now_ts}
         if pending_imgs:
             user_entry["images"] = pending_imgs
         self.messages.append(user_entry)
@@ -203,7 +214,7 @@ class CommandsMixin:
                 self._maybe_auto_name_session()
         self._save_current_session()
         self._refresh_session_tabs()
-        self.start_generation(prompt)
+        self.start_generation(model_prompt)
 
 
     def handle_submit(self, text: str) -> None:
@@ -217,6 +228,7 @@ class CommandsMixin:
 
         handlers = {
             "/help": self._cmd_help,
+            "/side": self._cmd_side,
             "/mode": self._cmd_mode,
             "/thinking": self._cmd_thinking,
             "/new": self._cmd_new,
@@ -263,7 +275,6 @@ class CommandsMixin:
             "/activity": self._cmd_usage,
             "/changelog": self._cmd_releases,
             "/update": self._cmd_update,
-            "/updatesettings": self._cmd_update_settings,
             "/mcp": self._cmd_mcp,
             "/oauth": self._cmd_oauth,
             "/custom": self._cmd_custom,
@@ -646,6 +657,10 @@ class CommandsMixin:
         self.action_quit_app()
 
 
+    def _cmd_side(self, arg: str = "") -> None:
+        if hasattr(self, "action_toggle_side_chat"):
+            self.action_toggle_side_chat()
+
     def _cmd_help(self, arg: str = "") -> None:
         self.push_screen(HelpModal(), self._on_help_command)
 
@@ -838,7 +853,37 @@ class CommandsMixin:
                 pass
         self.push_screen(SessionsModal(workdir=self.workdir), self._on_session_selected)
 
+    def _web_ui_guard(self, cmd: str) -> bool:
+        """True when the web UI is usable; otherwise explain how to install it.
+
+        /tunnel, /share and /live all drive the Rust web host. Before this they
+        started a tunnel window and failed deep inside the launcher when the
+        binary was missing; now the very first thing they do is check.
+        """
+        try:
+            from ...core.components import web_ui_ready
+            from ...core.tunnel import get_app_root
+            if web_ui_ready(get_app_root()):
+                return True
+        except Exception:
+            return True
+        try:
+            from ...core.components import get_component, print_web_install_screen
+            print_web_install_screen(get_component("web_ui"), get_app_root())
+        except Exception:
+            pass
+        self.notify(
+            "Web UI is not installed - run: cmdai code web install",
+            title=cmd,
+            severity="warning",
+            timeout=8.0,
+        )
+        return False
+
     def _cmd_tunnel(self, arg: str = "") -> None:
+        if (arg or "").strip().lower() not in ("stop", "off", "close"):
+            if not self._web_ui_guard("/tunnel"):
+                return
         from ...core.tunnel import find_cloudflared
         from ..modals.share_modal import CloudflaredInstallModal
 
@@ -902,6 +947,12 @@ class CommandsMixin:
             self.notify(f"Failed to launch tunnel terminal: {exc}", title="Tunnel Error", severity="error", timeout=4.0)
 
     def _cmd_live(self, arg: str = "") -> None:
+        if (arg or "").strip().lower() not in ("stop", "off", "close"):
+            if not self._web_ui_guard("/live"):
+                return
+        if (arg or "").strip().lower() not in ("stop", "off", "close"):
+            if not self._web_ui_guard("/live"):
+                return
         from ...core.tunnel import find_cloudflared
         from ..modals.share_modal import CloudflaredInstallModal
 
@@ -963,6 +1014,10 @@ class CommandsMixin:
             self.notify(f"Failed to launch live spectate terminal: {exc}", title="Live Spectate Error", severity="error", timeout=4.0)
 
     def _cmd_share(self, arg: str = "") -> None:
+        if not self._web_ui_guard("/share"):
+            return
+        if not self._web_ui_guard("/share"):
+            return
         from ...core.exporter import summarize_session_counts
         from ...core.sessions import clean_title_from_prompt
         from ..modals.share_modal import ShareSessionModal
@@ -1332,51 +1387,74 @@ class CommandsMixin:
         )
 
 
-    def _cmd_update_settings(self, arg: str = "") -> None:
-        """/updatesettings -> automatic updates on, off, and how often."""
-        from ..modals.update_settings import UpdateSettingsModal
-
-        self.push_screen(UpdateSettingsModal(), self._on_update_setting)
-
-
-    def _on_update_setting(self, action: Optional[str]) -> None:
-        if action == "check":
-            self._check_for_updates()
-        elif action == "update":
-            self._cmd_update("")
-
-
     def _check_for_updates(self, silent_if_current: bool = False) -> None:
-        """Look for a newer release and say so, without pulling.
+        """Look for newer GitHub Releases or commits on the configured channel.
 
-        Runs on a thread because it reaches the network. Only reports when the
-        installed release is behind what GitHub has, so a check on an up-to-date
-        installation says nothing at all.
+        With `auto_update` on, a detection is installed right away and NOTHING
+        is reported: no badge, no toast. That is the whole point of the switch.
         """
         from ...core.releases import get_bundled_release, get_display_version, get_release_list, get_releases
+        from ...core.updater import check_remote_commits_behind, get_current_branch, resolve_app_root
+        from ..modals.update_settings import channel_to_branch, get_update_config
 
         def _work() -> None:
             try:
-                fetched, _src = get_releases(refresh=True)
-                if not fetched:
-                    return
-                newest = get_release_list(fetched)
-                if not newest:
-                    return
-                latest_tag = str(newest[0].get("tag", ""))
+                ucfg = get_update_config(self.settings)
+                target_branch = channel_to_branch(ucfg.get("channel", "stable"))
+                app_root = resolve_app_root(getattr(self.settings, "base_dir", None))
+                cur_branch = get_current_branch(app_root)
+                commits_behind = check_remote_commits_behind(app_root, branch=target_branch)
+
+                latest_tag = ""
                 current_tag = str(get_display_version() or get_bundled_release().get("tag", ""))
-                if current_tag and not _is_newer(latest_tag, current_tag):
+                fetched, _src = get_releases(refresh=True)
+                if fetched:
+                    newest = get_release_list(fetched)
+                    if newest:
+                        latest_tag = str(newest[0].get("tag", ""))
+
+                has_new_tag = bool(latest_tag and (not current_tag or _is_newer(latest_tag, current_tag)))
+                branch_diff = bool(cur_branch and cur_branch != target_branch)
+
+                if not has_new_tag and commits_behind <= 0 and not branch_diff:
+                    self._pending_update_badge = ""
+                    try:
+                        self.call_from_thread(self._refresh_hero_version)
+                    except Exception:
+                        pass
                     if not silent_if_current:
                         self.call_from_thread(self.notify, "CMDAI CODE is up to date.", timeout=2.5)
                     return
-                ver_label = (
-                    f"[b #f0883e]{latest_tag}[/] [dim]-->[/] [#8b949e]{current_tag}[/]"
-                    if current_tag
-                    else f"[b #f0883e]{latest_tag}[/]"
-                )
+
+                # Hand off to the silent installer before any UI is touched.
+                if ucfg.get("auto_update"):
+                    self._pending_update_badge = ""
+                    self._run_silent_update(app_root)
+                    return
+
+                if branch_diff:
+                    badge = f"↑ switch to {target_branch}"
+                    toast = f"[b #f0883e]{target_branch}[/] [dim]channel selected[/] [dim](run /update)[/]"
+                elif has_new_tag:
+                    badge = f"↑ {latest_tag}"
+                    toast = (
+                        f"[b #f0883e]{latest_tag}[/] [dim]-->[/] [#8b949e]{current_tag}[/]"
+                        if current_tag
+                        else f"[b #f0883e]{latest_tag}[/]"
+                    )
+                else:
+                    lbl = "update" if commits_behind == 1 else "updates"
+                    badge = f"↑ {commits_behind} {lbl}"
+                    toast = f"[b #f0883e]{commits_behind} new {lbl}[/] on [#8b949e]{target_branch}[/] [dim](run /update)[/]"
+
+                self._pending_update_badge = badge
+                try:
+                    self.call_from_thread(self._refresh_hero_version)
+                except Exception:
+                    pass
                 self.call_from_thread(
                     self.notify,
-                    ver_label,
+                    toast,
                     timeout=6.0,
                 )
             except Exception:
@@ -1386,13 +1464,60 @@ class CommandsMixin:
 
 
     def _maybe_auto_update_check(self) -> None:
-        """Startup check, gated on the user's own settings."""
+        """Startup check, gated on the user's own settings.
+
+        Runs on every launch (see is_check_due). When `auto_update` is ON the
+        check ends in a silent install instead of a notification.
+        """
         try:
             from ..modals.update_settings import is_check_due
             if is_check_due():
                 self._check_for_updates(silent_if_current=True)
         except Exception:
             pass
+
+    def _run_silent_update(self, app_root: str) -> bool:
+        """Install pending updates without telling the user anything.
+
+        `auto_update` means "just do it": no progress window, no toast, no
+        badge. Whatever is already current is skipped by the updater itself, so
+        calling this on every start costs a `git fetch` and nothing else.
+        """
+        from ...core.components import component_channel, list_components
+        from ...core.updater import run_update
+
+        if getattr(self, "_update_running", False) or getattr(self, "is_generating", False):
+            return False
+        try:
+            channels = {c.name: component_channel(self.settings, c.name)
+                        for c in list_components()}
+        except Exception:
+            channels = {"cli": "stable", "web_ui": "stable"}
+
+        class _SilentReporter:
+            def step(self, label, work_fn, min_time=1.0, timeout=300.0, header="", gap=0):
+                return work_fn()
+
+            def message(self, text):
+                pass
+
+            def finish(self, text):
+                pass
+
+        try:
+            self._update_running = True
+            try:
+                run_update(
+                    app_root,
+                    reporter=_SilentReporter(),
+                    components=list(channels.keys()),
+                    channels=channels,
+                )
+            finally:
+                self._update_running = False
+        except Exception:
+            return False
+        return True
 
 
     def _cmd_releases(self, arg: str = "") -> None:
@@ -1407,9 +1532,15 @@ class CommandsMixin:
         CLI, a progress window here. Nothing on this path may print - escape
         codes on stdout land inside the rendered frame.
         """
+        from ...core.components import (
+            component_channel,
+            list_components,
+            save_component_channel,
+        )
         from ...core.releases import write_pending_notice
         from ...core.updater import run_update, resolve_app_root
         from ..modals.update import TuiReporter, UpdateProgressModal
+        from ..modals.update_settings import save_update_config
 
         if getattr(self, "_update_running", False):
             self.notify("An update is already running.", severity="warning", timeout=3.0)
@@ -1417,6 +1548,35 @@ class CommandsMixin:
         if self.is_generating:
             self.notify("Finish the current turn before updating.", severity="warning", timeout=3.0)
             return
+
+        arg_norm = str(arg or "").strip().lower()
+        channels: Dict[str, str] = {}
+        if arg_norm in ("demo", "beta"):
+            # `/update demo` switches BOTH components; `/update cli demo` or
+            # `/update web demo` switches only that one.
+            for comp_name in ("cli", "web_ui"):
+                try:
+                    save_component_channel(self.settings, comp_name, "demo")
+                except Exception:
+                    pass
+                channels[comp_name] = "demo"
+            save_update_config({"channel": "demo"}, settings=self.settings)
+        elif arg_norm in ("main", "stable"):
+            for comp_name in ("cli", "web_ui"):
+                try:
+                    save_component_channel(self.settings, comp_name, "stable")
+                except Exception:
+                    pass
+                channels[comp_name] = "stable"
+            save_update_config({"channel": "stable"}, settings=self.settings)
+        else:
+            try:
+                channels = {
+                    c.name: component_channel(self.settings, c.name)
+                    for c in list_components()
+                }
+            except Exception:
+                channels = {"cli": "stable", "web_ui": "stable"}
 
         app_root = resolve_app_root(getattr(self.settings, "base_dir", None))
         modal = UpdateProgressModal()
@@ -1426,8 +1586,13 @@ class CommandsMixin:
         def _run() -> None:
             reporter = TuiReporter(self, modal)
             try:
-                result = run_update(app_root, reporter=reporter,
-                                    on_updated=write_pending_notice)
+                result = run_update(
+                    app_root,
+                    reporter=reporter,
+                    on_updated=write_pending_notice,
+                    components=list(channels.keys()),
+                    channels=channels,
+                )
             except Exception as e:
                 reporter.message(f"[#f85149]Update failed: {e}[/]")
                 self.call_from_thread(self._finish_update, None, str(e))

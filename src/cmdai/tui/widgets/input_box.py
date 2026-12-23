@@ -240,12 +240,9 @@ class AutoExpandingInput(TextArea):
         from rich.segment import Segment
         from rich.style import Style
         from textual.strip import Strip
+        from .user_card import USER_CHIP_RE
 
-        badge_pattern = re.compile(r"(\[pasted \d+ lines?(?: #\d+)?\]|\[file: [^\]]+\]|\[image \d+\])")
-        mention_pattern = re.compile(r"(@[a-zA-Z0-9_\-\./\\]+)")
-        badge_style = Style(color="#79c0ff", bgcolor="#1f3a5f", bold=True)
-        image_badge_style = badge_style
-        mention_style = Style(color="#58a6ff", bold=True)
+        chip_style = Style(color="#58a6ff", bold=True)
 
         new_segments = []
         modified = False
@@ -256,35 +253,13 @@ class AutoExpandingInput(TextArea):
                 new_segments.append(seg)
                 continue
 
-            if "[pasted " in text or "[file: " in text or "[image " in text:
-                parts = badge_pattern.split(text)
+            if "[pasted " in text or "[file: " in text or "[image " in text or "@" in text or "#side" in text:
+                parts = USER_CHIP_RE.split(text)
                 for part in parts:
                     if not part:
                         continue
-                    if badge_pattern.match(part):
-                        st = image_badge_style if part.startswith("[image ") else badge_style
-                        new_segments.append(Segment(part, st))
-                        modified = True
-                    else:
-                        if "@" in part:
-                            m_parts = mention_pattern.split(part)
-                            for mp in m_parts:
-                                if not mp:
-                                    continue
-                                if mention_pattern.match(mp):
-                                    new_segments.append(Segment(mp, mention_style))
-                                    modified = True
-                                else:
-                                    new_segments.append(Segment(mp, seg.style))
-                        else:
-                            new_segments.append(Segment(part, seg.style))
-            elif "@" in text:
-                parts = mention_pattern.split(text)
-                for part in parts:
-                    if not part:
-                        continue
-                    if mention_pattern.match(part):
-                        new_segments.append(Segment(part, mention_style))
+                    if USER_CHIP_RE.fullmatch(part):
+                        new_segments.append(Segment(part, chip_style))
                         modified = True
                     else:
                         new_segments.append(Segment(part, seg.style))
@@ -396,7 +371,9 @@ class AutoExpandingInput(TextArea):
             self._update_auto_height()
             if app is not None:
                 app._pending_user_images = submitted_images
-            if app and hasattr(app, "handle_submit"):
+            if self.id == "side-prompt-input":
+                self.post_message(self.Submitted(self, text))
+            elif app and hasattr(app, "handle_submit"):
                 app.handle_submit(text)
             else:
                 self.post_message(self.Submitted(self, text))
@@ -496,10 +473,19 @@ class AutoExpandingInput(TextArea):
                 line = self.document.get_line(row)
             except Exception:
                 line = ""
-            if "@" in line:
-                import re
-                for match in re.finditer(r"@[a-zA-Z0-9_\-\./\\]+", line):
+            hints_open = bool(
+                app
+                and getattr(app, "_hint_input_id", None) == self.id
+                and getattr(app, "_hint_matches", None)
+            )
+            if any(ch in line for ch in ("@", "#side", "[pasted ", "[file: ", "[image ")):
+                from .user_card import USER_CHIP_RE
+
+                for match in USER_CHIP_RE.finditer(line):
                     m_start, m_end = match.start(), match.end()
+                    tok = match.group(0)
+                    if hints_open and tok.startswith(("@", "#")) and col <= m_end:
+                        continue
                     if (m_start < col <= m_end) or (col == m_end + 1 and m_end < len(line) and line[m_end] == " "):
                         del_end = m_end + 1 if (m_end < len(line) and line[m_end] == " ") else m_end
                         event.prevent_default()

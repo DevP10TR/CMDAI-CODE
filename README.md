@@ -103,6 +103,46 @@ cmdai addlocal            Interactive wizard to download or configure local .ggu
 cmdai --install-launcher  Register the global Windows terminal launcher
 ```
 
+### Components: CLI and Web UI are separate
+
+CMDAI CODE ships as two independently installable, independently updatable
+components, each on its own channel branch:
+
+| Component | `stable` | `demo` |
+| :--- | :--- | :--- |
+| `cli` (Python terminal app) | `main` | `demo` |
+| `web` (Rust `cmdai-web` host) | `web` | `web` |
+
+The web UI has no channel split: it lives on its own dedicated `web` branch
+holding only the web code, so updating the CLI never touches the web UI.
+
+Installation happens **only when a component is missing** - an existing build is
+never rebuilt or re-downloaded. Updates fast-forward the component's own branch
+to its newest revision and skip the work when nothing moved.
+
+```text
+cmdai update                            # update everything (default)
+cmdai update --component cli            # terminal app only
+cmdai update --component web            # Rust web UI only
+cmdai update --component all --channel demo   # both, on the demo channel
+```
+
+The same selection is available in the TUI: `/update`, `/update demo`,
+`/update main`, and in **Settings → System**, in the groups *Updates* (CLI
+channel) and *Web UI* (Web UI Channel / Web UI Status / Install / Update Web UI).
+
+Installer scripts accept the same options:
+
+```powershell
+# Windows
+.\install.ps1 -Component all -Channel demo
+```
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash -s -- --component web --channel demo
+```
+
 ---
 
 ## Slash Commands

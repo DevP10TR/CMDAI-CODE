@@ -74,14 +74,16 @@ class LiveToolIndicator(Vertical):
 
     def update_state(self, tool_name: str, target: str = "", live_text: str = "", spinner_idx: int = 0) -> None:
         tool_name = _canonical_tool_name(tool_name)
-        if self.tool_name and self.tool_name.lower() != tool_name.lower():
+        same_tool = bool(self.tool_name and self.tool_name.lower() == tool_name.lower())
+        if self.tool_name and not same_tool:
             self._user_toggled = False
             self._displayed_code = ""
+            self.target = ""
         if self.start_time is None:
             self.start_time = time.time()
         self.tool_name = tool_name
         if not target and live_text:
-            KEY_PAT = r'(?:\\?"?(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|dest|destination|file|path|cmd|command|commandLine|command_line|url|query)\\?"?)'
+            KEY_PAT = r'(?:\\?"?(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|dest|destination|file|path|cmd|command|commandLine|command_line|url|query|q|pattern|dir|directory)\\?"?)'
             m = re.search(KEY_PAT + r'\s*[:=]\s*(?:\\?["\']([^"\'\r\n}>]+)(?:\\?["\'])?|([^"\'\s,}>]+))', live_text, flags=re.IGNORECASE)
             if not m:
                 m = re.search(r'<(?:TargetFile|target_file|targetfile|filePath|filepath|file_path|filename|file_name|file|path|dest)>([^<>\r\n]+)', live_text, flags=re.IGNORECASE)
@@ -107,7 +109,10 @@ class LiveToolIndicator(Vertical):
 
         if target and target.startswith("(in "):
             target = ""
-        self.target = target
+        if target:
+            self.target = target
+        elif not same_tool:
+            self.target = ""
         if live_text:
             self.live_text = live_text
             new_code = self._extract_code(live_text)

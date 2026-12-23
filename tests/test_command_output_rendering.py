@@ -36,7 +36,7 @@ def test_render_command_output_empty_states():
     assert "exited with code 2 (no output)" in render_command_output("", "", returncode=2).plain
     assert "Command timed out after 120s" in render_command_output("", "", error="Command timed out after 120s").plain
     assert "Command moved to background as task_1." in render_command_output("", "", message="Command moved to background as task_1.").plain
-    assert "Running in background (task_3 · waiting for output…)" in render_command_output("", "", running=True, task_id="task_3").plain
+    assert "Running in background · waiting for output…" in render_command_output("", "", running=True, task_id="task_3").plain
     assert "Running… (waiting for output)" in render_command_output("", "", running=True).plain
 
 
