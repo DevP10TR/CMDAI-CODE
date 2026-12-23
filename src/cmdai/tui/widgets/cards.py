@@ -2802,6 +2802,18 @@ class ToolBlock(Vertical):
         self._stop_spinner()
         if isinstance(result, dict):
             self.result_data = result
+            if not str(self.target or "").strip():
+                inferred_tgt = (
+                    result.get("path")
+                    or result.get("file")
+                    or result.get("target")
+                    or result.get("cmd")
+                    or result.get("query")
+                    or result.get("url")
+                    or ""
+                )
+                if inferred_tgt:
+                    self.target = str(inferred_tgt).strip()
             if (self.tool_name or "").lower().strip() in ("screenshot", "shots") and result.get("path"):
                 self.screenshot_path = str(result.get("path"))
         if hasattr(self, "bg_hint_widget"):

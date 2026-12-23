@@ -15,6 +15,7 @@ from cmdai.tui.styles import SWIFT_CSS
 from cmdai.tui.widgets.cards import AssistantTurnCard, ToolBlock, UserMessageCard
 from cmdai.tui.widgets.input_box import AutoExpandingInput
 from cmdai.tui.widgets.side_chat import SideChatPane
+from cmdai.tui.widgets.user_card import style_user_prompt_text
 
 
 class _SideHostApp(App):
@@ -361,5 +362,55 @@ def test_side_chat_synthesizes_final_answer_when_max_steps_end_with_tools(tmp_pa
             last_tool_idx = max(i for i, c in enumerate(flow_children) if isinstance(c, ToolBlock))
             assert last_tool_idx < len(flow_children) - 1
             assert getattr(flow_children[-1], "_raw_markdown", "") == "Final synthesized answer"
+
+    asyncio.run(_run())
+
+
+def test_side_chat_static_glyph_when_main_spins_and_unified_chip_style():
+    sample = "Check @app.py #side [image 1] [pasted 10 lines]"
+    styled = style_user_prompt_text(sample)
+    chip_spans = [sp for sp in styled.spans if "58a6ff" in str(sp.style)]
+    assert len(chip_spans) == 4
+    for sp in chip_spans:
+        assert "bold" in str(sp.style)
+        assert sp.style.bgcolor is None
+
+    async def _run() -> None:
+        app = CMDAICodeTUI()
+        async with app.run_test(size=(120, 35)) as pilot:
+            pane = app.query_one("#side-chat-pane", SideChatPane)
+            app.open_side_chat()
+            app.is_generating = True
+            pane._is_generating = False
+            pane.refresh_meta()
+            await pilot.pause()
+
+            left_txt = str(pane.query_one("#side-meta-left", Static).render())
+            assert "⌬  " in left_txt
+
+            card = UserMessageCard(sample, turn_id=0)
+            await pane.query_one("#side-chat-scroll").mount(card)
+            await pilot.pause()
+            body_content = card._body.content
+            assert len([sp for sp in body_content.spans if "58a6ff" in str(sp.style)]) == 4
+
+            # Atomic Backspace deletes completed @file, #side, and [pasted ...] chips as one block
+            side_inp = pane.query_one("#side-prompt-input", AutoExpandingInput)
+            side_inp.focus()
+            side_inp.text = "Check @app.py"
+            side_inp.cursor_location = (0, len(side_inp.text))
+            app._hint_matches = []
+            await pilot.press("backspace")
+            assert side_inp.text == "Check "
+
+            side_inp.text = "Use #side"
+            side_inp.cursor_location = (0, len(side_inp.text))
+            await pilot.press("backspace")
+            assert side_inp.text == "Use "
+
+            side_inp.text = "See [pasted 10 lines]"
+            side_inp.cursor_location = (0, len(side_inp.text))
+            await pilot.press("backspace")
+            assert side_inp.text == "See "
 
     asyncio.run(_run())

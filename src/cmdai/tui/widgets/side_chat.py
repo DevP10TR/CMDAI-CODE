@@ -34,13 +34,19 @@ def _format_tokens(n: int) -> str:
     return str(n)
 
 
-def _tool_target_preview(args: Dict[str, Any]) -> str:
+def _tool_target_preview(args: Dict[str, Any], tool_name: str = "") -> str:
     if not isinstance(args, dict):
-        return ""
-    for k in ("path", "file", "pattern", "query", "url", "dir"):
+        return "." if str(tool_name or "").lower().strip() == "ls" else ""
+    for k in (
+        "path", "file_path", "filepath", "filePath", "file", "filename",
+        "TargetFile", "dest", "destination", "pattern", "query", "q",
+        "cmd", "command", "command_line", "commandLine", "url", "dir", "directory",
+    ):
         v = args.get(k)
         if v:
             return str(v)
+    if str(tool_name or "").lower().strip() == "ls":
+        return "."
     return ""
 
 
@@ -57,6 +63,8 @@ class SideChatPane(Vertical):
         self._turn_cards: List[Tuple[UserMessageCard, AssistantTurnCard]] = []
         self.thinking_level: Optional[str] = None
         self._context_tokens: int = 0
+        self._spinner_idx: int = 0
+        self._spinner_timer = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="side-chat-scroll")
@@ -129,32 +137,28 @@ class SideChatPane(Vertical):
         left_markup = ""
         thinking_markup = ""
         if app is not None:
-            if hasattr(app, "_get_meta_left_text"):
-                try:
-                    left_markup = str(app._get_meta_left_text() or "")
-                except Exception:
-                    left_markup = ""
-            if not left_markup:
-                model_id = str(getattr(app, "current_model_id", "") or "")
-                provider = str(getattr(app, "current_provider", "") or "")
-                model_label = ""
-                try:
-                    from ...core.capabilities import clean_model_name
+            model_id = str(getattr(app, "current_model_id", "") or "")
+            provider = str(getattr(app, "current_provider", "") or "")
+            model_label = ""
+            try:
+                from ...core.capabilities import clean_model_name
 
-                    if model_id:
-                        model_label = clean_model_name(model_id)
-                except Exception:
-                    model_label = ""
-                if not model_label:
-                    try:
-                        if hasattr(app, "_display_model_name") and model_id:
-                            model_label = str(app._display_model_name(model_id, provider) or model_id)
-                        else:
-                            model_label = model_id
-                    except Exception:
+                if model_id:
+                    model_label = clean_model_name(model_id)
+            except Exception:
+                model_label = ""
+            if not model_label:
+                try:
+                    if hasattr(app, "_display_model_name") and model_id:
+                        model_label = str(app._display_model_name(model_id, provider) or model_id)
+                    else:
                         model_label = model_id
-                if model_label:
-                    left_markup = f"[#58a6ff]⌬[/] [bold #e6edf3]{model_label}[/]"
+                except Exception:
+                    model_label = model_id
+            if model_label:
+                # Side Chat's own spinner animates ONLY while Side Chat itself is generating.
+                glyph = ["⌬", "✻"][self._spinner_idx % 2] if self._is_generating else "⌬"
+                left_markup = f"[#58a6ff]{glyph}[/]  [bold #e6edf3]{model_label}[/]"
 
             model_id = str(getattr(app, "current_model_id", "") or "")
             t_lvl = self._effective_thinking_level()
@@ -452,6 +456,31 @@ class SideChatPane(Vertical):
         self._refresh_bottom_row()
         return reverted_prompt
 
+    def _start_meta_spinner(self) -> None:
+        self._stop_meta_spinner(reset_idx=True)
+        try:
+            self._spinner_timer = self.set_interval(0.25, self._tick_meta_spinner)
+        except Exception:
+            self._spinner_timer = None
+
+    def _stop_meta_spinner(self, reset_idx: bool = True) -> None:
+        if self._spinner_timer is not None:
+            try:
+                self._spinner_timer.stop()
+            except Exception:
+                pass
+            self._spinner_timer = None
+        if reset_idx:
+            self._spinner_idx = 0
+
+    def _tick_meta_spinner(self) -> None:
+        if not self._is_generating:
+            self._stop_meta_spinner()
+            self.refresh_meta()
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % 2
+        self.refresh_meta()
+
     def abort_generation(self) -> bool:
         """Abort active side-chat generation. Returns True if something was aborted."""
         if not self._is_generating:
@@ -467,7 +496,8 @@ class SideChatPane(Vertical):
             except Exception:
                 pass
         self._is_generating = False
-        self._refresh_bottom_row()
+        self._stop_meta_spinner()
+        self.refresh_meta()
         return True
 
     def _scroll_end(self) -> None:
@@ -523,7 +553,8 @@ class SideChatPane(Vertical):
         self._abort_event = threading.Event()
         abort_ev = self._abort_event
         self._is_generating = True
-        self._refresh_bottom_row()
+        self._start_meta_spinner()
+        self.refresh_meta()
 
         api_key = ""
         if app is not None:
@@ -731,7 +762,7 @@ class SideChatPane(Vertical):
                         saw_tool_in_step = True
                         t_name, t_args = seg_data
                         low_name = str(t_name or "").lower().strip()
-                        t_target = _tool_target_preview(t_args if isinstance(t_args, dict) else {})
+                        t_target = _tool_target_preview(t_args if isinstance(t_args, dict) else {}, low_name)
                         if low_name in _SIDE_BLOCKED_TOOLS:
                             res: Dict[str, Any] = {
                                 "success": False,
@@ -814,6 +845,7 @@ class SideChatPane(Vertical):
                 _ui(self._scroll_end)
             if self._abort_event is abort_ev:
                 self._is_generating = False
-                _ui(self._refresh_bottom_row)
+                _ui(self._stop_meta_spinner)
+                _ui(self.refresh_meta)
 
         threading.Thread(target=_worker, daemon=True).start()

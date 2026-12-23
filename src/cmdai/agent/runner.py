@@ -1203,7 +1203,7 @@ class AgentRunner:
         import fnmatch
         name = tool_name.lower().strip()
         mode_low = str(mode or "auto").lower().strip()
-        if mode_low == "plan" and (name in ("write", "edit", "multi_edit") or name in self._CMD_ALIASES):
+        if mode_low == "plan" and (name in ("write", "edit", "multi_edit", "subagent", "spawn_subagent", "task") or name in self._CMD_ALIASES):
             return "deny"
         if name == "memory":
             act = str((args or {}).get("action") or "list").strip().lower()
@@ -1334,7 +1334,7 @@ class AgentRunner:
         ctx = ctx if ctx is not None else self.ctx
 
         mode = getattr(ctx, "mode", "auto")
-        if mode == "plan" and name in ("write", "edit", "multi_edit", "command"):
+        if mode == "plan" and name in ("write", "edit", "multi_edit", "command", "subagent", "spawn_subagent", "task"):
             return {
                 "success": False,
                 "error": (
@@ -1927,7 +1927,7 @@ class AgentRunner:
             elif name == "git_diff":
                 path = args.get("path", "")
                 staged = str(args.get("staged", "")).lower() in ("true", "1", "yes")
-                target_label = f"{'--staged ' if staged else ''}{path}".strip()
+                target_label = f"{'--staged ' if staged else ''}{path}".strip() or ("staged" if staged else "working tree")
                 if notify and self.on_tool_start:
                     self.on_tool_start("git_diff", target_label)
                 res = tool_git_diff(ctx, path=path, staged=staged)
