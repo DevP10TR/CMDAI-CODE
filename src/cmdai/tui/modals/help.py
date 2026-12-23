@@ -10,6 +10,7 @@ from textual.widgets.option_list import Option
 
 COMMANDS_DOC: Dict[str, str] = {
     "/help": "Browse commands by category — enter opens, enter runs",
+    "/side": "Toggle side chat (Ctrl+\\ / Alt+S)",
     "/new": "Start a fresh conversation — previous stays saved in /sessions",
     "/models": "Open model picker and switch engines (Local + 33 API providers)",
     "/hf": "Browse and download GGUF models from Hugging Face (/pull, /installmodels)",
@@ -56,7 +57,6 @@ COMMANDS_DOC: Dict[str, str] = {
     "/sleep": "Enter Sleeping Mode (agents and background tasks keep running)",
     "/changelog": "Show GitHub releases changelog",
     "/update": "Pull the latest code",
-    "/updatesettings": "Automatic updates: on/off, check interval",
     "/cd": "Change current working directory (/cd <path>)",
     "/exit": "Exit CMDAI CODE",
 }
@@ -215,12 +215,47 @@ def _get_live_shortcuts_doc() -> Dict[str, Dict[str, str]]:
     return docs
 
 
+def _web_visible() -> bool:
+    """Whether the web-UI commands should appear in the help modal.
+
+    Read once per modal build. When the Rust host is not installed the rows for
+    /tunnel, /share, /live and friends are dropped, so the list only shows what
+    the user can actually run.
+    """
+    try:
+        from ...core.components import WEB_COMMANDS, web_ui_ready
+        from ...core.tunnel import get_app_root
+        if not web_ui_ready(get_app_root()):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def visible_commands_doc() -> Dict[str, str]:
+    if _web_visible():
+        return dict(COMMANDS_DOC)
+    from ...core.components import WEB_COMMANDS
+    return {k: v for k, v in COMMANDS_DOC.items() if k not in WEB_COMMANDS}
+
+
+def visible_help_categories() -> List[Tuple[str, List[str]]]:
+    if _web_visible():
+        return [(name, list(cmds)) for name, cmds in HELP_CATEGORIES]
+    from ...core.components import WEB_COMMANDS
+    out: List[Tuple[str, List[str]]] = []
+    for name, cmds in HELP_CATEGORIES:
+        filtered = [c for c in cmds if c not in WEB_COMMANDS]
+        if filtered:
+            out.append((name, filtered))
+    return out
+
 HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
-    ("Chat & Sessions", ["/new", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
+    ("Chat & Sessions", ["/new", "/side", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
     ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),
-    ("Configuration & Engine", ["/settings", "/sleep", "/loader", "/update", "/updatesettings", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),
+    ("Configuration & Engine", ["/settings", "/sleep", "/loader", "/update", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),
     ("Keyboard Shortcuts", list(SHORTCUTS_DOC.keys())),
 ]
 
@@ -260,7 +295,7 @@ class HelpCommandsModal(ModalScreen[Optional[str]]):
         self.category = category
         self._shortcuts_doc = _get_live_shortcuts_doc()
         self._all_commands: List[Tuple[str, str]] = []
-        for cat_name, cmds in HELP_CATEGORIES:
+        for cat_name, cmds in visible_help_categories():
             pool_cmds = list(self._shortcuts_doc.keys()) if cat_name == "Keyboard Shortcuts" else cmds
             for c in pool_cmds:
                 self._all_commands.append((cat_name, c))
@@ -298,9 +333,10 @@ class HelpCommandsModal(ModalScreen[Optional[str]]):
                 or q in self._shortcuts_doc.get(c, {}).get("desc", "").lower()
             ]
         else:
+            _docs = visible_commands_doc()
             self.filtered = [
                 (cat, c) for cat, c in pool
-                if q in c.lower() or q in COMMANDS_DOC.get(c, "").lower()
+                if q in c.lower() or q in _docs.get(c, "").lower()
             ]
 
         if not self.filtered:
@@ -361,7 +397,7 @@ class HelpCommandsModal(ModalScreen[Optional[str]]):
                 self.app.push_screen(InfoModal(title=title, body=detail_text))
             elif opt.id.startswith("hc_"):
                 cmd = opt.id[3:]
-                desc = COMMANDS_DOC.get(cmd, "")
+                desc = visible_commands_doc().get(cmd, "")
                 run_target = "" if cmd == "/help" else cmd
                 self.app.push_screen(
                     InfoModal(title=cmd, body=desc, run_cmd=run_target),
@@ -393,7 +429,7 @@ class HelpModal(ModalScreen[Optional[str]]):
         ol = self.query_one("#modal-list", OptionList)
         ol.clear_options()
         sc_len = len(_get_live_shortcuts_doc())
-        for cat_name, cmds in HELP_CATEGORIES:
+        for cat_name, cmds in visible_help_categories():
             row = Text(no_wrap=True, overflow="ellipsis")
             row.append(f"  {cat_name:<28}", style="bold #58a6ff")
             cnt = sc_len if cat_name == "Keyboard Shortcuts" else len(cmds)
@@ -418,7 +454,8 @@ class HelpModal(ModalScreen[Optional[str]]):
     def action_select_item(self) -> None:
         ol = self.query_one("#modal-list", OptionList)
         idx = ol.highlighted
-        if idx is None or not (0 <= idx < len(HELP_CATEGORIES)):
+        _cats = visible_help_categories()
+        if idx is None or not (0 <= idx < len(_cats)):
             return
         cat_name = HELP_CATEGORIES[idx][0]
         self.app.push_screen(HelpCommandsModal(cat_name), self._on_command_chosen)
@@ -444,14 +481,14 @@ class InfoModal(ModalScreen[Optional[str]]):
         height: 1;
         min-height: 1;
         margin-top: 1;
-        background: #1b3826;
-        color: #7ee787;
+        background: #1f2d3d;
+        color: #58a6ff;
         border: none !important;
         text-style: bold;
     }
     InfoModal #info-run-btn:hover,
     InfoModal #info-run-btn:focus {
-        background: #234730;
+        background: #2b3d52;
         color: #ffffff;
         border: none !important;
     }

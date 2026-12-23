@@ -366,7 +366,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 ]
 
 
-_PLAN_DISABLED_TOOLS = frozenset({"write", "edit", "multi_edit", "command"})
+_PLAN_DISABLED_TOOLS = frozenset({"write", "edit", "multi_edit", "command", "subagent", "spawn_subagent", "task"})
 _ORCHESTRATOR_ONLY_TOOLS = frozenset({"exit_plan_mode", "enter_plan_mode"})
 _TINY_CORE_TOOLS = frozenset({
     "read",

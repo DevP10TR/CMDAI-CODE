@@ -416,7 +416,7 @@ def render_command_output(
             output.append(f"  {error}\n", style="#f85149")
         elif running:
             if task_id:
-                output.append(f"  Running in background ({task_id} · waiting for output…)\n", style="dim #8b949e")
+                output.append("  Running in background · waiting for output…\n", style="dim #8b949e")
             else:
                 output.append("  Running… (waiting for output)\n", style="dim #8b949e")
         elif message:

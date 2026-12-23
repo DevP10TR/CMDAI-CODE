@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Optional
 
 from rich.markdown import Markdown
+from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.containers import Vertical
 from textual.widgets import Static
+
+USER_CHIP_RE = re.compile(
+    r"(\[pasted \d+ lines?(?: #\d+)?\]|\[file: [^\]]+\]|\[image \d+\]|@[a-zA-Z0-9_\-\./\\]+|#side\b)"
+)
+
+
+def style_user_prompt_text(prompt: str) -> Text:
+    """Render user prompt with @file, #side, pasted, and image chips highlighted in bold blue."""
+    raw = str(prompt or "")
+    out = Text(style="white")
+    if not raw:
+        return out
+    chip_style = Style(color="#58a6ff", bold=True)
+    for part in USER_CHIP_RE.split(raw):
+        if not part:
+            continue
+        if USER_CHIP_RE.fullmatch(part):
+            out.append(part, style=chip_style)
+        else:
+            out.append(part, style="white")
+    return out
 
 
 class _ActionStatic(Static):
@@ -49,7 +72,7 @@ class UserMessageCard(Vertical):
         else:
             hdr = f"[bold #58a6ff]{label.strip()}[/]"
         self._header = _ActionStatic(hdr, classes="card-label")
-        self._body = Static(Text(prompt, style="white"), classes="card-body")
+        self._body = Static(style_user_prompt_text(prompt), classes="card-body")
 
     def compose(self):
         yield self._header
@@ -57,7 +80,7 @@ class UserMessageCard(Vertical):
 
     def update_content(self, text: str) -> None:
         self.prompt = text
-        self._body.update(Text(text, style="white"))
+        self._body.update(style_user_prompt_text(text))
 
     def set_prompt(self, prompt: str) -> None:
         self.update_content(prompt)
@@ -66,6 +89,12 @@ class UserMessageCard(Vertical):
         try:
             if self.turn_id < 0:
                 return
+            node = getattr(self, "parent", None)
+            while node is not None:
+                if getattr(node, "id", "") == "side-chat-pane" and hasattr(node, "show_user_actions"):
+                    node.show_user_actions(self.turn_id)
+                    return
+                node = getattr(node, "parent", None)
             app = getattr(self, "app", None)
             if app and hasattr(app, "show_user_actions"):
                 app.show_user_actions(self.turn_id)

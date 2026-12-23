@@ -71,12 +71,22 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "host": "127.0.0.1",
     },
     "updates": {
-        # `auto_update` is a git pull the user did not ask for, so it stays off
-        # until they turn it on. `check_on_start` only reports; it never pulls.
+        # Updates are checked on every start - there is no interval and no
+        # "last check". `auto_update` decides what happens on a hit: off means
+        # "show me there is an update", on means "install it, quietly".
         "auto_update": False,
-        "check_on_start": True,
-        "interval_hours": 24,
-        "last_check": 0,
+        # Channel of the CLI component. The web UI keeps its own channel in
+        # `components.web_ui`, so the two switch independently.
+        "channel": "stable",
+    },
+    "components": {
+        # Per-component channel selection (see cmdai.core.components).
+        # `auto_install` is the "install only when missing" switch: the app
+        # never builds or downloads a component that is already on disk.
+        "web_ui": {
+            "channel": "stable",
+            "auto_install": True,
+        },
     },
     "settings": {
         "confirm_exit": False,
@@ -155,6 +165,7 @@ class SettingsManager:
                         "settings",
                         "ui",
                         "updates",
+                        "components",
                         "voice",
                         "generation",
                         "agent",

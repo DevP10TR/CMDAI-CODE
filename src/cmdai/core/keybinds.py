@@ -47,6 +47,14 @@ KEYBIND_SPECS: List[Dict[str, Any]] = [
         "show": False,
     },
     {
+        "id": "toggle_side_chat",
+        "default": "ctrl+backslash",
+        "action": "toggle_side_chat",
+        "label": "Toggle Side Chat",
+        "desc": "Open or close the read-only Side Chat split pane (/side)",
+        "show": False,
+    },
+    {
         "id": "voice_dictation",
         "default": "f2",
         "action": "toggle_voice_dictation",

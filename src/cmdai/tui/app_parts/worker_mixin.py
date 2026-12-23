@@ -851,20 +851,21 @@ class WorkerMixin:
             target = ""
             # Require the closing quote so a half-streamed path (e.g. "E:\\...\\computer")
             # does not create a truncated target before "_use.py\"" arrives.
-            m = re.search(
-                r'"(?:path|file|filePath|filepath|file_path|filename|file_name|dest|destination|target)"\s*:\s*"((?:\\.|[^"\\])*)"',
-                args,
-                flags=re.IGNORECASE,
+            _key_pat = (
+                r'"(?:path|file|filePath|filepath|file_path|filename|file_name|'
+                r'dest|destination|target|TargetFile|dir|directory|'
+                r'cmd|command|commandLine|command_line|query|q|pattern|url)"'
             )
+            m = re.search(_key_pat + r'\s*:\s*"((?:\\.|[^"\\])*)"', args, flags=re.IGNORECASE)
             if m is None and args.rstrip().endswith("}"):
-                m = re.search(
-                    r'"(?:path|file|filePath|filepath|file_path|filename|file_name|dest|destination|target)"\s*:\s*"((?:\\.|[^"\\])*)"?',
-                    args,
-                    flags=re.IGNORECASE,
-                )
+                m = re.search(_key_pat + r'\s*:\s*"((?:\\.|[^"\\])*)"?', args, flags=re.IGNORECASE)
             if m:
                 target = m.group(1).replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
-                if target and not os.path.isabs(target):
+                if (
+                    target
+                    and name.lower() in ("read", "write", "edit", "multi_edit", "ls", "git_diff")
+                    and not os.path.isabs(target)
+                ):
                     try:
                         target = os.path.normpath(os.path.join(worker_workdir, target))
                     except Exception:
@@ -1175,7 +1176,7 @@ class WorkerMixin:
                 accumulated = "".join(step_chunks)
 
                 if (worker_agent_mode == "plan" or (orch_active and orch_phase == "plan")) and re.search(
-                    r"<(?:tool:(?:write|edit|multi_edit|command)\b|tool_call[^>]*\b(?:write|edit|multi_edit|command)\b)",
+                    r"<(?:tool:(?:write|edit|multi_edit|command|subagent|spawn_subagent|task)\b|tool_call[^>]*\b(?:write|edit|multi_edit|command|subagent|spawn_subagent|task)\b)",
                     accumulated,
                     re.IGNORECASE,
                 ):
@@ -1438,13 +1439,14 @@ class WorkerMixin:
                 live_state["loading_msg"] = ""
                 if not live_state.get("thinking_started_at"):
                     live_state["thinking_started_at"] = now_t
-                live_state["thinking_finished"] = False
                 step_thinking.append(chunk)
+                full_think = "".join(step_thinking)
+                live_state["live_thinking"] = full_think
+                if live_state.get("thinking_finished") or step_chunks:
+                    return
                 now = time.time()
                 if now - last_thinking_render[0] >= 0.05:
                     last_thinking_render[0] = now
-                    full_think = "".join(step_thinking)
-                    live_state["live_thinking"] = full_think
                     _post_card(
                         "sync_thinking",
                         full_think,

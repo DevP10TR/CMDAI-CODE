@@ -83,6 +83,7 @@ from .widgets import (
     ToolBlock,
     UserMessageCard,
     SessionTabsBar,
+    SideChatPane,
     TimelineRail,
     TimelineDot,
     copy_text_to_clipboard,
@@ -302,6 +303,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         Binding("ctrl+b", "send_to_background", "Send to Background", show=False, priority=True),
         Binding("ctrl+t", "open_teams_hub", "Teams & Cross-Team Messages", show=False, priority=True),
         Binding("alt+b", "open_background_tasks", "Background Tasks", show=False, priority=True),
+        Binding("ctrl+backslash", "toggle_side_chat", "Side Chat", show=False, priority=True),
+        Binding("alt+s", "toggle_side_chat", "Side Chat", show=False, priority=True),
         Binding("f2", "toggle_voice_dictation", "Voice Dictation", show=False, priority=True),
         Binding("f3", "open_sessions", "Sessions", show=False, priority=True),
         Binding("f4", "open_models", "Models", show=False, priority=True),
@@ -522,40 +525,43 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             yield Static("", id="hero-version")
 
         with Vertical(id="chat-view", classes="hidden"):
-            yield TimelineRail(id="chat-timeline-rail")
-            yield ChatScroll(id="chat-scroll")
-            with Vertical(id="bottom-dock"):
-                # Scrolled up, there is something below you. It used to be
-                # a Polish sentence wedged into the meta row telling you to
-                # press End: "v nowe - End aby wrocic". Four words in a
-                # language the rest of the UI does not use, describing a
-                # single click that was not wired to anything.
-                #
-                # Its own row, on the right, above the input card rather than
-                # inside it: the card is gray and this sits on the black
-                # margin, where it cannot be mistaken for input chrome.
-                # Clicking it does what End did.
-                with Horizontal(id="jump-bar"):
-                    yield Static("", id="jump-spacer")
-                    yield Static("", id="jump-to-new")
-                with Vertical(id="input-card"):
-                    yield TodoPreviewBar(id="todo-preview-bar")
-                    yield ApprovalBar(id="approval-bar")
-                    yield QueueBar(id="queue-bar")
-                    yield VerticalScroll(id="cmd-hints")
-                    yield Static("", id="loop-lock-banner")
-                    yield AutoExpandingInput(id="prompt-input")
-                    with Horizontal(id="input-meta-bar"):
-                        yield Static("", id="input-meta-left", classes="meta-clickable")
-                        yield Static("[dim #6e7681]·[/]", classes="meta-sep")
-                        yield Static("", id="input-meta-mode", classes="meta-clickable")
-                        yield Static("[dim #6e7681]·[/]", id="input-meta-thinking-sep", classes="meta-sep")
-                        yield Static("", id="input-meta-thinking", classes="meta-clickable")
-                        yield Static("", id="input-meta-spacer")
-                        yield Static("[#8b949e]● voice[/]", id="input-meta-mic", classes="meta-clickable")
-                with Horizontal(id="chat-bottom-row"):
-                    yield Static("", id="input-meta-right")
-                    yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
+            with Horizontal(id="chat-workspace"):
+                with Vertical(id="chat-main"):
+                    yield TimelineRail(id="chat-timeline-rail")
+                    yield ChatScroll(id="chat-scroll")
+                    with Vertical(id="bottom-dock"):
+                        # Scrolled up, there is something below you. It used to be
+                        # a Polish sentence wedged into the meta row telling you to
+                        # press End: "v nowe - End aby wrocic". Four words in a
+                        # language the rest of the UI does not use, describing a
+                        # single click that was not wired to anything.
+                        #
+                        # Its own row, on the right, above the input card rather than
+                        # inside it: the card is gray and this sits on the black
+                        # margin, where it cannot be mistaken for input chrome.
+                        # Clicking it does what End did.
+                        with Horizontal(id="jump-bar"):
+                            yield Static("", id="jump-spacer")
+                            yield Static("", id="jump-to-new")
+                        with Vertical(id="input-card"):
+                            yield TodoPreviewBar(id="todo-preview-bar")
+                            yield ApprovalBar(id="approval-bar")
+                            yield QueueBar(id="queue-bar")
+                            yield VerticalScroll(id="cmd-hints")
+                            yield Static("", id="loop-lock-banner")
+                            yield AutoExpandingInput(id="prompt-input")
+                            with Horizontal(id="input-meta-bar"):
+                                yield Static("", id="input-meta-left", classes="meta-clickable")
+                                yield Static("[dim #6e7681]·[/]", classes="meta-sep")
+                                yield Static("", id="input-meta-mode", classes="meta-clickable")
+                                yield Static("[dim #6e7681]·[/]", id="input-meta-thinking-sep", classes="meta-sep")
+                                yield Static("", id="input-meta-thinking", classes="meta-clickable")
+                                yield Static("", id="input-meta-spacer")
+                                yield Static("[#8b949e]● voice[/]", id="input-meta-mic", classes="meta-clickable")
+                        with Horizontal(id="chat-bottom-row"):
+                            yield Static("", id="input-meta-right")
+                            yield BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
+                yield SideChatPane(id="side-chat-pane")
 
 
     def on_mount(self) -> None:
@@ -686,6 +692,48 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._restore_live_view()
         return res
 
+
+    def open_side_chat(self) -> None:
+        """Open the right-hand Side Chat pane and focus its input."""
+        try:
+            hero = self.query_one("#hero-view")
+            chat = self.query_one("#chat-view")
+            if not hero.has_class("hidden"):
+                hero.add_class("hidden")
+            if chat.has_class("hidden"):
+                chat.remove_class("hidden")
+        except Exception:
+            pass
+        try:
+            pane = self.query_one("#side-chat-pane", SideChatPane)
+            pane.styles.display = "block"
+            pane.refresh_meta()
+            self.query_one("#side-prompt-input", AutoExpandingInput).focus()
+        except Exception:
+            pass
+
+    def close_side_chat(self) -> None:
+        """Hide the Side Chat pane (preserving its history) and focus main input."""
+        try:
+            pane = self.query_one("#side-chat-pane", SideChatPane)
+            pane.styles.display = "none"
+        except Exception:
+            pass
+        try:
+            self.query_one("#prompt-input", AutoExpandingInput).focus()
+        except Exception:
+            pass
+
+    def action_toggle_side_chat(self) -> None:
+        """Toggle the Side Chat split pane (Alt+S or /side)."""
+        try:
+            pane = self.query_one("#side-chat-pane", SideChatPane)
+            if pane.styles.display == "block":
+                self.close_side_chat()
+            else:
+                self.open_side_chat()
+        except Exception:
+            pass
 
     def on_unmount(self) -> None:
         self._flush_live_turn_to_session()
@@ -1158,6 +1206,12 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                     sep.add_class("hidden")
             except Exception:
                 pass
+
+    @on(events.Click, "#hero-version")
+    def on_hero_version_clicked(self, event: events.Click) -> None:
+        if str(getattr(self, "_pending_update_badge", "") or "").strip():
+            event.stop()
+            self._cmd_update("")
 
     @on(events.Click, "#input-meta-mic")
     @on(events.Click, "#hero-meta-mic")

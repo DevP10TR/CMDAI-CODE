@@ -1203,7 +1203,7 @@ class AgentRunner:
         import fnmatch
         name = tool_name.lower().strip()
         mode_low = str(mode or "auto").lower().strip()
-        if mode_low == "plan" and (name in ("write", "edit", "multi_edit") or name in self._CMD_ALIASES):
+        if mode_low == "plan" and (name in ("write", "edit", "multi_edit", "subagent", "spawn_subagent", "task") or name in self._CMD_ALIASES):
             return "deny"
         if name == "memory":
             act = str((args or {}).get("action") or "list").strip().lower()
@@ -1334,7 +1334,7 @@ class AgentRunner:
         ctx = ctx if ctx is not None else self.ctx
 
         mode = getattr(ctx, "mode", "auto")
-        if mode == "plan" and name in ("write", "edit", "multi_edit", "command"):
+        if mode == "plan" and name in ("write", "edit", "multi_edit", "command", "subagent", "spawn_subagent", "task"):
             return {
                 "success": False,
                 "error": (
@@ -1927,7 +1927,7 @@ class AgentRunner:
             elif name == "git_diff":
                 path = args.get("path", "")
                 staged = str(args.get("staged", "")).lower() in ("true", "1", "yes")
-                target_label = f"{'--staged ' if staged else ''}{path}".strip()
+                target_label = f"{'--staged ' if staged else ''}{path}".strip() or ("staged" if staged else "working tree")
                 if notify and self.on_tool_start:
                     self.on_tool_start("git_diff", target_label)
                 res = tool_git_diff(ctx, path=path, staged=staged)
@@ -2822,6 +2822,28 @@ _CHECKLIST_RULE = (
 # ended in an apology instead of a plan - the symptom was a model that described
 # the app it wanted to build instead of planning it. The list now matches what
 # `execute_tool` actually allows, and names what is blocked.
+_SIDE_TOOLS_BLOCK = (
+    "AVAILABLE READ-ONLY TOOLS (use these when you need to inspect files or search):\n"
+    "1. Read File: <tool:read path=\"relative/path.ext\" lines=\"1-100\" />\n"
+    "2. List Directory: <tool:ls path=\".\" />\n"
+    "3. Find Files: <tool:glob pattern=\"*.*\" dir=\".\" />\n"
+    "4. Text Search: <tool:search query=\"search_term\" path=\".\" />\n"
+    "5. Symbol Search (AST/FTS5): <tool:code_search query=\"symbol_or_function\" />\n"
+    "6. Git Status / Diff (read-only): <tool:git_status /> and <tool:git_diff path=\"optional_file\" staged=\"false\" />\n"
+    "7. Web Search: <tool:web query=\"docs or query or https://url\" />\n"
+)
+
+_SIDE_DIRECTIVES_BLOCK = (
+    "\nSIDE CHAT DIRECTIVES:\n"
+    "- You are the read-only Side Chat assistant running alongside the main chat.\n"
+    "- MAIN CHAT AWARENESS: Whenever a \"MAIN CHAT CONTEXT\" block appears below, you DO have read-only access to the main chat's recent messages, modified files, and any live in-progress assistant response. Use it directly when the user asks about \"the main chat\", \"on the left\", or \"what the agent is doing\" — never claim you cannot see the main chat.\n"
+    "- Answer questions directly, explain code, analyze bugs, and draft plans when asked.\n"
+    "- INTERLEAVED EXPLANATIONS & ACTIONS: say briefly in one sentence what you are checking before each tool call so the user can follow your steps.\n"
+    "- Use read-only tools (<tool:read>, <tool:ls>, <tool:glob>, <tool:search>, <tool:code_search>, <tool:git_status>, <tool:git_diff>, <tool:web>) whenever you need real project facts.\n"
+    "- NEVER edit, write, or delete files, and NEVER run shell commands.\n"
+    "- Keep responses clear, concise, and helpful.\n"
+)
+
 _PLAN_TOOLS_BLOCK = (
     "AVAILABLE TOOLS IN THIS MODE (use these):\n"
     "1. Read File: <tool:read path=\"relative/path.ext\" lines=\"1-100\" />\n"
@@ -2989,7 +3011,15 @@ def get_agent_system_prompt(
     abs_work = os.path.abspath(workdir)
     mode_clean = (mode or "auto").strip().lower()
 
-    if mode_clean == "plan":
+    if mode_clean == "side":
+        mode_section = (
+            "CURRENT MODE: READ-ONLY SIDE CHAT\n"
+            "- You are a fast, read-only Side Chat assistant sharing workspace awareness with the main chat.\n"
+            "- Inspect the workspace with read-only tools when needed, answer questions directly, or draft plans without modifying any files."
+        )
+        tools_block = _SIDE_TOOLS_BLOCK
+        directives_block = _SIDE_DIRECTIVES_BLOCK
+    elif mode_clean == "plan":
         mode_section = (
             "CURRENT EXECUTION MODE: PLAN\n"
             "- You are the agent in PLAN mode. This turn produces a plan, not code.\n"
@@ -3038,7 +3068,7 @@ def get_agent_system_prompt(
         # the only way to inspect a running web app without editing anything.
         try:
             from ..core.settings import get_settings
-            if bool((get_settings().config.get("browser") or {}).get("enabled", False)):
+            if mode_clean != "side" and bool((get_settings().config.get("browser") or {}).get("enabled", False)):
                 tools_block += (
                     "\n10. Browser (read-only): <tool:browser url=\"https://... or src/index.html\" "
                     "task=\"what to open and inspect\" />\n"
@@ -3056,7 +3086,7 @@ def get_agent_system_prompt(
     browser_section = ""
     try:
         from ..core.settings import get_settings
-        if bool((get_settings().config.get("browser") or {}).get("enabled", False)):
+        if mode_clean != "side" and bool((get_settings().config.get("browser") or {}).get("enabled", False)):
             browser_section = (
                 "\n\n### AUTONOMOUS BROWSER SUBAGENT (ENABLED — SEPARATE CONTEXT)\n"
                 "- Whenever the user asks you to open, preview, test, click through, or visually inspect a web page/app (for screenshots use `screenshot` or `shots`, NOT `browser`), make ONE SINGLE call:\n"
