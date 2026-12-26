@@ -138,8 +138,7 @@ cmdai code --help            list everything
 | `/settings` | Appearance, permissions, shortcuts and more |
 | `/help` | Full list of commands and shortcuts |
 
-<details>
-<summary>More commands</summary>
+### More commands
 
 | Command | What it does |
 | :--- | :--- |
@@ -155,8 +154,6 @@ cmdai code --help            list everything
 | `/voicemodel` | Voice dictation settings |
 | `/usage` | Token usage |
 | `/sleep` | Sleeping mode |
-
-</details>
 
 ## Shortcuts
 
@@ -183,8 +180,7 @@ cmdai code --update
 
 This updates the CLI, and the web UI too if you have it installed. It never installs the web UI for you.
 
-<details>
-<summary>Channels and single components</summary>
+### Channels and single components
 
 | Component | `stable` | `demo` |
 | :--- | :--- | :--- |
@@ -206,8 +202,6 @@ The installers take the same options:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash -s -- --component all --channel demo
 ```
-
-</details>
 
 ## Project structure
 
