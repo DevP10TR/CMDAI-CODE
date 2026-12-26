@@ -1,124 +1,96 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/assets/banner.png" alt="CMDAI CODE" width="100%" />
 
-  <p align="center">
-    <a href="#"><img src="https://img.shields.io/badge/Rust-1.75%2B-orange.svg?style=flat-square&logo=rust" alt="Rust"></a>
-    <a href="#"><img src="https://img.shields.io/badge/Web%20UI-branch%20web-blue.svg?style=flat-square" alt="Web UI"></a>
-    <a href="https://github.com/DevP10TR/CMDAI-CODE/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Personal%20%2F%20Non--Commercial-blue.svg?style=flat-square" alt="License"></a>
-  </p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="CMDAI CODE logo" width="140">
+</picture>
 
-  <p><strong>The web UI of CMDAI CODE — a lightweight Rust host that serves the browser interface.</strong><br />
-  This branch holds the web part only. The terminal app lives on <code>main</code> and <code>demo</code>.</p>
+<h1>CMDAI CODE Web</h1>
 
-  <p>
-    <a href="#what-is-this-branch">What is this branch</a> ·
-    <a href="#install">Install</a> ·
-    <a href="#build">Build</a> ·
-    <a href="#how-it-runs">How it runs</a> ·
-    <a href="#project-structure">Structure</a>
-  </p>
+<p><strong>The browser interface of CMDAI CODE.</strong><br>
+The same agent as in the terminal, with projects, side chat, voice and a phone layout.</p>
+
+<p>
+  <a href="https://rustup.rs"><img src="https://img.shields.io/badge/Host-Rust-3b82f6?style=flat-square" alt="Rust"></a>
+  <img src="https://img.shields.io/badge/Branch-web-3b82f6?style=flat-square" alt="Branch web">
+  <a href="https://github.com/DevP10TR/CMDAI-CODE/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Personal%20%2F%20Non--Commercial-52525b?style=flat-square" alt="License"></a>
+</p>
+
+<p>
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#how-it-works">How it works</a>
+</p>
+
 </div>
 
----
+![A conversation in the CMDAI CODE web UI](assets/screenshots/web.png)
 
-## What is this branch
-
-`web` contains **only** the CMDAI CODE web UI — the Rust `cmdai-web` host and the
-browser assets it serves. There is no Python application here, no CLI, no TUI.
-
-| Branch | Contents |
-| :--- | :--- |
-| `main` | CMDAI CODE CLI (terminal app) — stable |
-| `demo` | CMDAI CODE CLI (terminal app) — beta |
-| **`web`** | **Web UI only** (this branch) |
-
-The CLI and the web UI are installed and updated independently, so refreshing
-one never moves the other.
-
----
+> [!NOTE]
+> This branch holds only the web UI. The agent and the terminal app are on [`main`](https://github.com/DevP10TR/CMDAI-CODE/tree/main).
 
 ## Install
 
-You do not install this branch by hand — CMDAI CODE fetches it for you.
-
-### From the CLI
+You need CMDAI CODE and [Rust](https://rustup.rs). There is no need to clone this branch, the CLI downloads and builds it:
 
 ```text
-cmdai update --component web            # update the web UI to the newest revision
-cmdai code web                          # start the web UI (installs it if missing)
+cmdai code --web install     install the web UI
+cmdai code --web             start it at http://127.0.0.1:8787
 ```
 
-### From inside the app
+The first build takes a few minutes. Later `cmdai code --update` refreshes the CLI and the web UI together.
 
-- `/update` — updates every component; the web UI is skipped when already current
-- **Settings → System → Web UI** — shows the branch (`web`), the install status,
-  and an **Install / Update Web UI** action
+If Rust was already there when you installed CMDAI CODE, the installer has added the web UI too.
 
-### With the installer script
+## Features
 
-```powershell
-.\install.ps1 -Component web
-```
+<img align="right" src="assets/screenshots/phone.png" alt="The web UI on a phone" width="230">
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash -s -- --component web
-```
+- **Projects.** Conversations are grouped by folder, and you can add or hide projects.
+- **Side chat.** A second conversation next to the main one, with its own thinking level, voice and images.
+- **Changes under control.** See which files the agent changed, review the diff, then accept or revert it.
+- **Worktrees.** Let the agent work on a separate branch of your project.
+- **Voice.** Speak where you type. Recording stops after 3 seconds of silence.
+- **Context at a glance.** A ring next to the input shows how full the context is, and a long conversation can be summarized.
+- **Models.** Local GGUF models and cloud providers, shared with the CLI.
+- **Phone layout.** Slide-out menu and panels made for touch.
+- **Light and dark theme.**
 
-The web UI is installed **only when the binary is missing** — an existing build
-is never rebuilt or re-downloaded.
+<br clear="both">
 
----
+![The start screen](assets/screenshots/home.png)
 
-## Build
-
-Building from source needs a Rust toolchain:
+## Build from source
 
 ```bash
 cargo build --release --manifest-path web/Cargo.toml
 ```
 
-The binary lands in `web/target/release/cmdai-web` (or `cmdai-web.exe` on Windows).
+The program is written to `web/target/release/cmdai-web` (`cmdai-web.exe` on Windows).
 
----
-
-## How it runs
-
-When CMDAI CODE starts the web UI it launches two processes:
+## How it works
 
 ```text
-cmdai-web  (Rust, 127.0.0.1:8787)  ->  serves the UI and reverse-proxies /api
-    |
-    v
-desktop_bridge (Python, FastAPI)   ->  the real backend, owned by the CLI
+browser  ->  cmdai-web (Rust, 127.0.0.1:8787)  ->  desktop_bridge (Python, part of the CLI)
 ```
 
-`cmdai-web` is a thin host: it serves `web/ui/` and forwards API calls to the
-Python backend. All agent logic, providers and sessions stay in the CLI — this
-branch only carries what the browser needs.
-
----
-
-## Project Structure
+`cmdai-web` is a small host. It serves the files from `web/ui/` and passes `/api` calls to the Python backend. The agent, providers and sessions all stay in the CLI.
 
 ```text
-CMDAI-CODE/  (branch: web)
-└── web/
-    ├── Cargo.toml            # Rust manifest (cmdai-web)
-    ├── Cargo.lock
-    ├── src/
-    │   └── main.rs           # Web host, static serving & /api reverse proxy
-    └── ui/
-        ├── index.html        # Browser entry point
-        ├── app.js            # Main UI logic
-        ├── editor.js         # In-browser code editor
-        ├── map.js            # Mind-map view
-        └── styles.css        # Stylesheet
+web/
+├── Cargo.toml
+├── src/main.rs        web host and /api proxy
+└── ui/
+    ├── index.html
+    ├── app.js         interface
+    ├── editor.js      code editor
+    ├── map.js         project map
+    └── styles.css
 ```
-
----
 
 ## License
 
-Provided under a custom personal and non-commercial license. See [LICENSE](https://github.com/DevP10TR/CMDAI-CODE/blob/main/LICENSE) for full terms and restrictions.
+Personal and non-commercial use. See [LICENSE](https://github.com/DevP10TR/CMDAI-CODE/blob/main/LICENSE) for the full terms.
 
 Copyright (c) 2026 DevP10TR. All Rights Reserved.
