@@ -1,90 +1,13 @@
-import { CustomCodeEditor } from "/editor.js?v=20261117j";
-import { CustomMindMap } from "/map.js?v=20261117j";
+import { FileViewer } from "/editor.js?v=20261226c";
+import { CustomMindMap } from "/map.js?v=20261225c";
 
-const HERO_SLOGANS = [
-  "What should we build today?",
-  "Ready to architect, code, and verify.",
-  "Drop a @file or /command to get started.",
-  "What are we debugging or shipping next?",
-  "Turn a rough idea into clean, tested code.",
-  "Inspect the codebase, plan safely, or build fast.",
-  "Which module are we improving today?",
-  "Let's trace the bug and fix the root cause.",
-  "Start with a question, a diff, or a new feature.",
-  "Code with full workspace context and precision.",
-  "Ready when you are — what's on the roadmap?",
-  "Explore symbols, run checks, and ship faster.",
-];
-
-function rotateHeroTitle() {
+function updateHeroTitle() {
   const el = document.querySelector(".hero-title");
-  if (!el) return;
-  const current = el.textContent.trim();
-  const pool = HERO_SLOGANS.filter((s) => s !== current);
-  el.textContent = pool[Math.floor(Math.random() * pool.length)] || HERO_SLOGANS[0];
+  const name = state.scratchNoProject ? "" : document.getElementById("ctx-workdir-label").textContent;
+  el.innerHTML = name ? `What should we build in <b>${escapeHtml(name)}</b>?` : "What should we build?";
 }
 
-const NS_SVG = "http://www.w3.org/2000/svg";
-
-// Exact block + bevel glyphs from src/cmdai/core/branding.py
-const CMDAI_PARTS = [
-  " ██████╗███╗   ███╗██████╗  █████╗ ██╗",
-  "██╔════╝████╗ ████║██╔══██╗██╔══██╗██║",
-  "██║     ██╔████╔██║██║  ██║███████║██║",
-  "██║     ██║╚██╔╝██║██║  ██║██╔══██║██║",
-  "╚██████╗██║ ╚═╝ ██║██████╔╝██║  ██║██║",
-  " ╚═════╝╚═╝     ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝",
-];
-
-const CODE_PARTS = [
-  " ██████╗ ██████╗ ██████╗ ███████╗",
-  "██╔════╝██╔═══██╗██╔══██╗██╔════╝",
-  "██║     ██║   ██║██║  ██║█████╗  ",
-  "██║     ██║   ██║██║  ██║██╔══╝  ",
-  "╚██████╗╚██████╔╝██████╔╝███████╗",
-  " ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
-];
-
-const CC_LEFT = [
-  " ██████╗",
-  "██╔════╝",
-  "██║     ",
-  "██║     ",
-  "╚██████╗",
-  " ╚═════╝",
-];
-
-const CC_RIGHT = [
-  " ██████╗",
-  "██╔════╝",
-  "██║     ",
-  "██║     ",
-  "╚██████╗",
-  " ╚═════╝",
-];
-
-const THEME_BRAND = {
-  light: {
-    metaColor: "#f4f5f7",
-    ccColor: "#18181b",
-    states: [
-      { cmdai: "#18181b", code: "#18181b" },
-      { cmdai: "#71717a", code: "#18181b" },
-      { cmdai: "#18181b", code: "#71717a" },
-      { cmdai: "#71717a", code: "#71717a" },
-    ],
-  },
-  dark: {
-    metaColor: "#0d1117",
-    ccColor: "#ffffff",
-    states: [
-      { cmdai: "#ffffff", code: "#ffffff" },
-      { cmdai: "#888888", code: "#ffffff" },
-      { cmdai: "#ffffff", code: "#888888" },
-      { cmdai: "#888888", code: "#888888" },
-    ],
-  },
-};
+const THEME_META = { light: "#f4f5f7", dark: "#0d1117" };
 
 const DEFAULT_VISIBLE_MODELS = [
   "localllmapi:gemma-4-12B-it-Q4_K_M.gguf",
@@ -98,23 +21,20 @@ const DEFAULT_VISIBLE_MODELS = [
 
 const MODE_ORDER = ["auto", "code", "plan"];
 
-// CLI agent workflow commands for the input `/` autocomplete popup (other commands remain executable in runSlashCommand)
+// Only what steers the main agent. Panels live in Overview, setup in Settings and Models;
+// their commands still run when typed in full (see runSlashCommand).
 const SLASH_COMMANDS = [
-  { cmd: "/summarize", icon: "file-text", desc: "Summarize conversation history into compact context handoff" },
-  { cmd: "/plan", icon: "list-check", desc: "Switch to read-only planning mode and inspect plan checklist" },
-  { cmd: "/todo", icon: "checkbox", desc: "Project tasks & TODO checklist manager" },
-  { cmd: "/diff", icon: "git-compare", desc: "Review working changes and diff hunks" },
-  { cmd: "/commit", icon: "git-commit", desc: "Inspect git changes and draft a clean commit message" },
-  { cmd: "/revert", icon: "history", desc: "Open checkpoints / revert file modifications" },
-  { cmd: "/map", icon: "sparkles", desc: "Preview the AST Repo Map sent to the model" },
-  { cmd: "/ctx", icon: "bulb", desc: "Inspect context token usage and manage pinned files" },
-  { cmd: "/add", icon: "checkup", desc: "Pin files to conversation context (@)" },
-  { cmd: "/drop", icon: "eraser", desc: "Remove pinned files or attached images from context" },
-  { cmd: "/memory", icon: "file-text", desc: "View and manage cross-session project memory (.cmdaicode/memory.md)" },
-  { cmd: "/rules", icon: "file-text", desc: "View and edit project instructions (AGENTS.md)" },
-  { cmd: "/system", icon: "sparkles", desc: "Pick, create or switch system prompt" },
-  { cmd: "/loop", icon: "history", desc: "Schedule recurring prompts on an interval" },
-  { cmd: "/summarizing", icon: "minimize", desc: "Configure automatic context summarizing" },
+  { cmd: "/new", icon: "sparkles", desc: "Start a fresh conversation" },
+  { cmd: "/models", icon: "sparkles", desc: "Switch the model" },
+  { cmd: "/mode", icon: "sparkles", desc: "Switch between auto, code and plan" },
+  { cmd: "/thinking", icon: "bulb", desc: "Set the thinking level" },
+  { cmd: "/todo", icon: "checkbox", desc: "Tasks for this conversation" },
+  { cmd: "/loop", icon: "history", desc: "Repeat a prompt on an interval" },
+  { cmd: "/summarize", icon: "file-text", desc: "Summarize the conversation to free context" },
+  { cmd: "/commit", icon: "git-commit", desc: "Draft a commit message" },
+  { cmd: "/add", icon: "checkup", desc: "Pin a file to the context" },
+  { cmd: "/drop", icon: "eraser", desc: "Remove pinned files or images" },
+  { cmd: "/ctx", icon: "bulb", desc: "See what fills the context" },
 ];
 
 function getSlashCommandIconHtml(iconKey) {
@@ -227,15 +147,7 @@ isGenerating: false,
   acIndex: 0,
   acMode: null,
   acTokenStart: -1,
-  brandCycleIdx: 0,
 };
-
-function dayOfYearCycle() {
-  const now = new Date();
-  const start = new Date(now.getFullYear(), 0, 0);
-  const diff = (now - start) + (start.getTimezoneOffset() - now.getTimezoneOffset()) * 60000;
-  return Math.floor(diff / 86400000) % 4;
-}
 
 function modelKey(providerId, modelId) {
   return `${providerId}:${modelId}`;
@@ -251,7 +163,7 @@ function renderCapabilityIcons(model) {
   if (model?.thinking) {
     const lvls = Array.isArray(model.levels) && model.levels.length ? ` (${model.levels.join(" / ")})` : "";
     html += `<span class="cap-icon-badge thinking" title="Thinking / Reasoning${escapeHtml(lvls)}">
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 -6 6c0 2.15 1.15 4.02 2.85 5.05c.45 .28 .65 .78 .65 1.3v.65h5v-.65c0 -.52 .2 -1.02 .65 -1.3c1.7 -1.03 2.85 -2.9 2.85 -5.05a6 6 0 0 0 -6 -6z"/><path d="M9.5 19h5"/><path d="M10.5 21.5h3"/></svg>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Reasoning"><path d="M12 5a3 3 0 0 0 -5.9 -.7a3.5 3.5 0 0 0 -2.6 5.2a3.6 3.6 0 0 0 .4 5.6a3.5 3.5 0 0 0 4.4 4.3a2.6 2.6 0 0 0 3.7 -2.4z"/><path d="M12 5a3 3 0 0 1 5.9 -.7a3.5 3.5 0 0 1 2.6 5.2a3.6 3.6 0 0 1 -.4 5.6a3.5 3.5 0 0 1 -4.4 4.3a2.6 2.6 0 0 1 -3.7 -2.4z"/><path d="M8 10a2.5 2.5 0 0 0 4 1"/><path d="M16 10a2.5 2.5 0 0 1 -4 1"/></svg>
     </span>`;
   }
   if (model?.vision) {
@@ -262,108 +174,30 @@ function renderCapabilityIcons(model) {
   return html;
 }
 
-function buildBlockWordPaths(lines, colOffset, cellW, cellH) {
-  let d = "";
-  const sw = Math.max(1.5, cellW * 0.15);
-  for (let r = 0; r < lines.length; r++) {
-    const line = lines[r];
-    for (let c = 0; c < line.length; c++) {
-      const ch = line[c];
-      if (ch === " ") continue;
-      const x = (colOffset + c) * cellW;
-      const y = r * cellH;
-      const xA = x + cellW * 0.28;
-      const xB = x + cellW * 0.64;
-      const yA = y + cellH * 0.30;
-      const yB = y + cellH * 0.64;
+/* The mark: two C's, CMDAI CODE, on the CLI's hexagon. The blue one is the
+   agent working inside your code. Same paths as assets/logo.svg. */
+const LOGO_MARK = `<svg class="logo-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="lm-c" pathLength="100" d="M20.6 7L12 2L3.4 7V17L12 22L20.6 17"/><path class="lm-p" pathLength="100" d="M16 10L12 7.7L8.2 9.9V14.1L12 16.3L16 14"/></svg>`;
 
-      if (ch === "█") {
-        d += `M${(x - 0.25).toFixed(2)},${(y - 0.3).toFixed(2)}h${(cellW + 0.5).toFixed(2)}v${(cellH + 0.6).toFixed(2)}h-${(cellW + 0.5).toFixed(2)}z`;
-      } else if (ch === "═") {
-        d += `M${(x - 0.2).toFixed(2)},${yA.toFixed(2)}h${(cellW + 0.4).toFixed(2)}v${sw.toFixed(2)}h-${(cellW + 0.4).toFixed(2)}z`;
-        d += `M${(x - 0.2).toFixed(2)},${yB.toFixed(2)}h${(cellW + 0.4).toFixed(2)}v${sw.toFixed(2)}h-${(cellW + 0.4).toFixed(2)}z`;
-      } else if (ch === "║") {
-        d += `M${xA.toFixed(2)},${(y - 0.2).toFixed(2)}h${sw.toFixed(2)}v${(cellH + 0.4).toFixed(2)}h-${sw.toFixed(2)}z`;
-        d += `M${xB.toFixed(2)},${(y - 0.2).toFixed(2)}h${sw.toFixed(2)}v${(cellH + 0.4).toFixed(2)}h-${sw.toFixed(2)}z`;
-      } else if (ch === "╔") {
-        d += `M${xA.toFixed(2)},${yA.toFixed(2)}H${(x + cellW + 0.2).toFixed(2)}v${sw.toFixed(2)}H${(xA + sw).toFixed(2)}V${(y + cellH + 0.2).toFixed(2)}H${xA.toFixed(2)}z`;
-        d += `M${xB.toFixed(2)},${yB.toFixed(2)}H${(x + cellW + 0.2).toFixed(2)}v${sw.toFixed(2)}H${(xB + sw).toFixed(2)}V${(y + cellH + 0.2).toFixed(2)}H${xB.toFixed(2)}z`;
-      } else if (ch === "╗") {
-        d += `M${(x - 0.2).toFixed(2)},${yA.toFixed(2)}H${(xB + sw).toFixed(2)}V${(y + cellH + 0.2).toFixed(2)}h-${sw.toFixed(2)}V${(yA + sw).toFixed(2)}H${(x - 0.2).toFixed(2)}z`;
-        d += `M${(x - 0.2).toFixed(2)},${yB.toFixed(2)}H${(xA + sw).toFixed(2)}V${(y + cellH + 0.2).toFixed(2)}h-${sw.toFixed(2)}V${(yB + sw).toFixed(2)}H${(x - 0.2).toFixed(2)}z`;
-      } else if (ch === "╚") {
-        d += `M${xA.toFixed(2)},${(y - 0.2).toFixed(2)}h${sw.toFixed(2)}V${yB.toFixed(2)}H${(x + cellW + 0.2).toFixed(2)}v${sw.toFixed(2)}H${xA.toFixed(2)}z`;
-        d += `M${xB.toFixed(2)},${(y - 0.2).toFixed(2)}h${sw.toFixed(2)}V${yA.toFixed(2)}H${(x + cellW + 0.2).toFixed(2)}v${sw.toFixed(2)}H${xB.toFixed(2)}z`;
-      } else if (ch === "╝") {
-        d += `M${xB.toFixed(2)},${(y - 0.2).toFixed(2)}h${sw.toFixed(2)}V${(yB + sw).toFixed(2)}H${(x - 0.2).toFixed(2)}v-${sw.toFixed(2)}H${xB.toFixed(2)}z`;
-        d += `M${xA.toFixed(2)},${(y - 0.2).toFixed(2)}h${sw.toFixed(2)}V${(yA + sw).toFixed(2)}H${(x - 0.2).toFixed(2)}v-${sw.toFixed(2)}H${xA.toFixed(2)}z`;
-      }
-    }
-  }
-  return d;
+/* While the agent works, loose dots join into the same mark. The delay keeps
+   the motion in step when the element is drawn again. */
+function workingMark() {
+  const dots = [[20.6, 7], [12, 2], [3.4, 7], [3.4, 17], [12, 22], [20.6, 17]];
+  return `<span class="work-mark" style="--at:-${Math.round(performance.now() % 2600)}ms">${LOGO_MARK.replace(
+    "</svg>",
+    `${dots.map(([x, y], i) => `<circle class="lm-d" style="--dx:${((x - 12) * 0.28).toFixed(1)}px;--dy:${((y - 12) * 0.28).toFixed(1)}px;--i:${i}" cx="${x}" cy="${y}" r="1.6"/>`).join("")}</svg>`
+  )}</span>`;
 }
 
-function renderBannerSvgInto(hostEl) {
-  if (!hostEl) return null;
-  const cw = 10;
-  const ch = 23;
-  const gap = 3;
-  const totalCols = CMDAI_PARTS[0].length + gap + CODE_PARTS[0].length;
-  const w = totalCols * cw;
-  const h = CMDAI_PARTS.length * ch;
-
-  const svg = document.createElementNS(NS_SVG, "svg");
-  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-  svg.setAttribute("class", "cmdai-banner-svg");
-
-  const gLeft = document.createElementNS(NS_SVG, "g");
-  gLeft.setAttribute("class", "word-cmdai");
-  const pLeft = document.createElementNS(NS_SVG, "path");
-  pLeft.setAttribute("d", buildBlockWordPaths(CMDAI_PARTS, 0, cw, ch));
-  gLeft.appendChild(pLeft);
-
-  const gRight = document.createElementNS(NS_SVG, "g");
-  gRight.setAttribute("class", "word-code");
-  const pRight = document.createElementNS(NS_SVG, "path");
-  pRight.setAttribute("d", buildBlockWordPaths(CODE_PARTS, CMDAI_PARTS[0].length + gap, cw, ch));
-  gRight.appendChild(pRight);
-
-  svg.appendChild(gLeft);
-  svg.appendChild(gRight);
-  hostEl.innerHTML = "";
-  hostEl.appendChild(svg);
-  return svg;
-}
-
-function renderCcSvgInto(hostEl) {
-  if (!hostEl) return null;
-  return renderBannerSvgInto(hostEl);
-}
-
-function applyBrandState(cycleIdx) {
-  state.brandCycleIdx = ((cycleIdx % 4) + 4) % 4;
-  const palette = THEME_BRAND[state.theme] || THEME_BRAND.light;
-  const colors = palette.states[state.brandCycleIdx];
-  document.querySelectorAll(".cmdai-banner-svg").forEach((svg) => {
-    const l = svg.querySelector(".word-cmdai");
-    const r = svg.querySelector(".word-code");
-    if (l) l.setAttribute("fill", colors.cmdai);
-    if (r) r.setAttribute("fill", colors.code);
-  });
+function formatElapsed(sec) {
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
 }
 
 function applyTheme(themeName) {
   const clean = themeName === "dark" ? "dark" : "light";
   state.theme = clean;
   document.documentElement.setAttribute("data-theme", clean);
-  const palette = THEME_BRAND[clean];
   const meta = document.getElementById("meta-theme-color");
-  if (meta) meta.setAttribute("content", palette.metaColor);
-
-  document.querySelectorAll(".cc-block-svg").forEach((svg) => {
-    svg.setAttribute("fill", palette.ccColor);
-  });
-  applyBrandState(state.brandCycleIdx);
+  if (meta) meta.setAttribute("content", THEME_META[clean]);
 
   document.querySelectorAll(".ag-theme-card").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.themeChoice === clean);
@@ -378,18 +212,41 @@ function normalizeMode(raw) {
   return "code";
 }
 
-function toast(msg) {
+const TOAST_ICONS = {
+  info: '<path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M12 8h.01"/><path d="M11 12h1v4h1"/>',
+  ok: '<path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M9 12l2 2l4 -4"/>',
+  error: '<path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
+};
+
+function toast(msg, kind = "") {
   const host = document.getElementById("toast-container");
   if (!host) return;
-  while (host.children.length >= 2) {
-    host.firstElementChild?.remove();
-  }
+  const text = String(msg);
+  const type = kind || (/fail|couldn't|can't|cannot|error|not found|invalid|unknown/i.test(text) ? "error" : /saved|added|created|removed|approved|copied|enabled|disabled|dropped|pinned|initialized|merged|reverted/i.test(text) ? "ok" : "info");
+  // The same notice again only stays longer.
+  Array.from(host.children).find((n) => n.dataset.msg === text)?.remove();
+  while (host.children.length >= 3) host.firstElementChild.remove();
   const el = document.createElement("div");
-  el.className = "toast-msg";
-  el.textContent = msg;
+  el.className = `toast-msg ${type}`;
+  el.dataset.msg = text;
+  el.setAttribute("role", type === "error" ? "alert" : "status");
+  el.innerHTML = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${TOAST_ICONS[type]}</svg><span>${escapeHtml(text)}</span><button type="button" aria-label="Dismiss"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg></button>`;
+  const close = () => {
+    el.classList.add("fade-out");
+    setTimeout(() => el.remove(), 180);
+  };
+  let timer = setTimeout(close, type === "error" ? 6000 : 3500);
+  el.addEventListener("mouseenter", () => clearTimeout(timer));
+  el.addEventListener("mouseleave", () => (timer = setTimeout(close, 1500)));
+  el.querySelector("button").addEventListener("click", (e) => {
+    e.stopPropagation();
+    close();
+  });
   host.appendChild(el);
-  setTimeout(() => el.classList.add("fade-out"), 1350);
-  setTimeout(() => el.remove(), 1480);
+  // Never cover the message box: sit above it when they would meet.
+  const box = document.querySelector("#composer-dock")?.getBoundingClientRect();
+  const meets = box?.width && box.right > window.innerWidth - host.offsetWidth - 28;
+  host.style.bottom = meets && box.bottom > window.innerHeight - 160 ? `${window.innerHeight - box.top + 12}px` : "";
 }
 
 function escapeHtml(s) {
@@ -416,19 +273,134 @@ function cleanMessageContent(raw) {
   s = s.replace(/<function_calls>[\s\S]*?(?:<\/function_calls>|$)/gi, "");
   s = s.replace(/<invoke\b[^>]*>[\s\S]*?(?:<\/invoke>|$)/gi, "");
   s = s.replace(/<\|?$/g, "");
-  return s.replace(/[ \t]{2,}/g, " ").trim();
+  // Tidy gaps left by removed tags, but keep line indentation: it is code and nested lists.
+  return s.replace(/(\S)[ \t]{2,}(?=\S)/g, "$1 ").trim();
+}
+
+const imageUrl = (path) => `/api/image?path=${encodeURIComponent(path)}`;
+
+/* A picture on its own line: ![caption](path). Only files of the project load;
+   a web address stays a link, because loading it could send data out. */
+function imageFigure(caption, target) {
+  const label = caption.trim();
+  if (/^(https?:)?\/\//i.test(target)) return `<p><a href="${target}" target="_blank" rel="noopener">${label || target}</a></p>`;
+  let path = target.replace(/&lt;|&gt;/g, "").replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, "&").replace(/^file:\/{2,3}/i, "");
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // a plain % in the name
+  }
+  return `<figure class="md-img">${label ? `<figcaption>${label}</figcaption>` : ""}<img src="${imageUrl(path)}" alt="${label || escapeHtml(path)}" data-path="${escapeHtml(path)}"></figure>`;
+}
+
+// Redrawing the text on every word must not load its pictures again.
+function setMd(el, md) {
+  const loaded = new Map(Array.from(el.querySelectorAll(".md-img img"), (img) => [img.getAttribute("src"), img]));
+  el.innerHTML = md ? formatMd(md) : "";
+  el.querySelectorAll(".md-img img").forEach((img) => {
+    const old = loaded.get(img.getAttribute("src"));
+    if (old) img.replaceWith(old);
+  });
 }
 
 function formatMd(md) {
-  let html = escapeHtml(md);
-  html = html.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code.trim()}</code></pre>`);
-  html = html.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/^### (.+)$/gm, "<h3>$1</h3>");
-  html = html.replace(/^- (.+)$/gm, "<li>$1</li>");
-  html = html.replace(/(<li>.*<\/li>\n?)+/g, (m) => `<ul>${m}</ul>`);
-  html = html.replace(/\n\n+/g, "</p><p>");
-  return `<p>${html}</p>`.replace(/<p><ul>/g, "<ul>").replace(/<\/ul><\/p>/g, "</ul>");
+  const inline = (t) =>
+    t
+      .split(/(`[^`]+`)/)
+      .map((part) =>
+        part.length > 2 && part.startsWith("`") && part.endsWith("`")
+          ? `<code>${part.slice(1, -1)}</code>`
+          : part
+              .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+              .replace(/(^|[\s(])\*([^*\s][^*]*)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>")
+              .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+      )
+      .join("");
+  const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+
+  // Escaped up front, so every tag below is ours.
+  let inCode = false;
+  const lines = escapeHtml(md).split("\n").flatMap((line) => {
+    if (/^\s*```/.test(line)) inCode = !inCode;
+    if (inCode || !line.includes("![") || /[`|]/.test(line)) return [line];
+    // A picture inside a sentence or a list gets its own line.
+    return line.split(/(!\[[^\]]*\]\((?:[^()]|\([^()]*\))+\))/).filter((part) => part.trim() && !/^\s*([-*+]|\d+[.)])\s*$/.test(part));
+  });
+  const out = [];
+  let para = [];
+  const flush = () => {
+    if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`);
+    para = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = line.match(/^\s*```\s*([\w+#.-]*)/);
+    if (fence) {
+      flush();
+      const code = [];
+      while (++i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i]);
+      out.push(`<pre${fence[1] ? ` data-lang="${fence[1]}"` : ""}><code>${code.join("\n")}</code></pre>`);
+      continue;
+    }
+    const pic = line.match(/^\s*!\[([^\]]*)\]\((.+)\)\s*$/);
+    if (pic) {
+      flush();
+      out.push(imageFigure(pic[1], pic[2].trim()));
+      continue;
+    }
+    const head = line.match(/^(#{1,6})\s+(.+)$/);
+    if (head) {
+      flush();
+      const lvl = Math.min(head[1].length + 1, 5);
+      out.push(`<h${lvl}>${inline(head[2])}</h${lvl}>`);
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flush();
+      out.push("<hr>");
+      continue;
+    }
+    if (line.includes("|") && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1] || "")) {
+      flush();
+      const rows = [];
+      const headCells = cells(line);
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) rows.push(cells(lines[i++]));
+      i--;
+      out.push(`<div class="md-table"><table><thead><tr>${headCells.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${rows
+        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+        .join("")}</tbody></table></div>`);
+      continue;
+    }
+    const isItem = (l) => /^\s*([-*+]|\d+[.)])\s+/.test(l || "");
+    if (isItem(line)) {
+      flush();
+      const items = [];
+      while (i < lines.length && (isItem(lines[i]) || (/^\s{2,}\S/.test(lines[i]) && !/^\s*```/.test(lines[i])))) {
+        const m = lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (m) items.push({ depth: Math.min(3, Math.floor(m[1].length / 2)), num: /\d/.test(m[2]) ? parseInt(m[2], 10) : 0, text: m[3] });
+        else items[items.length - 1].text += ` ${lines[i].trim()}`;
+        i++;
+      }
+      i--;
+      out.push(`<ul class="md-list">${items
+        .map((it) => `<li style="--d:${it.depth}" data-mark="${it.num ? `${it.num}.` : "•"}">${inline(it.text)}</li>`)
+        .join("")}</ul>`);
+      continue;
+    }
+    if (/^\s*&gt;\s?/.test(line)) {
+      flush();
+      const quote = [];
+      while (i < lines.length && /^\s*&gt;\s?/.test(lines[i])) quote.push(inline(lines[i++].replace(/^\s*&gt;\s?/, "")));
+      i--;
+      out.push(`<blockquote>${quote.join("<br>")}</blockquote>`);
+      continue;
+    }
+    if (!line.trim()) flush();
+    else para.push(line);
+  }
+  flush();
+  return out.join("");
 }
 
 function normalizePathKey(p) {
@@ -512,6 +484,7 @@ function syncReasoningUI(meta) {
   } else {
     if (thinkBtn) thinkBtn.classList.add("hidden");
   }
+  syncSideComposer();
 }
 
 const MODE_ICONS_SVG = {
@@ -537,7 +510,15 @@ function updateModeUI() {
   });
 }
 
-async function saveActiveModelSettings(providerId, modelId) {
+let modelSave = Promise.resolve();
+
+// One at a time, so quick clicks are saved in the order they were made.
+function saveActiveModelSettings(providerId, modelId) {
+  modelSave = modelSave.then(() => postActiveModel(providerId, modelId));
+  return modelSave;
+}
+
+async function postActiveModel(providerId, modelId) {
   try {
     const resp = await fetch("/api/settings/model", {
       method: "POST",
@@ -560,10 +541,15 @@ async function saveActiveModelSettings(providerId, modelId) {
   }
 }
 
-const editor = new CustomCodeEditor({
+const editor = new FileViewer({
   onToast: toast,
-  onOpenSplitDiff: () => openSecondaryPanel("review"),
-  onRequestRefreshTree: () => refreshTree(),
+  onShowChanges: (path) => {
+    state.reviewSelectedPath = path;
+    openSecondaryPanel("review");
+  },
+  renderMarkdown: formatMd,
+  fileIcon: getFileIconHtml,
+  sessionFiles: () => sessionFileList().map((f) => f.path),
 });
 
 const mindMap = new CustomMindMap({
@@ -575,10 +561,11 @@ const mindMap = new CustomMindMap({
 });
 
 function closeAllComposerPopovers() {
-  ["popover-workdir", "popover-branch", "popover-tasks", "popover-model", "popover-thinking", "popover-permissions"].forEach((id) => {
+  ctxPinned = false;
+  ["popover-add", "popover-context", "popover-workdir", "popover-branch", "popover-tasks", "popover-model", "popover-thinking", "popover-permissions", "popover-side-model", "popover-side-thinking"].forEach((id) => {
     document.getElementById(id)?.classList.add("hidden");
   });
-  document.getElementById("model-hover-submenu")?.classList.add("hidden");
+  document.querySelectorAll(".hover-flyout-submenu").forEach((el) => el.classList.add("hidden"));
   document.getElementById("composer-dock")?.classList.remove("ctx-pop-open");
 }
 
@@ -601,20 +588,63 @@ function getActiveTabObj() {
   return state.openTabs.find((t) => t.tabId === state.activeTabId) || state.openTabs[0];
 }
 
+/* One reply runs at a time and it keeps its own chat: `state.running` is
+   { tabId, sessionId, card, todos, changes, away }. While another chat is
+   shown, `away` holds the messages of the running one. */
+function isRunningTab(tab) {
+  return Boolean(state.isGenerating && state.running && tab && tab.tabId === state.running.tabId);
+}
+
+function putRunningAway() {
+  const run = state.running;
+  if (!state.isGenerating || !run?.card || run.away) return;
+  const take = (id) => {
+    const part = document.createDocumentFragment();
+    part.append(...document.getElementById(id).childNodes);
+    return part;
+  };
+  run.away = { messages: take("chat-messages"), dots: take("timeline-dots"), files: new Map(state.sessionChanges) };
+}
+
+function showRunning() {
+  const run = state.running;
+  loadSeq += 1; // whatever was still loading is no longer wanted
+  state.activeSessionId = run.sessionId;
+  if (run.away) {
+    const { messages, dots, files } = run.away;
+    run.away = null;
+    document.getElementById("chat-messages").replaceChildren(messages);
+    document.getElementById("timeline-dots").replaceChildren(dots);
+    document.getElementById("timeline-rail").classList.toggle("has-items", document.querySelectorAll("#timeline-dots .tl-dot").length > 1);
+    hideTimelineTooltip();
+    document.getElementById("hero-welcome").classList.add("hidden-hero");
+    state.sessionChanges = files;
+    renderComposerTodoBar(run.todos);
+    renderComposerChangesBar(run.changes);
+    if (!run.changes.length) state.turnChanges = [];
+    renderSessionCards();
+    stickToBottom(true);
+  }
+  scheduleContextRefresh();
+  renderTopbarTabs();
+  renderWorkspacesSidebar();
+}
+
 function renderTopbarTabs() {
+  renderPromptQueue();
   const host = document.getElementById("topbar-chat-tabs");
   if (!host) return;
   host.innerHTML = "";
   state.openTabs.forEach((tab) => {
     const isAct = tab.tabId === state.activeTabId;
-    const isStreaming = Boolean(state.isGenerating && (isAct || (state.activeSessionId && tab.sessionId === state.activeSessionId)));
+    const isStreaming = isRunningTab(tab);
     const btn = document.createElement("div");
     btn.className = `chat-tab${isAct ? " active" : ""}${isStreaming ? " is-streaming" : ""}`;
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-selected", isAct ? "true" : "false");
     btn.title = tab.title || "New Chat";
     btn.innerHTML = `
-      <span class="chat-tab-dot"></span>
+      ${isStreaming ? workingMark() : ""}
       <span class="chat-tab-title">${escapeHtml(tab.title || "New Chat")}</span>
       <button class="chat-tab-close" title="Close tab">&times;</button>
     `;
@@ -633,35 +663,36 @@ function renderTopbarTabs() {
   });
 }
 
+let opening = Promise.resolve(); // the conversation being opened, with its project
+
 async function activateChatTab(tabId) {
   closeModelsView();
   const tab = state.openTabs.find((t) => t.tabId === tabId);
   if (!tab) return;
   state.activeTabId = tab.tabId;
+  if (isRunningTab(tab)) return showRunning();
   if (tab.sessionId) {
-    await loadSession(tab.sessionId);
-  } else {
-    state.activeSessionId = null;
-    const msgs = document.getElementById("chat-messages");
-    if (msgs) msgs.innerHTML = "";
-    const tl = document.getElementById("timeline-rail");
-    if (tl) tl.innerHTML = "";
-    document.getElementById("hero-welcome")?.classList.remove("hidden-hero");
-    renderWorkspacesSidebar();
     renderTopbarTabs();
-    if (!mobileUI.isMobile) document.getElementById("composer-input")?.focus();
+    const saved = state.sessions.find((s) => s.id === tab.sessionId);
+    // A tab may belong to another project; its messages must go there.
+    if (saved && !state.isGenerating) return openOrActivateSessionTab(saved);
+    await (opening = loadSession(tab.sessionId));
+  } else {
+    startNewConversation(false);
   }
 }
 
 async function openOrActivateSessionTab(sessionObj) {
   closeModelsView();
-  if (sessionObj.directory && normalizePathKey(sessionObj.directory) !== normalizePathKey(state.workdir)) {
-    await switchWorkspacePath(sessionObj.directory, false);
-  }
+  // The conversation doesn't wait for its project: both load at the same time.
+  const project = sessionObj.directory && normalizePathKey(sessionObj.directory) !== normalizePathKey(switchingTo || state.workdir)
+    ? switchWorkspacePath(sessionObj.directory, false)
+    : null;
   const existing = state.openTabs.find((t) => t.sessionId === sessionObj.id);
   if (existing) {
     state.activeTabId = existing.tabId;
-    await loadSession(sessionObj.id);
+    renderTopbarTabs();
+    await (opening = Promise.all([loadSession(sessionObj.id), project]));
     return;
   }
 
@@ -676,7 +707,8 @@ async function openOrActivateSessionTab(sessionObj) {
     state.openTabs.push({ tabId: newId, sessionId: sessionObj.id, title: sessionObj.title || "Conversation" });
     state.activeTabId = newId;
   }
-  await loadSession(sessionObj.id);
+  renderTopbarTabs();
+  await (opening = Promise.all([loadSession(sessionObj.id), project]));
 }
 
 function closeChatTab(tabId) {
@@ -708,7 +740,9 @@ function startNewConversation(forceNewTab = true) {
     state.openTabs.push(fresh);
     state.activeTabId = fresh.tabId;
   }
+  putRunningAway();
   state.activeSessionId = null;
+  loadSeq += 1; // a conversation still loading must not land in the new chat
   const msgs = document.getElementById("chat-messages");
   if (msgs) msgs.innerHTML = "";
   const tlDots = document.getElementById("timeline-dots");
@@ -718,9 +752,10 @@ function startNewConversation(forceNewTab = true) {
 if (typeof renderComposerTodoBar === "function") renderComposerTodoBar([]);
   state.turnChanges = [];
   if (typeof hideComposerChangesBar === "function") hideComposerChangesBar();
+  scheduleContextRefresh();
   if (typeof clearSessionChanges === "function") clearSessionChanges();
   document.getElementById("hero-welcome")?.classList.remove("hidden-hero");
-  rotateHeroTitle();
+  updateHeroTitle();
   renderTopbarTabs();
   renderWorkspacesSidebar();
   if (!mobileUI.isMobile) document.getElementById("composer-input")?.focus();
@@ -728,9 +763,13 @@ if (typeof renderComposerTodoBar === "function") renderComposerTodoBar([]);
 
 /* ================= BOOTSTRAP & CONTEXT ================= */
 
+let bootstrapSeq = 0;
+
 async function refreshBootstrap() {
+  const seq = ++bootstrapSeq;
   const resp = await fetch("/api/bootstrap");
   const data = await resp.json();
+  if (seq !== bootstrapSeq) return; // a newer one, maybe for another project, is on its way
   state.bootstrap = data;
   try {
     if (localStorage.getItem("cmdai_scratch_no_project") === "1") {
@@ -741,7 +780,10 @@ async function refreshBootstrap() {
     }
   } catch {}
   state.workdir = data.workdir || "";
+  // A new chat is saved only later; while it works it stays on the list.
+  const working = state.isGenerating && (state.sessions || []).find((x) => x.id === state.running?.sessionId);
   state.sessions = data.sessions || [];
+  if (working && !state.sessions.some((x) => x.id === working.id)) state.sessions.unshift(working);
   state.workspaces = data.workspaces || [];
   state.activeProvider = data.models_state?.active_provider || state.activeProvider;
   state.activeModel = data.models_state?.active_model || state.activeModel;
@@ -782,7 +824,6 @@ async function refreshBootstrap() {
   const meta = await ensureModelMeta(state.activeProvider, state.activeModel);
   syncReasoningUI(meta);
   renderWorkspacesSidebar();
-  renderSettingsProjectsNav();
   renderOrbitPanels();
   applyGeneralSettingsToModal(data.general_settings || {});
 }
@@ -803,6 +844,7 @@ function updateHeaderContext() {
   const hasGit = Boolean(gitInfo && gitInfo.is_repo);
   const lbl = document.getElementById("ctx-workdir-label");
   if (lbl) lbl.textContent = wsName;
+  updateHeroTitle();
   const branchWrap = document.getElementById("ctx-branch-wrap");
   if (branchWrap) branchWrap.classList.toggle("hidden", !hasGit);
   const br = document.getElementById("ctx-branch-label");
@@ -813,6 +855,8 @@ function updateModelLabels() {
   const meta = findModelMeta(state.activeProvider, state.activeModel);
   const el = document.getElementById("composer-model-name");
   if (el) el.textContent = meta?.name || state.activeModel || "Select model";
+  scheduleContextRefresh();
+  syncSideComposer();
 }
 
 function renderWorkspacesSidebar() {
@@ -838,6 +882,7 @@ function renderWorkspacesSidebar() {
     grouped.set(activeKey, { info: { name: fallbackName, path: state.workdir, active: true }, sessions: [] });
   }
 
+  const hidden = new Set((state.bootstrap?.hidden_workspaces || []).map(normalizePathKey));
   const scratchSessions = [];
   (state.sessions || []).forEach((s) => {
     const rawD = String(s.directory || "").replace(/\\/g, "/").toLowerCase();
@@ -852,6 +897,7 @@ function renderWorkspacesSidebar() {
       return;
     }
     if (!grouped.has(k)) {
+      if (hidden.has(k)) return; // taken off the list
       const folderName = String(s.dir_name || rawDir.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "Workspace");
       grouped.set(k, { info: { name: folderName, path: rawDir.replace(/\\/g, "/"), active: k === activeKey }, sessions: [] });
     }
@@ -888,7 +934,7 @@ function renderWorkspacesSidebar() {
       e.stopPropagation();
       state.expandedWorkspaces.add("__scratch__");
       startScratchWithoutProject();
-      renderSessions();
+      renderWorkspacesSidebar();
     });
     sGroupEl.appendChild(sHeaderRow);
     if (scratchSessions.length) {
@@ -966,12 +1012,13 @@ function renderWorkspacesSidebar() {
 
 function createSessionRowEl(s, showWsSub = false) {
   const isPinned = state.pinnedSessionIds.has(s.id);
-  const isStreaming = Boolean(state.isGenerating && state.activeSessionId === s.id);
+  const isStreaming = Boolean(state.isGenerating && state.running?.sessionId === s.id);
   const row = document.createElement("div");
+  row.dataset.sessionId = s.id;
   row.className = `session-item${state.activeSessionId === s.id ? " active" : ""}${isStreaming ? " is-streaming" : ""}`;
   row.innerHTML = `
     <div class="session-main">
-      <div class="session-title" style="display:flex;align-items:center;gap:6px;"><span class="s-status-dot"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.title)}</span></div>
+      <div class="session-title" style="display:flex;align-items:center;gap:6px;">${isStreaming ? workingMark() : ""}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.title)}</span></div>
       ${showWsSub && s.dir_name ? `<div class="session-sub">${escapeHtml(s.dir_name)}</div>` : ""}
     </div>
     <div class="session-right">
@@ -1034,12 +1081,38 @@ function formatShortTimestamp(raw) {
   return s;
 }
 
+let loadSeq = 0;
+let restoring = false; // drawing a saved conversation: scroll once, at the end
+
 async function loadSession(sessionId) {
   closeModelsView();
+  if (state.isGenerating && state.running?.sessionId === sessionId) {
+    state.activeTabId = state.running.tabId;
+    return showRunning();
+  }
+  putRunningAway();
+  const seq = ++loadSeq;
+  state.activeSessionId = sessionId;
+  const rows = document.querySelectorAll(".session-item");
+  rows.forEach((r) => r.classList.toggle("active", r.dataset.sessionId === sessionId));
   const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  if (seq !== loadSeq) return; // another conversation was picked meanwhile
   if (!resp.ok) return toast("Could not load conversation");
   const data = await resp.json();
-  state.activeSessionId = sessionId;
+  if (seq !== loadSeq) return;
+  restoring = true;
+  try {
+    drawSession(data);
+  } finally {
+    restoring = false;
+  }
+  stickToBottom(true);
+  scheduleContextRefresh();
+  renderTopbarTabs();
+  renderWorkspacesSidebar();
+}
+
+function drawSession(data) {
   const msgsHost = document.getElementById("chat-messages");
   msgsHost.innerHTML = "";
   const tlDots = document.getElementById("timeline-dots");
@@ -1047,6 +1120,8 @@ async function loadSession(sessionId) {
   document.getElementById("timeline-rail")?.classList.remove("has-items");
   hideTimelineTooltip();
   renderComposerTodoBar(Array.isArray(data.todo_list) ? data.todo_list : []);
+  state.turnChanges = [];
+  hideComposerChangesBar();
   clearSessionChanges();
   document.getElementById("hero-welcome")?.classList.add("hidden-hero");
 
@@ -1088,7 +1163,11 @@ async function loadSession(sessionId) {
           ok,
           summary: ev.summary || firstLine || (ok ? "Completed" : "Failed"),
           preview: rawOut,
+          result: resObj,
         });
+        if (ok && /^(screenshot|shots)$/.test(tName)) {
+          (Array.isArray(resObj.captures) ? resObj.captures : [{ path: resObj.path, label: tArgs }]).forEach((shot) => c.addShotCapture({ path: shot.path, label: shot.label || shot.target }));
+        }
       } else if (ev.kind === "assistant") {
         const txt = cleanMessageContent(String(ev.text || ev.content || ""));
         if (txt) ensureCard().setDone(txt);
@@ -1110,32 +1189,57 @@ async function loadSession(sessionId) {
       }
     }
   }
-  renderTopbarTabs();
-  renderWorkspacesSidebar();
 }
 
+// Resolves when the newest project switch is complete, models and settings included.
+let projectReady = Promise.resolve();
+
+let switchSeq = 0;
+let switchingTo = ""; // the project a running switch goes to
+let lastSwitch = Promise.resolve(); // one at a time, so the server ends on the newest pick
+
 async function switchWorkspacePath(targetPath, createIfMissing = false) {
+  const seq = ++switchSeq;
+  switchingTo = targetPath;
+  const before = lastSwitch;
+  let release;
+  lastSwitch = new Promise((done) => (release = done));
+  await before;
+  if (seq !== switchSeq) {
+    release();
+    return true; // another project was picked meanwhile
+  }
   const resp = await fetch("/api/workspace/switch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ workdir: targetPath, create_if_missing: createIfMissing }),
-  });
+  }).catch((err) => {
+    if (seq === switchSeq) switchingTo = "";
+    throw err;
+  }).finally(release);
   if (!resp.ok) {
+    if (seq === switchSeq) switchingTo = "";
     const err = await resp.json().catch(() => ({}));
     toast(err.detail || "Failed to switch project");
     return false;
   }
+  state.scratchNoProject = false;
+  localStorage.removeItem("cmdai_scratch_no_project");
   const key = normalizePathKey(targetPath);
   if (key) state.expandedWorkspaces.add(key);
-  // Reset open editor tabs from previous workspace so stale paths never 404
-  if (editor && Array.isArray(editor.tabs)) {
-    editor.tabs = [];
-    editor.activePath = null;
-    editor.renderTabs?.();
-  }
-  await refreshBootstrap();
-  await refreshTree();
-  toast(`Project: ${targetPath.split(/[\\/]/).filter(Boolean).pop() || targetPath}`);
+  const next = await resp.json();
+  if (seq !== switchSeq) return true; // another project was picked meanwhile
+  state.workdir = next.workdir;
+  switchingTo = "";
+  state.workspaces = next.workspaces;
+  if (state.bootstrap) state.bootstrap.git = next.git;
+  updateHeaderContext();
+  renderWorkspacesSidebar();
+  editor.showList();
+  // The rest (models, settings, checkpoints) can follow; sending waits for it.
+  projectReady = refreshBootstrap().catch(() => {});
+  refreshTree();
+  loadCustomCommands();
   return true;
 }
 
@@ -1177,7 +1281,8 @@ function isImageAttachmentFile(file) {
   return /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
 }
 
-function addImageAttachmentFromFile(file) {
+function addImageAttachmentFromFile(file, target = null) {
+  const list = target || state.attachedImages;
   if (!isImageAttachmentFile(file)) return Promise.resolve(false);
   if ((file.size || 0) > 12 * 1024 * 1024) {
     toast("Image exceeds 12 MB limit");
@@ -1191,9 +1296,9 @@ function addImageAttachmentFromFile(file) {
         resolve(false);
         return;
       }
-      const cleanName = String(file.name || "").trim() || `pasted-${state.attachedImages.length + 1}.png`;
+      const cleanName = String(file.name || "").trim() || `pasted-${list.length + 1}.png`;
       const finishAttach = (finalUrl, width = 0, height = 0) => {
-        state.attachedImages.push({
+        list.push({
           id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           name: cleanName,
           dataUrl: finalUrl,
@@ -1201,9 +1306,11 @@ function addImageAttachmentFromFile(file) {
           height,
           size: file.size || 0,
         });
-        renderPinnedChips();
-        syncChatBottomPadding();
-        toast(`Attached image: ${cleanName}`);
+        if (target) renderSideChips();
+        else {
+          renderPinnedChips();
+          syncChatBottomPadding();
+        }
         resolve(true);
       };
 
@@ -1257,27 +1364,33 @@ function renderPinnedChips() {
     host.appendChild(chip);
   });
   (state.attachedImages || []).forEach((imgObj) => {
-    const chip = document.createElement("span");
-    chip.className = "pinned-chip image-chip";
-    chip.title = imgObj.name || "Attached image";
-    const dims = imgObj.width && imgObj.height ? `${imgObj.width}×${imgObj.height}` : "";
-    chip.innerHTML = `
-      <img class="pinned-chip-thumb" src="${escapeHtml(imgObj.dataUrl)}" alt="${escapeHtml(imgObj.name || "image")}" />
-      <span class="pinned-chip-name">${escapeHtml(imgObj.name || "image.png")}</span>
-      ${dims ? `<span class="pinned-chip-meta">${escapeHtml(dims)}</span>` : ""}
-      <button type="button" title="Remove">&times;</button>
-    `;
-    chip.querySelector(".pinned-chip-thumb")?.addEventListener("click", () => {
-      openImageLightbox(imgObj.dataUrl, imgObj.name || "Attached image");
-    });
-    chip.querySelector("button")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.attachedImages = (state.attachedImages || []).filter((x) => x.id !== imgObj.id);
-      renderPinnedChips();
-      syncChatBottomPadding();
-    });
-    host.appendChild(chip);
+    host.appendChild(
+      buildImageChip(imgObj, () => {
+        state.attachedImages = (state.attachedImages || []).filter((x) => x.id !== imgObj.id);
+        renderPinnedChips();
+        syncChatBottomPadding();
+      })
+    );
   });
+}
+
+function buildImageChip(imgObj, onRemove) {
+  const chip = document.createElement("span");
+  chip.className = "pinned-chip image-chip";
+  chip.title = imgObj.name || "Attached image";
+  const dims = imgObj.width && imgObj.height ? `${imgObj.width}×${imgObj.height}` : "";
+  chip.innerHTML = `
+    <img class="pinned-chip-thumb" src="${escapeHtml(imgObj.dataUrl)}" alt="${escapeHtml(imgObj.name || "image")}" />
+    <span class="pinned-chip-name">${escapeHtml(imgObj.name || "image.png")}</span>
+    ${dims ? `<span class="pinned-chip-meta">${escapeHtml(dims)}</span>` : ""}
+    <button type="button" title="Remove">&times;</button>
+  `;
+  chip.querySelector(".pinned-chip-thumb").addEventListener("click", () => openImageLightbox(imgObj.dataUrl, imgObj.name || "Attached image"));
+  chip.querySelector("button").addEventListener("click", (e) => {
+    e.stopPropagation();
+    onRemove();
+  });
+  return chip;
 }
 
 function togglePinnedFile(path, forcePin = null) {
@@ -1295,7 +1408,7 @@ async function loadCheckpointsOverlay() {
   const countEl = document.getElementById("orbit-cp-count");
   const listEl = document.getElementById("orbit-checkpoints-list");
   if (!listEl) return;
-  listEl.innerHTML = `<div class="orbit-card" style="color:var(--text-muted);">Loading checkpoints...</div>`;
+  listEl.innerHTML = `<div class="mx-empty">Loading checkpoints...</div>`;
   try {
     const resp = await fetch("/api/checkpoints/list");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1303,7 +1416,7 @@ async function loadCheckpointsOverlay() {
     const cps = data.checkpoints || [];
     if (countEl) countEl.textContent = String(cps.length);
     if (!cps.length) {
-      listEl.innerHTML = `<div class="orbit-card" style="color:var(--text-muted);">No workspace checkpoints saved yet. Enter a description above and click "+ Create Checkpoint".</div>`;
+      listEl.innerHTML = `<div class="mx-empty">No checkpoints yet. Create one before a risky change.</div>`;
       return;
     }
     listEl.innerHTML = "";
@@ -1317,14 +1430,13 @@ async function loadCheckpointsOverlay() {
       row.innerHTML = `
         <div class="cp-meta">
           <div class="cp-title">${escapeHtml(c.prompt || c.id)}</div>
-          <div class="cp-sub">${escapeHtml(c.id)} · ${escapeHtml(c.timestamp || "")}${statsStr ? " · " + escapeHtml(statsStr) : ""}</div>
+          <div class="cp-sub">${escapeHtml([c.timestamp, `${fc} file${fc === 1 ? "" : "s"}`, statsStr].filter(Boolean).join(" · "))}</div>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-          <span class="cap-tag">${c.is_active ? "ACTIVE" : `${fc} files`}</span>
-          <button class="ed-action-btn compact btn-cp-restore" type="button">Restore Snapshot</button>
-        </div>
+        ${c.is_active ? `<span class="mx-inuse">Current</span>` : ""}
+        <button class="ed-action-btn compact btn-cp-restore" type="button">Restore</button>
       `;
       row.querySelector(".btn-cp-restore")?.addEventListener("click", async () => {
+        if (!window.confirm(`Restore files to "${c.prompt || c.id}"? Changes made since then are overwritten.`)) return;
         const res = await fetch("/api/checkpoints/restore", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1410,91 +1522,139 @@ async function loadCliSyncOverlay() {
   }
 }
 
+/* Unified diff of one file, with the line number each row has in the new (or, for removals, old) file. */
 function formatDiffHtml(diffText) {
-  if (!diffText || !diffText.trim()) {
-    return escapeHtml("Clean working tree (no unstaged or staged diff).");
-  }
-  return diffText
-    .split("\n")
-    .map((line) => {
-      const esc = escapeHtml(line);
-      if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-line-add">${esc}</span>`;
-      if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-line-del">${esc}</span>`;
-      if (line.startsWith("@@") || line.startsWith("diff --git")) return `<span class="diff-line-hunk">${esc}</span>`;
-      return esc;
-    })
-    .join("\n");
+  let oldNo = 0;
+  let newNo = 0;
+  let started = false;
+  const rows = [];
+  const row = (cls, no, text) => rows.push(`<div class="dl ${cls}"><span>${no}</span><span>${escapeHtml(text)}</span></div>`);
+  String(diffText || "").replace(/\n$/, "").split("\n").forEach((line) => {
+    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+    if (hunk) {
+      oldNo = Number(hunk[1]);
+      newNo = Number(hunk[2]);
+      if (started || hunk[3].trim()) row("gap", "⋯", hunk[3].trim());
+      started = true;
+    } else if (line.startsWith("diff --git")) started = false;
+    else if (!started) return;
+    else if (line.startsWith("+")) row("add", newNo++, line.slice(1));
+    else if (line.startsWith("-")) row("del", oldNo++, line.slice(1));
+    else if (line.startsWith(" ") || line === "") {
+      row("", newNo++, line.slice(1));
+      oldNo++;
+    }
+  });
+  return rows.length ? rows.join("") : `<div class="mx-empty">No text changes to show. The file may be new and not staged yet, or binary.</div>`;
 }
 
 function clearSessionChanges() {
   if (state.sessionChanges instanceof Map) state.sessionChanges.clear();
   else state.sessionChanges = new Map();
+  renderSessionCards();
+}
+
+function renderReviewFile(host, file, open) {
+  const slash = file.path.lastIndexOf("/");
+  const el = document.createElement("div");
+  el.className = "review-file";
+  const stat = file.added !== undefined
+    ? `<b>+${file.added || 0}</b><s>-${file.removed || 0}</s>`
+    : escapeHtml({ mod: "Modified", add: "Added", new: "New", del: "Deleted", ren: "Renamed" }[file.status] || file.status || "");
+  el.innerHTML = `
+    <div class="review-file-head">
+      <button type="button" class="review-file-toggle" aria-expanded="false" title="${escapeHtml(file.path)}">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6l-6 6"/></svg>
+        <span class="review-file-name">${escapeHtml(file.path.slice(slash + 1))} <i>${escapeHtml(slash > 0 ? file.path.slice(0, slash) : "")}</i></span>
+        <span class="review-file-stat">${stat}</span>
+      </button>
+      <span class="review-file-actions">
+        <button type="button" class="ed-action-btn compact" data-act="edit">Open</button>
+        ${file.git ? `<button type="button" class="ed-action-btn compact" data-act="stage">Stage</button><button type="button" class="ed-action-btn compact danger-soft" data-act="discard">Discard</button>` : ""}
+      </span>
+    </div>`;
+  const toggle = async (show) => {
+    el.classList.toggle("open", show);
+    el.querySelector(".review-file-toggle").setAttribute("aria-expanded", String(show));
+    el.querySelector(".review-file-diff")?.remove();
+    if (!show) return;
+    state.reviewSelectedPath = file.path;
+    const body = document.createElement("div");
+    body.className = "review-file-diff";
+    body.innerHTML = `<div class="mx-empty">Loading...</div>`;
+    el.appendChild(body);
+    let diff = file.unified || "";
+    if (!diff && file.git) {
+      try {
+        const r = await fetch(`/api/git/diff?file_path=${encodeURIComponent(file.path)}`);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        diff = (await r.json()).diff || "";
+      } catch (err) {
+        body.innerHTML = `<div class="mx-empty">Couldn't load the diff: ${escapeHtml(err.message)}</div>`;
+        return;
+      }
+    }
+    body.innerHTML = formatDiffHtml(diff);
+  };
+  el.querySelector(".review-file-toggle").addEventListener("click", () => toggle(!el.classList.contains("open")));
+  el.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => reviewFileAction(b.dataset.act, file.path)));
+  host.appendChild(el);
+  if (open) toggle(true);
+}
+
+async function reviewFileAction(act, path) {
+  if (act === "edit") {
+    await openSecondaryPanel("files");
+    await editor.openFile(path);
+    return;
+  }
+  if (act === "discard" && !window.confirm(`Discard all uncommitted changes in "${path}"?`)) return;
+  try {
+    const resp = await fetch(`/api/git/${act}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_path: path }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return toast(data.detail || `Couldn't ${act} the file`);
+    toast(act === "stage" ? (path ? `Staged ${path}` : "Staged all changes") : `Discarded changes in ${path}`);
+    await loadReviewSubApp(act === "stage" ? path : "");
+    if (act === "discard") await refreshTree();
+  } catch (err) {
+    toast(`Couldn't ${act}: ${err.message}`);
+  }
 }
 
 async function loadReviewSubApp(selectedPath = "") {
   const metaEl = document.getElementById("review-git-meta");
-  const filesHost = document.getElementById("review-files-list");
-  const diffOut = document.getElementById("review-diff-output");
-  if (!filesHost || !diffOut) return;
-  const sessionList = state.sessionChanges instanceof Map ? Array.from(state.sessionChanges.values()) : [];
-  const renderSessionFallback = (reasonMsg) => {
-    if (!sessionList.length) {
-      if (metaEl) metaEl.textContent = reasonMsg;
-      filesHost.innerHTML = `<div style="padding:8px;font-size:12px;color:var(--text-muted);">Use the branch switcher above the chat composer to run git init.</div>`;
-      diffOut.textContent = "This workspace does not have a .git repository yet.";
-      state.reviewSelectedPath = "";
-      return;
-    }
-    const active = sessionList.find((c) => c.path === selectedPath) || sessionList[0];
-    state.reviewSelectedPath = active.path;
-    if (metaEl) metaEl.textContent = `Session Changes · ${sessionList.length} file${sessionList.length === 1 ? "" : "s"} modified`;
-    filesHost.innerHTML = "";
-    sessionList.forEach((ch) => {
-      const btn = document.createElement("button");
-      btn.className = `review-file-btn${active.path === ch.path ? " active" : ""}`;
-      btn.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(ch.path)}</span><span class="cap-tag">+${ch.added || 0} -${ch.removed || 0}</span>`;
-      btn.addEventListener("click", () => {
-        state.reviewSelectedPath = ch.path;
-        loadReviewSubApp(ch.path);
-      });
-      filesHost.appendChild(btn);
-    });
-    diffOut.innerHTML = formatDiffHtml(active.unified || `--- a/${active.path}\n+++ b/${active.path}\n(Modified in session: +${active.added || 0} / -${active.removed || 0})`);
-  };
+  const host = document.getElementById("review-files-list");
+  if (!host) return;
+  const session = state.sessionChanges instanceof Map ? Array.from(state.sessionChanges.values()) : [];
+  let files = [];
+  let meta = "";
+  let empty = "No changes.";
   try {
-    const qs = selectedPath ? `?file_path=${encodeURIComponent(selectedPath)}` : "";
-    const resp = await fetch(`/api/git/diff${qs}`);
+    const resp = await fetch(`/api/git/diff${selectedPath ? `?file_path=${encodeURIComponent(selectedPath)}` : ""}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    if (!data.is_repo) {
-      renderSessionFallback("No Git repository initialized in this workspace");
-      return;
-    }
-    const changed = data.changed || [];
-    if (!changed.length && sessionList.length) {
-      renderSessionFallback(`${data.branch || "main"} · Session Changes`);
-      return;
-    }
-    if (metaEl) metaEl.textContent = `${data.branch || "main"} · ${data.commit || "HEAD"} · ${changed.length} changed`;
-    filesHost.innerHTML = "";
-    if (!changed.length) {
-      filesHost.innerHTML = `<div style="padding:8px;font-size:12px;color:var(--text-muted);">Working tree clean</div>`;
+    if (data.is_repo) {
+      files = (data.changed || []).map((c) => ({ ...c, git: true }));
+      meta = `${data.branch || "main"} · ${files.length} file${files.length === 1 ? "" : "s"}`;
     } else {
-      changed.forEach((ch) => {
-        const btn = document.createElement("button");
-        btn.className = `review-file-btn${selectedPath === ch.path ? " active" : ""}`;
-        btn.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(ch.path)}</span><span class="cap-tag">${escapeHtml(ch.status)}</span>`;
-        btn.addEventListener("click", () => {
-          state.reviewSelectedPath = ch.path;
-          loadReviewSubApp(ch.path);
-        });
-        filesHost.appendChild(btn);
-      });
+      meta = "Not a git repository";
+      empty = "This project has no git repository. Create one from the branch menu above the message box.";
     }
-    diffOut.innerHTML = formatDiffHtml(data.diff || "");
   } catch (err) {
-    renderSessionFallback(`Error: ${err.message}`);
+    empty = `Couldn't load changes: ${err.message}`;
   }
+  if (!files.length && session.length) {
+    files = session;
+    meta = `This session · ${files.length} file${files.length === 1 ? "" : "s"}`;
+  }
+  if (metaEl) metaEl.textContent = meta;
+  host.innerHTML = files.length ? "" : `<div class="mx-empty">${escapeHtml(empty)}</div>`;
+  const openPath = files.some((f) => f.path === selectedPath) ? selectedPath : files[0]?.path;
+  files.forEach((f) => renderReviewFile(host, f, f.path === openPath));
 }
 
 const ptyTerm = {
@@ -1510,13 +1670,14 @@ const ptyTerm = {
   resizeTimer: null,
 
   getTheme() {
+    const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg-stage").trim();
     const isDark = document.documentElement.getAttribute("data-theme") === "dark";
     if (isDark) {
       return {
-        background: "#0d0e11",
+        background: bg,
         foreground: "#e4e4e7",
         cursor: "#e4e4e7",
-        cursorAccent: "#0d0e11",
+        cursorAccent: bg,
         selectionBackground: "rgba(96, 165, 250, 0.28)",
         black: "#18181b",
         red: "#f87171",
@@ -1537,10 +1698,10 @@ const ptyTerm = {
       };
     }
     return {
-      background: "#f3f3f3",
+      background: bg,
       foreground: "#1e1e1e",
       cursor: "#18181b",
-      cursorAccent: "#f3f3f3",
+      cursorAccent: bg,
       selectionBackground: "rgba(37, 99, 235, 0.20)",
       black: "#18181b",
       red: "#c50f1f",
@@ -1568,9 +1729,8 @@ const ptyTerm = {
     pill.classList.remove("connected", "exited");
     if (st && st.running) {
       pill.classList.add("connected");
-      const sh = st.shell || "shell";
-      const bk = st.backend ? ` · ${st.backend}` : "";
-      txt.textContent = `${sh}${bk}`;
+      const sh = String(st.shell || "shell").split(/[\\/]/).pop().replace(/\.exe$/i, "");
+      txt.textContent = { powershell: "PowerShell", pwsh: "PowerShell", cmd: "Command Prompt" }[sh.toLowerCase()] || sh;
     } else if (st && st.running === false) {
       pill.classList.add("exited");
       txt.textContent = "Exited";
@@ -1919,13 +2079,6 @@ const mobileUI = {
         closeSettingsDrawer();
       }
     });
-    // Auto-collapse mobile Editor file tree after picking a file so code gets 100% width
-    document.getElementById("editor-tree-list")?.addEventListener("click", (e) => {
-      if (!this.isMobile) return;
-      if (e.target.closest(".tree-file, .outline-item, [data-path]")) {
-        document.getElementById("editor-tree-pane")?.classList.add("collapsed");
-      }
-    });
     document.getElementById("btn-close-settings")?.addEventListener("click", closeSettingsDrawer);
     document.getElementById("btn-settings-cancel")?.addEventListener("click", closeSettingsDrawer);
     // Auto-close drawer on mobile when picking a session, new chat, models, or settings
@@ -1933,7 +2086,7 @@ const mobileUI = {
       if (!this.isMobile || !this.drawerOpen) return;
       if (
         e.target.closest(
-          ".sb-session-item, .sb-new-conv-btn, #btn-nav-models, #btn-sidebar-settings, #btn-toggle-sidebar"
+          ".sb-session-item, .sb-new-conv-btn, #btn-nav-models, #btn-nav-projects, #btn-sidebar-settings, #btn-toggle-sidebar"
         )
       ) {
         this.closeDrawer();
@@ -1979,6 +2132,8 @@ const mobileUI = {
     let sx = 0;
     let sy = 0;
     let tracking = false;
+    const panel = document.getElementById("overview-popover");
+    const panelOpen = () => !panel.classList.contains("hidden");
     document.addEventListener(
       "touchstart",
       (e) => {
@@ -1986,7 +2141,7 @@ const mobileUI = {
         const t = e.touches[0];
         sx = t.clientX;
         sy = t.clientY;
-        tracking = sx < 26 || this.drawerOpen;
+        tracking = sx < 26 || sx > window.innerWidth - 40 || this.drawerOpen || panelOpen();
       },
       { passive: true }
     );
@@ -1999,7 +2154,10 @@ const mobileUI = {
         const dx = t.clientX - sx;
         const dy = Math.abs(t.clientY - sy);
         if (dy > 70) return;
-        if (!this.drawerOpen && sx < 26 && dx > 55) this.openDrawer();
+        if (panelOpen()) {
+          if (dx > 55) closeOverview();
+        } else if (!this.drawerOpen && sx > window.innerWidth - 40 && dx < -55) panel.classList.remove("hidden");
+        else if (!this.drawerOpen && sx < 26 && dx > 55) this.openDrawer();
         else if (this.drawerOpen && dx < -55) this.closeDrawer();
       },
       { passive: true }
@@ -2016,19 +2174,23 @@ async function runSubappTerminalCommand(cmdRaw) {
 
 const SUBAPP_VIEW_MAP = {
   files: { id: "view-editor", label: "Files" },
-  review: { id: "view-review", label: "Review" },
+  review: { id: "view-review", label: "Changes" },
   map: { id: "view-map", label: "Mind Map" },
   terminal: { id: "view-terminal", label: "Terminal" },
   checkpoints: { id: "view-checkpoints", label: "Checkpoints" },
   tasks: { id: "view-tasks", label: "Tasks" },
   subagent: { id: "view-subagent", label: "Subagent" },
   browser: { id: "view-browser", label: "Browser" },
+  side: { id: "view-side", label: "Side chat" },
 };
 
 function renderOpenSubappTabs() {
   const host = document.getElementById("open-subapp-tabs");
   if (!host) return;
   host.innerHTML = "";
+  document.querySelectorAll(".ov-item[data-ov-action]").forEach((b) => b.classList.toggle("open", Boolean(b.dataset.ovAction) && b.dataset.ovAction === state.secondaryView));
+  document.getElementById("btn-ctx-quick-files").classList.toggle("open", state.secondaryView === "files");
+  document.getElementById("btn-ctx-quick-cp").classList.toggle("open", state.secondaryView === "checkpoints");
   (state.openSubapps || []).forEach((kind) => {
     const info = SUBAPP_VIEW_MAP[kind];
     if (!info) return;
@@ -2089,18 +2251,18 @@ async function openSecondaryPanel(kind) {
     await loadCheckpointsOverlay();
   } else if (normKind === "tasks") {
     renderOrbitPanels();
+  } else if (normKind === "side") {
+    if (!sideChat.abort) renderSideMessages();
+    document.getElementById("side-input")?.focus();
   } else {
-    await refreshTree();
-    editor.renderTree(state.treeEntries);
-    editor.setDiffMode(false);
-    if (mobileUI.isMobile) {
-      document.getElementById("editor-tree-pane")?.classList.add("collapsed");
-    }
-    if (!editor.activeTab() && state.filePaths.length > 0) {
-      await editor.openFile(state.filePaths[0], 1).catch(() => {});
-    }
-    editor.updateStatusBar();
+    editor.renderList();
+    refreshTree();
   }
+}
+
+function toggleSecondaryPanel(kind) {
+  if (state.secondaryView === kind) closeSecondaryPanel(kind);
+  else openSecondaryPanel(kind);
 }
 
 function closeSecondaryPanel(kind = null) {
@@ -2359,7 +2521,7 @@ function appendUserBubble(text, timeStr = "", images = []) {
     rail?.classList.toggle("has-items", totalDots > 1);
     activateTimelineDot(totalDots - 1);
   }
-  row.scrollIntoView({ behavior: "smooth", block: "end" });
+  stickToBottom(true);
 }
 
 function formatCliToolTitle(name = "") {
@@ -2474,8 +2636,8 @@ function renderFilesChangedCard(hostEl, filesMap) {
     <div class="files-changed-head">
       <button type="button" class="files-changed-toggle">
         <span>${items.length} file${items.length === 1 ? "" : "s"} changed</span>
-        <span class="fc-stats"><span class="fc-add">+${totalAdd}</span><span class="fc-del">-${totalDel}</span></span>
-        <span class="thinking-chev">&#9662;</span>
+        ${totalAdd || totalDel ? `<span class="fc-stats"><span class="fc-add">+${totalAdd}</span><span class="fc-del">-${totalDel}</span></span>` : ""}
+        <span class="fc-chev">&#9662;</span>
       </button>
       <button type="button" class="ed-action-btn compact btn-fc-review">Review</button>
     </div>
@@ -2492,7 +2654,7 @@ function renderFilesChangedCard(hostEl, filesMap) {
                 <span class="fc-name">${escapeHtml(fname)}</span>
                 ${dir ? `<span class="fc-dir">${escapeHtml(dir)}</span>` : ""}
               </div>
-              <span class="fc-stats"><span class="fc-add">+${f.added || 0}</span><span class="fc-del">-${f.removed || 0}</span></span>
+              ${f.added || f.removed ? `<span class="fc-stats"><span class="fc-add">+${f.added}</span><span class="fc-del">-${f.removed}</span></span>` : ""}
             </div>`;
         })
         .join("")}
@@ -2500,7 +2662,7 @@ function renderFilesChangedCard(hostEl, filesMap) {
   `;
   card.querySelector(".files-changed-toggle")?.addEventListener("click", () => {
     const col = card.classList.toggle("collapsed");
-    const ch = card.querySelector(".thinking-chev");
+    const ch = card.querySelector(".fc-chev");
     if (ch) ch.innerHTML = col ? "&#9656;" : "&#9662;";
   });
   card.querySelector(".btn-fc-review")?.addEventListener("click", () => openSecondaryPanel("review"));
@@ -2508,7 +2670,326 @@ function renderFilesChangedCard(hostEl, filesMap) {
   hostEl.appendChild(card);
 }
 
-function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
+/* ================= USAGE ================= */
+
+async function loadUsage() {
+  const d = await fetch("/api/usage").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  const $ = (id) => document.getElementById(id);
+  if (!d?.ok) {
+    $("us-totals").innerHTML = `<div class="us-empty">Usage could not be loaded. Restart CMDAI and try again.</div>`;
+    return;
+  }
+  const days = d.days || {};
+  const pad = (n) => String(n).padStart(2, "0");
+  const dayKey = (ago) => {
+    const t = new Date();
+    t.setDate(t.getDate() - ago);
+    return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
+  };
+  const last = (n) => Array.from({ length: n }, (_, i) => Number(days[dayKey(i)] || 0)).reduce((a, b) => a + b, 0);
+  const tile = (value, label) => `<div><b>${escapeHtml(String(value))}</b><span>${label}</span></div>`;
+  $("us-totals").innerHTML = tile(formatTokens(last(1)), "Today") + tile(formatTokens(last(7)), "Last 7 days") + tile(formatTokens(last(30)), "Last 30 days") + tile(formatTokens(d.total_tokens), "All time");
+  $("us-facts").innerHTML =
+    tile(formatTokens(d.input_tokens), "Tokens in") + tile(formatTokens(d.output_tokens), "Tokens out") + tile(Number(d.messages || 0).toLocaleString("en"), "Messages") +
+    tile(Number(d.tool_calls || 0).toLocaleString("en"), "Tool calls") + tile(Number(d.sessions || 0).toLocaleString("en"), "Sessions") + tile(d.avg_speed ? `${d.avg_speed}/s` : "–", "Average speed");
+  $("us-streak").textContent = `${d.active_days || 0} active days, best streak ${d.best_streak || 0}`;
+
+  // 26 weeks, each column Monday to Sunday.
+  const weeks = 26;
+  const offset = (weeks - 1) * 7 + ((new Date().getDay() + 6) % 7);
+  const shown = Array.from({ length: offset + 1 }, (_, i) => dayKey(offset - i));
+  const max = Math.max(1, ...shown.map((k) => Number(days[k] || 0)));
+  $("us-heat").innerHTML = shown
+    .map((k) => {
+      const v = Number(days[k] || 0);
+      return `<i title="${k}: ${v.toLocaleString("en")} tokens"${v ? ` style="--v:${25 + Math.round(75 * Math.sqrt(v / max))}%"` : ""}></i>`;
+    })
+    .join("");
+  $("us-months").innerHTML = shown
+    .map((k, i) => (k.endsWith("-01") && i < shown.length - 14 ? `<span style="left:${(100 * Math.floor(i / 7)) / weeks}%">${new Date(`${k}T12:00`).toLocaleString("en", { month: "short" })}</span>` : ""))
+    .join("");
+
+  const models = (d.models || []).filter((m) => m.tokens).slice(0, 6);
+  $("us-models").innerHTML = models.length
+    ? models.map((m) => `<div class="us-model"><span title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span><span class="us-track"><i style="width:${Math.max(1, (100 * m.tokens) / models[0].tokens)}%"></i></span><span>${formatTokens(m.tokens)}</span></div>`).join("")
+    : `<div class="us-empty">No usage yet. Send a message to start.</div>`;
+}
+
+/* ================= AGENT STEPS =================
+   Consecutive tool calls and thinking share one block. "Open" shows plain rows,
+   "Folded" one line from the first step on. Subagents stay outside, always visible. */
+
+const STEP_KINDS = [
+  ["todo", /todo/, "Updated", "Updating", "task list", "task lists"],
+  ["web", /web|fetch|browser|http/, "Opened", "Opening", "page", "pages"],
+  ["search", /search|grep|glob|find/, "Searched", "Searching", "time", "times"],
+  ["ls", /^ls$|^list|^dir$|^tree$/, "Listed", "Listing", "folder", "folders"],
+  ["read", /read/, "Read", "Reading", "file", "files"],
+  ["edit", /edit|patch|replace/, "Edited", "Editing", "file", "files"],
+  ["write", /write|create/, "Wrote", "Writing", "file", "files"],
+  ["run", /run|command|shell|bash|exec|term|cmd|powershell|pwsh|^sh$/, "Ran", "Running", "command", "commands"],
+];
+const OTHER_STEP = ["other", null, "Used", "Using", "tool", "tools"];
+
+function stepKind(name) {
+  const key = normalizeToolKey(name);
+  return STEP_KINDS.find((k) => k[1].test(key)) || OTHER_STEP;
+}
+
+const stripArgName = (text) => String(text || "").replace(/^(path|file_path|command|cmd|query|pattern)=/i, "");
+
+function shortTarget(text) {
+  const t = stripArgName(text).split("\n")[0].trim();
+  const isPath = /[\\/]/.test(t) && !/\s/.test(t);
+  return isPath ? t.split(/[\\/]/).pop() : t;
+}
+
+const THINK_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 -6 6c0 2.15 1.15 4.02 2.85 5.05c.45 .28 .65 .78 .65 1.3v.65h5v-.65c0 -.52 .2 -1.02 .65 -1.3c1.7 -1.03 2.85 -2.9 2.85 -5.05a6 6 0 0 0 -6 -6z"/><path d="M9.5 19h5"/></svg>`;
+
+function createStepRun() {
+  const el = document.createElement("div");
+  el.className = "steps";
+  el.innerHTML = `
+    <button class="steps-head" type="button" aria-expanded="true" title="Ctrl+O folds or opens all steps">
+      <span class="steps-icons"></span>
+      <span class="steps-text"></span>
+      <span class="steps-diff fc-stats"></span>
+      <span class="steps-failed"></span>
+      <svg class="steps-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></svg>
+    </button>
+    <div class="steps-body"><div class="steps-inner"></div></div>
+  `;
+  const run = { el, inner: el.querySelector(".steps-inner"), items: [], thought: "", done: false, open: true, user: null };
+  el._run = run;
+  el.querySelector(".steps-head").addEventListener("click", () => {
+    run.user = !el.classList.contains("folded");
+    applyStepFold(run);
+  });
+  return run;
+}
+
+const stepsView = () => (localStorage.getItem("cmdai_steps_view") === "folded" ? "folded" : "open");
+
+function applyStepFold(run) {
+  const folded = run.user ?? state.stepsFolded ?? stepsView() === "folded";
+  run.el.classList.toggle("folded", folded);
+  // Plain rows without the line above them, unless this block was opened by hand.
+  run.el.classList.toggle("flat", !folded && stepsView() === "open" && run.user === null);
+  run.el.querySelector(".steps-head").setAttribute("aria-expanded", String(!folded));
+}
+
+function updateStepRun(run) {
+  const counts = new Map();
+  let added = 0;
+  let removed = 0;
+  let failed = 0;
+  run.items.filter((it) => it.done).forEach((it) => {
+    const kind = stepKind(it.name);
+    counts.set(kind, (counts.get(kind) || 0) + 1);
+    added += it.added || 0;
+    removed += it.removed || 0;
+    failed += it.failed ? 1 : 0;
+  });
+  const now = run.done ? null : run.items.find((it) => !it.done);
+  const words = Array.from(counts, ([k, n]) => `${k[2]} ${n} ${n === 1 ? k[4] : k[5]}`).join(", ");
+  const doing = now ? `${stepKind(now.name)[3]} ${shortTarget(now.target)}`.trim() : run.thought === "Thinking" ? run.thought : "";
+  // What is done comes first and only grows, so the line doesn't jump with every step.
+  const text = [words && words.charAt(0) + words.slice(1).toLowerCase(), doing].filter(Boolean).join("  \u00B7  ") || run.thought;
+  const kinds = Array.from(new Set(run.items.map((it) => stepKind(it.name))));
+  run.el.classList.toggle("working", !run.done && run.open);
+  run.el.classList.toggle("think-only", !kinds.length);
+  run.el.querySelector(".steps-icons").innerHTML = kinds.length ? kinds.slice(0, 4).map((k) => `<span>${getToolIconSvg(k[0])}</span>`).join("") : `<span>${THINK_ICON}</span>`;
+  run.el.querySelector(".steps-text").textContent = text.trim() || "Working";
+  run.el.querySelector(".steps-diff").innerHTML = added || removed ? `<span class="fc-add">+${added}</span><span class="fc-del">-${removed}</span>` : "";
+  run.el.querySelector(".steps-failed").textContent = failed ? `${failed} failed` : "";
+  applyStepFold(run);
+}
+
+function toggleAllSteps() {
+  const runs = Array.from(document.querySelectorAll("#chat-messages .steps"), (el) => el._run);
+  if (!runs.length) return;
+  state.stepsFolded = runs.some((r) => !r.el.classList.contains("folded"));
+  runs.forEach((r) => {
+    r.user = null;
+    applyStepFold(r);
+  });
+}
+
+function countDiff(ev) {
+  if (ev.diff) return { added: Number(ev.diff.added || 0), removed: Number(ev.diff.removed || 0) };
+  const rows = Array.isArray(ev.result?.diff_entries) ? ev.result.diff_entries : [];
+  return { added: rows.filter((r) => r?.[1] === "add").length, removed: rows.filter((r) => r?.[1] === "del").length };
+}
+
+/* ================= SESSION CARDS =================
+   Files the agent wrote: beside a wide chat, in the menu on a phone. */
+
+// Paths inside the project are kept relative to it.
+function projectPath(raw) {
+  const p = String(raw).replace(/\\/g, "/");
+  const root = `${String(state.workdir || "").replace(/\\/g, "/")}/`;
+  return p.toLowerCase().startsWith(root.toLowerCase()) ? p.slice(root.length) : p;
+}
+
+// Files the agent wrote or edited in this chat, newest first.
+function sessionFileList() {
+  const files = new Map();
+  [...(state.sessionChanges instanceof Map ? state.sessionChanges.values() : []), ...(state.turnChanges || [])].forEach((f) => {
+    const path = projectPath(f.path || "");
+    if (path) files.set(path, { path, added: Number(f.added || 0), removed: Number(f.removed || 0) });
+  });
+  return Array.from(files.values()).reverse();
+}
+
+let cardsFrame = 0;
+
+// Replaying a long session reports every edit, so draw once per frame.
+function renderSessionCards() {
+  if (!cardsFrame) cardsFrame = requestAnimationFrame(drawSessionCards);
+}
+
+function drawSessionCards() {
+  cardsFrame = 0;
+  const files = sessionFileList();
+  const sum = (key) => files.reduce((n, f) => n + f[key], 0);
+  const stats = (f) => (f.added || f.removed ? `<span class="fc-stats"><span class="fc-add">+${f.added}</span><span class="fc-del">-${f.removed}</span></span>` : "");
+  const CARD_ROWS = 5;
+  const rest = files.length - CARD_ROWS;
+  const rows = (state.cardsOpen ? files : files.slice(0, CARD_ROWS)).map((f) => {
+    const parts = f.path.split("/");
+    const name = parts.pop();
+    return `<button type="button" class="sc-row" data-files="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}"><span class="sc-name">${escapeHtml(name)}</span><span class="sc-dir">${escapeHtml(parts.slice(-2).join("/"))}</span>${stats(f)}</button>`;
+  });
+  const html = files.length
+    ? `<section class="sc-card">
+      <div class="sc-top">
+        <button type="button" class="sc-head" data-review title="Show all changes"><span>Files</span>${stats({ added: sum("added"), removed: sum("removed") })}</button>
+        <button type="button" class="sb-icon-tiny sc-close" title="Hide. Overview brings it back" aria-label="Hide files"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg></button>
+      </div>
+      ${rows.join("")}
+      ${rest > 0 ? `<button type="button" class="sc-more">${state.cardsOpen ? "Show less" : `Show ${rest} more`}</button>` : ""}
+    </section>`
+    : "";
+  document.querySelectorAll(".session-cards").forEach((host) => {
+    host.innerHTML = html;
+    host.querySelector("[data-review]")?.addEventListener("click", () => openSecondaryPanel("review"));
+    host.querySelector(".sc-close")?.addEventListener("click", () => document.getElementById("ov-toggle-rail").click());
+    host.querySelector(".sc-more")?.addEventListener("click", () => {
+      state.cardsOpen = !state.cardsOpen;
+      drawSessionCards();
+    });
+    host.querySelectorAll("[data-files]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        await openSecondaryPanel("files");
+        await editor.openFile(b.dataset.files);
+      })
+    );
+  });
+  syncSessionRail();
+}
+
+function syncSessionRail() {
+  const view = document.getElementById("view-chat");
+  const rail = document.getElementById("session-rail");
+  const chatOpen = document.getElementById("hero-welcome").classList.contains("hidden-hero");
+  const show = chatOpen && !mobileUI.isMobile && view.clientWidth >= 1080 && Boolean(rail.innerHTML) && localStorage.getItem("cmdai_session_rail") !== "0";
+  view.classList.toggle("with-rail", show);
+  view.classList.toggle("narrow-chat", view.clientWidth < 620);
+}
+
+// Where you are and what waits for you, above the list of panels.
+function renderOverviewHead() {
+  const git = state.bootstrap?.git || {};
+  const pct = Number(contextNow()?.pct || 0);
+  const place = state.scratchNoProject ? "Without Project" : document.getElementById("ctx-workdir-label").textContent;
+  document.getElementById("ov-head").innerHTML = `
+    <div class="ov-place"><b>${escapeHtml(place)}</b>${git.is_repo && !state.scratchNoProject ? `<span>${escapeHtml(git.branch || "")}</span>` : ""}</div>
+    ${state.contextInfo ? `<div class="ov-ctx"><span class="up-bar${pct >= 95 ? " full" : pct >= 80 ? " warn" : ""}"><i style="width:${Math.max(1, pct)}%"></i></span><span>${formatPct(pct)} context</span></div>` : ""}
+  `;
+  const set = (key, html) => (document.querySelector(`[data-ov-count="${key}"]`).innerHTML = html);
+  const files = sessionFileList();
+  const sum = (key) => files.reduce((n, f) => n + f[key], 0);
+  set("review", files.length ? `<span class="fc-stats"><span class="fc-add">+${sum("added")}</span><span class="fc-del">-${sum("removed")}</span></span>` : "");
+  set("files", files.length ? String(files.length) : "");
+  set("side", sideChat.messages.length ? String(sideChat.messages.length) : "");
+}
+
+function closeOverview() {
+  document.getElementById("overview-popover").classList.add("hidden");
+  document.getElementById("btn-overview-menu").classList.remove("open");
+}
+
+function bindSessionPanel() {
+  const view = document.getElementById("view-chat");
+  new ResizeObserver(syncSessionRail).observe(view);
+  new MutationObserver(syncSessionRail).observe(document.getElementById("hero-welcome"), { attributes: true, attributeFilter: ["class"] });
+  document.getElementById("btn-close-overview").addEventListener("click", closeOverview);
+  document.getElementById("mobile-sidebar-backdrop").addEventListener("click", closeOverview);
+  document.getElementById("ov-open-projects").addEventListener("click", () => {
+    closeOverview();
+    openProjectsView();
+  });
+  document.getElementById("ov-open-models").addEventListener("click", () => {
+    closeOverview();
+    openModelsView();
+  });
+  document.getElementById("ov-open-settings").addEventListener("click", () => {
+    closeOverview();
+    document.getElementById("btn-sidebar-settings").click();
+  });
+  const railBtn = document.getElementById("ov-toggle-rail");
+  const syncBtn = () => railBtn.classList.toggle("open", localStorage.getItem("cmdai_session_rail") !== "0");
+  syncBtn();
+  railBtn.addEventListener("click", () => {
+    localStorage.setItem("cmdai_session_rail", localStorage.getItem("cmdai_session_rail") === "0" ? "1" : "0");
+    syncBtn();
+    syncSessionRail();
+  });
+  document.querySelectorAll("[data-appear]").forEach((tab) =>
+    tab.addEventListener("click", () => {
+      document.querySelectorAll("[data-appear]").forEach((t) => t.classList.toggle("active", t === tab));
+      document.querySelectorAll("[data-appear-pane]").forEach((p) => p.classList.toggle("hidden", p.dataset.appearPane !== tab.dataset.appear));
+    })
+  );
+  const stepModes = document.querySelectorAll("[data-steps-mode]");
+  const showStepMode = () => {
+    const mode = stepsView();
+    stepModes.forEach((b) => b.setAttribute("aria-checked", String(b.dataset.stepsMode === mode)));
+  };
+  showStepMode();
+  stepModes.forEach((b) =>
+    b.addEventListener("click", () => {
+      localStorage.setItem("cmdai_steps_view", b.dataset.stepsMode);
+      state.stepsFolded = null;
+      showStepMode();
+      document.querySelectorAll("#chat-messages .steps").forEach((el) => {
+        el._run.user = null;
+        applyStepFold(el._run);
+      });
+    })
+  );
+  document.getElementById("btn-composer-add").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleComposerPopover("popover-add");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "o") return;
+    e.preventDefault();
+    toggleAllSteps();
+  });
+}
+
+// Follow the reply until the reader scrolls up; coming back down follows again.
+let following = true;
+
+function stickToBottom(force = false) {
+  if (restoring || (!force && state.running?.away)) return;
+  if (force) following = true;
+  const cs = document.getElementById("chat-scroll");
+  if (following) cs.scrollTop = cs.scrollHeight;
+}
+
+function createAssistantTurnCard(modelId, mode, supportsThinking = false, live = false) {
   const host = document.getElementById("chat-messages");
   const card = document.createElement("div");
   card.className = "msg-assistant-turn";
@@ -2519,24 +3000,45 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
         <span class="turn-badge">${escapeHtml(mode)}</span>
       </div>
     </div>
-    <div class="cli-loading-block">
-      <span class="cli-loading-icon"></span>
-      <span class="cli-loading-text">Generating...</span>
-    </div>
     <div class="turn-flow"></div>
-    <div class="turn-shots-slot"></div>
+    <div class="cli-loading-block" role="status">
+      ${workingMark()}
+      <span class="cli-loading-text">Starting</span>
+      <span class="cli-loading-time" aria-hidden="true"></span>
+    </div>
     <div class="diff-slot"></div>
     <div class="files-changed-slot"></div>
+    <div class="turn-end hidden"></div>
   `;
   const loadingEl = card.querySelector(".cli-loading-block");
-  const hideLoading = () => loadingEl?.classList.add("hidden");
+  const startedAt = Date.now();
+  const tick = live
+    ? setInterval(() => {
+        loadingEl.querySelector(".cli-loading-time").textContent = formatElapsed(Math.floor((Date.now() - startedAt) / 1000));
+      }, 1000)
+    : 0;
+  // A running turn keeps the line until it ends; a replayed one only until it has content.
+  const endActivity = () => {
+    clearInterval(tick);
+    loadingEl.classList.add("hidden");
+  };
+  const showEnd = (word) => {
+    const end = card.querySelector(".turn-end");
+    if (!end.classList.contains("hidden")) return;
+    end.innerHTML = `${LOGO_MARK}<span>${live ? `${word} in ${formatElapsed(Math.max(1, Math.round((Date.now() - startedAt) / 1000)))}` : word}</span>`;
+    end.classList.remove("hidden");
+  };
+  const setActivity = (text) => {
+    loadingEl.querySelector(".cli-loading-text").textContent = text;
+  };
+  const activity = (text) => (live ? setActivity(text) : endActivity());
+  const toolActivity = (name, target) => activity(`${stepKind(name)[3]} ${shortTarget(target) || stepKind(name)[4]}`);
   const turnFlow = card.querySelector(".turn-flow");
-  const shotsSlot = card.querySelector(".turn-shots-slot");
   const diffSlot = card.querySelector(".diff-slot");
   const fcSlot = card.querySelector(".files-changed-slot");
   const pendingTools = [];
   const changedFilesMap = new Map();
-  const capturedShots = [];
+  const capturedShots = new Set();
 
   let curSegType = null; // "thinking" | "tools" | "md"
   let curThinkBody = null;
@@ -2544,27 +3046,71 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
   let curToolsStack = null;
   let curMdEl = null;
   let curRawMd = "";
+  let curRun = null; // steps block that takes the next tool call
+  const runs = [];
+
+  const foldThinking = () => {
+    if (curSegType !== "thinking" || !curThinkBody) return;
+    const tb = curThinkBody.parentElement;
+    if (tb._ended) return;
+    tb._ended = true;
+    const sec = live ? Math.round((performance.now() - tb._at) / 1000) : 0;
+    const label = sec ? `Thought for ${formatElapsed(sec)}` : "Thought";
+    tb.querySelector(".thinking-label").textContent = label;
+    tb.querySelector(".thinking-peek").textContent = "";
+    if (curRun) {
+      curRun.thought = label;
+      updateStepRun(curRun);
+    }
+  };
+  const endRun = () => {
+    if (!curRun) return;
+    curRun.open = false;
+    updateStepRun(curRun);
+    curRun = null;
+  };
+  const openRun = () => {
+    if (!curRun) {
+      curRun = createStepRun();
+      runs.push(curRun);
+      turnFlow.appendChild(curRun.el);
+    }
+    return curRun;
+  };
+  const newStack = (host) => {
+    foldThinking();
+    const st = document.createElement("div");
+    st.className = "tools-stack";
+    host.appendChild(st);
+    curToolsStack = st;
+    curThinkBody = null;
+    curRawThink = "";
+    curMdEl = null;
+    curRawMd = "";
+    return st;
+  };
 
   const ensureThinkingSeg = () => {
     if (curSegType === "thinking" && curThinkBody) return curThinkBody;
     const tb = document.createElement("div");
-    tb.className = "thinking-block cli-tool-block";
+    tb.className = "thinking-block collapsed";
+    tb._at = performance.now();
     tb.innerHTML = `
-      <button class="thinking-toggle thinking-head" type="button" aria-expanded="true">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--accent-blue)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 -6 6c0 2.15 1.15 4.02 2.85 5.05c.45 .28 .65 .78 .65 1.3v.65h5v-.65c0 -.52 .2 -1.02 .65 -1.3c1.7 -1.03 2.85 -2.9 2.85 -5.05a6 6 0 0 0 -6 -6z"/><path d="M9.5 19h5"/></svg>
-        <span style="flex:1;text-align:left;">Thinking</span>
-        <span class="thinking-chev">&#9662;</span>
+      <button class="thinking-toggle thinking-head" type="button" aria-expanded="false">
+        ${THINK_ICON}
+        <span class="thinking-label">Thinking</span>
+        <span class="thinking-peek"></span>
+        <svg class="thinking-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6l-6 6"/></svg>
       </button>
       <div class="thinking-body"></div>
     `;
     const toggle = tb.querySelector(".thinking-toggle");
-    const chev = tb.querySelector(".thinking-chev");
     toggle.addEventListener("click", () => {
-      const isCollapsed = tb.classList.toggle("collapsed");
-      toggle.setAttribute("aria-expanded", String(!isCollapsed));
-      if (chev) chev.innerHTML = isCollapsed ? "&#9656;" : "&#9662;";
+      toggle.setAttribute("aria-expanded", String(!tb.classList.toggle("collapsed")));
     });
-    turnFlow.appendChild(tb);
+    openRun().inner.appendChild(tb);
+    curRun.thought = "Thinking";
+    updateStepRun(curRun);
     curSegType = "thinking";
     curThinkBody = tb.querySelector(".thinking-body");
     curRawThink = "";
@@ -2576,20 +3122,15 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
 
   const ensureToolsSeg = () => {
     if (curSegType === "tools" && curToolsStack) return curToolsStack;
-    const st = document.createElement("div");
-    st.className = "tools-stack";
-    turnFlow.appendChild(st);
+    const st = newStack(openRun().inner);
     curSegType = "tools";
-    curToolsStack = st;
-    curThinkBody = null;
-    curRawThink = "";
-    curMdEl = null;
-    curRawMd = "";
     return st;
   };
 
   const ensureMdSeg = () => {
     if (curSegType === "md" && curMdEl) return curMdEl;
+    foldThinking();
+    endRun();
     const md = document.createElement("div");
     md.className = "assistant-md";
     turnFlow.appendChild(md);
@@ -2602,60 +3143,106 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
     return md;
   };
 
+  // One row per call, from the first streamed character to the result.
+  const addRow = (name, argsText, started, historical = false) => {
+    const el = document.createElement("div");
+    el.className = `cli-tool-block${historical ? "" : " running"}`;
+    el.innerHTML = `
+      <button class="cli-tool-head" type="button">
+        <span class="cli-tool-ico">${getToolIconSvg(name)}</span>
+        <span class="cli-tool-name">${escapeHtml(formatCliToolTitle(name))}</span>
+        <span class="cli-tool-arg">${escapeHtml(stripArgName(argsText))}</span>
+        <span class="cli-tool-time"></span>
+        <span class="cli-tool-chev">&#9656;</span>
+      </button>
+      <div class="cli-tool-body"></div>
+    `;
+    el.querySelector(".cli-tool-head").addEventListener("click", () => {
+      if (el.classList.contains("expandable")) el.classList.toggle("expanded");
+    });
+    ensureToolsSeg().appendChild(el);
+    const step = { name, target: argsText, done: false };
+    curRun.items.push(step);
+    const rec = { id: "", name, argsText, el, startedAt: performance.now(), started, done: false, historical, step, run: curRun };
+    pendingTools.push(rec);
+    updateStepRun(curRun);
+    return rec;
+  };
+  const setRowTarget = (rec, argsText) => {
+    if (!argsText) return;
+    rec.argsText = rec.step.target = argsText;
+    rec.el.querySelector(".cli-tool-arg").textContent = stripArgName(argsText);
+  };
+  // The row that was announced while the model was still writing this call.
+  const announcedRow = (name, argsText, anyTarget) => {
+    const key = normalizeToolKey(name);
+    const target = projectPath(stripArgName(argsText));
+    const waiting = pendingTools.filter((r) => !r.started && !r.done && normalizeToolKey(r.name) === key);
+    const near = (r) => {
+      const t = projectPath(stripArgName(r.argsText));
+      return !t || !target || t.startsWith(target) || target.startsWith(t);
+    };
+    return waiting.find((r) => projectPath(stripArgName(r.argsText)) === target) || waiting.find(near) || (anyTarget ? waiting[0] : undefined);
+  };
+  const dropRow = (rec) => {
+    rec.done = true;
+    rec.el.remove();
+    rec.run.items = rec.run.items.filter((it) => it !== rec.step);
+    updateStepRun(rec.run);
+  };
+
+  const finishRuns = () => {
+    pendingTools.filter((r) => !r.done).forEach((r) => {
+      if (!r.started) return dropRow(r);
+      r.done = true;
+      r.step.done = true;
+      r.el.classList.remove("running");
+      r.el.querySelector(".cli-tool-time").textContent = r.historical ? "" : "stopped";
+    });
+    foldThinking();
+    endRun();
+    runs.forEach((run) => {
+      run.done = true;
+      updateStepRun(run);
+    });
+  };
+
   host.appendChild(card);
 
   return {
     el: card,
+    setActivity,
+    endActivity,
     appendThinking(chunk) {
       if (!chunk) return;
       if (!curRawThink && !String(chunk).trim()) return;
-      hideLoading();
+      activity("Thinking");
       const body = ensureThinkingSeg();
       curRawThink += chunk;
       body.textContent = curRawThink;
+      // One line that follows the thought, so nothing below moves while it grows.
+      if (live) body.parentElement.querySelector(".thinking-peek").textContent = curRawThink.trim().split(/\n+/).pop().slice(-160);
     },
     streamTool(ev) {
-      hideLoading();
-      const toolsStack = ensureToolsSeg();
-      let el = toolsStack.querySelector(".cli-tool-block.live-stream-tool");
-      const targetTxt = String(ev.args || "").trim();
-      const lineTxt = ev.lines > 0 ? `generating · ${ev.lines} lines...` : "generating tool...";
-      if (!el) {
-        el = document.createElement("div");
-        el.className = "cli-tool-block live-stream-tool expandable open";
-        el.innerHTML = `
-          <button class="cli-tool-head" type="button">
-            <span class="cli-tool-ico">${getToolIconSvg(ev.name)}</span>
-            <span class="cli-tool-name">${escapeHtml(formatCliToolTitle(ev.name))}</span>
-            <span class="cli-tool-arg">${escapeHtml(targetTxt)}</span>
-            <span class="cli-tool-time" style="color:var(--accent-blue)">${escapeHtml(lineTxt)}</span>
-          </button>
-          <div class="cli-tool-body" style="display:block;max-height:220px;overflow:auto;"><pre class="cli-tool-stream-pre" style="margin:0;padding:8px 10px;font-family:var(--font-mono);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary);"></pre></div>
-        `;
-        toolsStack.appendChild(el);
-      } else {
-        const nameEl = el.querySelector(".cli-tool-name");
-        const argEl = el.querySelector(".cli-tool-arg");
-        const timeEl = el.querySelector(".cli-tool-time");
-        if (nameEl) nameEl.textContent = formatCliToolTitle(ev.name);
-        if (argEl && targetTxt) argEl.textContent = targetTxt;
-        if (timeEl) timeEl.textContent = lineTxt;
+      if (/subagent|^task$/.test(normalizeToolKey(ev.name))) return; // drawn from its own events
+      const argsText = String(ev.args || "").trim();
+      toolActivity(ev.name, argsText);
+      const rec = announcedRow(ev.name, argsText, false) || addRow(ev.name, argsText, false);
+      setRowTarget(rec, argsText);
+      if (ev.lines > 0) rec.el.querySelector(".cli-tool-time").textContent = `${ev.lines} lines`;
+      if (ev.preview) {
+        rec.el.classList.add("expandable");
+        const body = rec.el.querySelector(".cli-tool-body");
+        body.textContent = ev.preview;
+        body.scrollTop = body.scrollHeight;
       }
-      const pre = el.querySelector(".cli-tool-stream-pre");
-      if (pre && ev.preview) {
-        pre.textContent = ev.preview;
-        const body = el.querySelector(".cli-tool-body");
-        if (body) body.scrollTop = body.scrollHeight;
-      }
-      const cs = document.getElementById("chat-scroll");
-      if (cs && cs.scrollHeight - cs.scrollTop - cs.clientHeight < 260) cs.scrollTop = cs.scrollHeight;
+      updateStepRun(rec.run);
+      stickToBottom();
     },
     upsertSubagent(ev) {
-      hideLoading();
-      const toolsStack = ensureToolsSeg();
-      toolsStack.querySelectorAll(".cli-tool-block.live-stream-tool").forEach((n) => n.remove());
+      activity("Working with subagents");
       const sid = String(ev.id || ev.name || "subagent");
-      let el = toolsStack.querySelector(`.cli-tool-block[data-subagent-id="${CSS.escape(sid)}"]`);
+      let el = turnFlow.querySelector(`.cli-tool-block[data-subagent-id="${CSS.escape(sid)}"]`);
       const role = String(ev.role || ev.name || "Subagent");
       const status = String(ev.status || "running").toLowerCase();
       const isDone = status === "finished" || status === "completed";
@@ -2677,7 +3264,12 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
           </button>
         `;
         el.querySelector(".cli-tool-head")?.addEventListener("click", () => openSubagentInspector(sid));
-        toolsStack.appendChild(el);
+        if (curSegType !== "subagents") {
+          endRun();
+          newStack(turnFlow);
+          curSegType = "subagents";
+        }
+        curToolsStack.appendChild(el);
       } else {
         const icoEl = el.querySelector(".cli-tool-ico");
         const argEl = el.querySelector(".cli-tool-arg");
@@ -2686,33 +3278,16 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
         if (argEl) argEl.textContent = subText;
         if (timeEl) { timeEl.textContent = status; timeEl.style.color = statusColor; }
       }
-      const cs = document.getElementById("chat-scroll");
-      if (cs && cs.scrollHeight - cs.scrollTop - cs.clientHeight < 260) cs.scrollTop = cs.scrollHeight;
+      stickToBottom();
     },
     startTool(ev) {
-      hideLoading();
-      const toolsStack = ensureToolsSeg();
-      toolsStack.querySelectorAll(".cli-tool-block.live-stream-tool").forEach((n) => n.remove());
+      toolActivity(ev.name, formatToolArgsText(ev.args));
       const argsText = formatToolArgsText(ev.args);
-      const isHist = Boolean(ev.historical);
-      const el = document.createElement("div");
-      el.className = "cli-tool-block";
-      el.innerHTML = `
-        <button class="cli-tool-head" type="button">
-          <span class="cli-tool-ico">${getToolIconSvg(ev.name)}</span>
-          <span class="cli-tool-name">${escapeHtml(formatCliToolTitle(ev.name))}</span>
-          <span class="cli-tool-arg">${escapeHtml(argsText)}</span>
-          <span class="cli-tool-time">${isHist ? "" : "running..."}</span>
-          <span class="cli-tool-chev">&#9656;</span>
-        </button>
-        <div class="cli-tool-body"></div>
-      `;
-      el.querySelector(".cli-tool-head").addEventListener("click", () => {
-        if (!el.classList.contains("expandable")) return;
-        el.classList.toggle("expanded");
-      });
-      toolsStack.appendChild(el);
-      pendingTools.push({ id: ev.id || "", name: ev.name || "", argsText, el, startedAt: performance.now(), done: false, historical: isHist });
+      const rec = announcedRow(ev.name || "", argsText, true) || addRow(ev.name || "", argsText, true, Boolean(ev.historical));
+      Object.assign(rec, { id: ev.id || "", started: true });
+      setRowTarget(rec, argsText);
+      rec.el.querySelector(".cli-tool-time").textContent = rec.historical ? "" : "running...";
+      updateStepRun(rec.run);
     },
     finishTool(ev) {
       let rec = null;
@@ -2720,10 +3295,13 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
         rec = pendingTools.find((r) => r.id === ev.id && !r.done);
       }
       if (!rec) {
-        rec = pendingTools.find((r) => r.name === (ev.name || "") && !r.done) || pendingTools.find((r) => !r.done);
+        const open = pendingTools.filter((r) => r.started && !r.done);
+        const same = open.filter((r) => r.name === (ev.name || ""));
+        rec = same.find((r) => r.argsText === formatToolArgsText(ev.args)) || same[0] || open[0];
       }
       if (!rec) return;
       rec.done = true;
+      rec.el.classList.remove("running");
       const { el, startedAt, argsText, historical } = rec;
       const ok = ev.ok !== false && ev.result?.success !== false;
       const ico = el.querySelector(".cli-tool-ico");
@@ -2748,54 +3326,64 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
       el.classList.toggle("expandable", canExpand);
       if (bodyEl && canExpand) {
         const lines = [];
-        if (argsText) lines.push(`> ${formatCliToolTitle(ev.name)} ${argsText}`);
+        if (argsText) lines.push(`> ${formatCliToolTitle(ev.name)} ${stripArgName(argsText)}`);
         if (preview) lines.push(preview);
         bodyEl.textContent = lines.join("\n");
       }
+      const lines = countDiff(ev);
+      Object.assign(rec.step, { done: true, failed: !ok, ...(ok ? lines : {}) });
+      if (historical || ev.historical) rec.run.done = true;
+      updateStepRun(rec.run);
       const tLow = String(ev.name || "").toLowerCase();
       if (ok && (tLow === "write" || tLow === "edit" || tLow === "patch" || tLow === "multi_edit" || ev.diff)) {
-        const fPath = String(ev.diff?.path || "").trim() || (() => {
+        const rawPath = String(ev.diff?.path || "").trim() || (() => {
           const pMatch = argsText.match(/path=([^,]+)/i);
           return (pMatch ? pMatch[1] : argsText).trim().replace(/^['"]|['"]$/g, "");
         })();
+        const fPath = projectPath(rawPath).replace(/ \(\d+ lines?\)$/, ""); // old transcripts add a line count
         if (fPath) {
           const entry = {
             path: fPath,
-            added: Number(ev.diff?.added ?? 1),
-            removed: Number(ev.diff?.removed ?? (tLow === "edit" || tLow === "multi_edit" ? 1 : 0)),
+            ...lines,
             unified: String(ev.diff?.unified || preview || ""),
           };
           changedFilesMap.set(fPath, entry);
           if (!(state.sessionChanges instanceof Map)) state.sessionChanges = new Map();
-          state.sessionChanges.set(fPath, entry);
+          // The running chat may be off screen; its files stay with it.
+          (live && state.running?.away ? state.running.away.files : state.sessionChanges).set(fPath, entry);
+          renderSessionCards();
         }
       }
     },
     addShotCapture(cap) {
-      if (!cap || !shotsSlot) return;
-      const imgSrc = String(cap.data_url || cap.thumbnail || "").trim();
-      if (!imgSrc) return;
-      if (capturedShots.some((s) => (cap.path && s.path === cap.path) || s.data_url === imgSrc)) return;
-      capturedShots.push({ ...cap, data_url: imgSrc });
-      let strip = shotsSlot.querySelector(".turn-shots-strip");
-      if (!strip) {
-        strip = document.createElement("div");
-        strip.className = "turn-shots-strip";
-        shotsSlot.appendChild(strip);
-      }
-      const item = document.createElement("button");
-      item.type = "button";
-      item.className = "turn-shot-card";
-      const lbl = String(cap.label || "Screenshot");
-      const sub = String(cap.url || cap.path || "");
-      item.innerHTML = `<img src="${imgSrc}" alt="${escapeHtml(lbl)}" /><div class="turn-shot-cap" title="${escapeHtml(sub || lbl)}">${escapeHtml(lbl)}</div>`;
-      item.addEventListener("click", () => openImageLightbox(imgSrc, sub ? `${lbl} · ${sub}` : lbl));
-      strip.appendChild(item);
-      const cs = document.getElementById("chat-scroll");
-      if (cs && cs.scrollHeight - cs.scrollTop - cs.clientHeight < 260) cs.scrollTop = cs.scrollHeight;
+      const src = String(cap?.data_url || "") || (cap?.path ? imageUrl(cap.path) : "");
+      const key = cap?.path || src;
+      const taken = pendingTools.filter((r) => /shot|browser|vision/.test(normalizeToolKey(r.name)));
+      const rec = taken.findLast((r) => !r.done) || taken.at(-1);
+      if (!src || !rec || capturedShots.has(key)) return;
+      capturedShots.add(key);
+      const label = String(cap.label || "Screenshot");
+      // In the open list under its row, in the folded one next to the line.
+      [rec.el, rec.run.el].forEach((host) => {
+        let strip = host.querySelector(":scope > .step-shots");
+        if (!strip) {
+          strip = document.createElement("span");
+          strip.className = "step-shots";
+          host.querySelector(":scope > .cli-tool-head, :scope > .steps-head").after(strip);
+        }
+        const item = document.createElement("button");
+        item.type = "button";
+        item.title = label;
+        item.innerHTML = `<img src="${escapeHtml(src)}" alt="${escapeHtml(label)}" />`;
+        // The live event carries a small copy; the file itself is sharper.
+        item.addEventListener("click", () => openImageLightbox(cap.path ? imageUrl(cap.path) : src, label));
+        item.querySelector("img").addEventListener("error", () => item.remove());
+        strip.appendChild(item);
+      });
+      stickToBottom();
     },
     showDiff(diff) {
-      hideLoading();
+      activity("Preparing changes");
       if (!diff || !diff.path) return;
       changedFilesMap.set(diff.path, {
         path: diff.path,
@@ -2813,42 +3401,44 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false) {
       `;
       diffSlot.querySelector("button").addEventListener("click", async () => {
         await openSecondaryPanel("files");
-        await editor.openFile(diff.path, 1);
+        await editor.openFile(diff.path);
       });
     },
     appendToken(tok) {
-      hideLoading();
+      activity("Writing");
       const nextRaw = (curSegType === "md" ? curRawMd : "") + tok;
       const cleaned = cleanMessageContent(nextRaw);
       if (curSegType !== "md" && !cleaned) return;
       const md = ensureMdSeg();
       curRawMd = nextRaw;
-      md.innerHTML = cleaned ? formatMd(cleaned) : "";
-      const sc = document.getElementById("chat-scroll");
-      if (sc) sc.scrollTop = sc.scrollHeight;
+      setMd(md, cleaned.replace(/(^|\n)\s*!\[[^\n]*$/, (last) => (/\)\s*$/.test(last) ? last : ""))); // no half-written picture
+      stickToBottom();
     },
-    setDone(finalText = null) {
-      hideLoading();
+    setDone(finalText = null, word = "Done") {
+      endActivity();
+      showEnd(word);
+      finishRuns();
       if (finalText !== null) {
         const cleanedFinal = cleanMessageContent(finalText);
         if (cleanedFinal) {
           if (curSegType === "md" && curMdEl && curRawMd.trim()) {
             const cleanedCur = cleanMessageContent(curRawMd);
-            curMdEl.innerHTML = cleanedCur ? formatMd(cleanedCur) : formatMd(cleanedFinal);
+            setMd(curMdEl, cleanedCur || cleanedFinal);
           } else {
             const md = ensureMdSeg();
             curRawMd = finalText;
-            md.innerHTML = formatMd(cleanedFinal);
+            setMd(md, cleanedFinal);
           }
         }
       } else if (curSegType === "md" && curMdEl && curRawMd) {
         const cleanedCur = cleanMessageContent(curRawMd);
-        curMdEl.innerHTML = cleanedCur ? formatMd(cleanedCur) : "";
+        setMd(curMdEl, cleanedCur);
       }
       renderFilesChangedCard(fcSlot, changedFilesMap);
     },
     setError(msg) {
-      hideLoading();
+      endActivity();
+      finishRuns();
       const md = ensureMdSeg();
       md.innerHTML = `<p style="color:var(--accent-red);">${escapeHtml(msg)}</p>`;
     },
@@ -2890,12 +3480,16 @@ function renderComposerChangesBar(changes) {
     ? changes
     : (Array.isArray(state.turnChanges) ? state.turnChanges : []);
   state.turnChanges = list;
+  renderSessionCards();
   if (!list.length) {
     hideComposerChangesBar();
     return;
   }
   if (wrap) wrap.classList.remove("hidden");
-  if (lbl) lbl.textContent = `Changes (${list.length})`;
+  if (lbl) {
+    const n = (key) => list.reduce((sum, c) => sum + Number(c[key] || 0), 0);
+    lbl.innerHTML = `${list.length} file${list.length === 1 ? "" : "s"} <span class="fc-add">+${n("added")}</span> <span class="fc-del">-${n("removed")}</span>`;
+  }
   if (btn && !btn.dataset.chgWired) {
     btn.dataset.chgWired = "1";
     btn.addEventListener("click", () => {
@@ -2946,9 +3540,8 @@ function renderComposerChangesBar(changes) {
   bar.querySelectorAll("[data-chg-one]").forEach((btn) => {
     btn.addEventListener("click", () => resolveTurnChanges(btn.dataset.chgOne, [btn.dataset.chgTarget]));
   });
-  const cs = document.getElementById("chat-scroll");
-  if (cs) cs.scrollTop = cs.scrollHeight;
   syncChatBottomPadding();
+  stickToBottom();
 }
 
 async function resolveTurnChanges(mode, paths) {
@@ -3141,9 +3734,10 @@ function stopActiveGeneration() {
     state.activeAbortController = null;
   }
   if (state.activeTurnCard) {
-    try { state.activeTurnCard.setDone(null); } catch (_) {}
+    try { state.activeTurnCard.setDone(null, "Stopped"); } catch (_) {}
     state.activeTurnCard = null;
   }
+  state.running = null;
   setGeneratingUI(false);
   renderWorkspacesSidebar();
   toast("Generation stopped");
@@ -3154,6 +3748,9 @@ async function dispatchAgentPrompt(promptText, attachedImages = null) {
     ? attachedImages
     : (state.attachedImages || []).slice();
   if (!promptText && !imgsToSend.length) return;
+  // Sent while a conversation or project still opens: it belongs to that one.
+  await opening.catch(() => {});
+  await projectReady;
   if (state.isGenerating) return;
   const finalPrompt = promptText || "Describe and analyze the attached image(s).";
 
@@ -3177,8 +3774,12 @@ setGeneratingUI(true);
   renderWorkspacesSidebar();
   const activeMeta = findModelMeta(state.activeProvider, state.activeModel);
   const supportsThinking = Boolean(activeMeta?.thinking && Array.isArray(activeMeta.levels) && activeMeta.levels.length > 0);
-  const card = createAssistantTurnCard(activeMeta?.name || state.activeModel, state.mode, supportsThinking);
+  const card = createAssistantTurnCard(activeMeta?.name || state.activeModel, state.mode, supportsThinking, true);
   state.activeTurnCard = card;
+  const run = { tabId: curTab?.tabId, sessionId: state.activeSessionId, card, todos: [], changes: [], away: null, context: null };
+  state.running = run;
+  renderTopbarTabs();
+  renderWorkspacesSidebar();
 
   let receivedAnyEvent = false;
   try {
@@ -3228,11 +3829,16 @@ setGeneratingUI(true);
         receivedAnyEvent = true;
         const ev = JSON.parse(rawEv.slice(6));
         if (ev.type === "meta" && ev.session_id) {
-          state.activeSessionId = ev.session_id;
+          run.sessionId = ev.session_id;
+          if (!run.away) state.activeSessionId = ev.session_id;
           if (curTab) curTab.sessionId = ev.session_id;
           renderWorkspacesSidebar();
         }
         else if (ev.type === "thinking") card.appendThinking(ev.text || "");
+        else if (ev.type === "context") {
+          run.context = { messages: ev.messages, chars: 0 };
+          paintContextSoon();
+        }
         else if (ev.type === "tool_streaming") card.streamTool(ev);
         else if (ev.type === "browser_event") {
           if (ev.running && state.secondaryView !== "browser") {
@@ -3264,39 +3870,54 @@ setGeneratingUI(true);
           }
         }
         else if (ev.type === "tool_start") card.startTool(ev);
-        else if (ev.type === "tool_finish") { card.finishTool(ev); const cs = document.getElementById("chat-scroll"); if (cs) cs.scrollTop = cs.scrollHeight; }
-else if (ev.type === "todo_update") renderComposerTodoBar(ev.todos || []);
+        else if (ev.type === "tool_finish") {
+          card.finishTool(ev);
+          stickToBottom();
+        }
+else if (ev.type === "todo_update") {
+          run.todos = ev.todos || [];
+          if (!run.away) renderComposerTodoBar(run.todos);
+        }
         else if (ev.type === "file_changes") {
           const incoming = Array.isArray(ev.changes) ? ev.changes : [];
           if (ev.turn_id) state.turnChangesTurnId = String(ev.turn_id);
-          const merged = Array.isArray(state.turnChanges) ? [...state.turnChanges] : [];
+          const merged = [...run.changes];
           for (const ch of incoming) {
             const p = String(ch.path || "");
             if (p && !merged.some((c) => String(c.path || "") === p)) merged.push(ch);
           }
-          renderComposerChangesBar(merged);
+          run.changes = merged;
+          if (!run.away) renderComposerChangesBar(merged);
         }
-        else if (ev.type === "approval_request") showApprovalBar(ev);
+        else if (ev.type === "approval_request") {
+          card.setActivity("Waiting for your approval");
+          showApprovalBar(ev);
+        }
         else if (ev.type === "diff_proposal") card.showDiff(ev.diff);
         else if (ev.type === "shot_captured") card.addShotCapture(ev);
         else if (ev.type === "token") {
           card.appendToken(ev.text || "");
-          const cs = document.getElementById("chat-scroll");
-          if (cs && cs.scrollHeight - cs.scrollTop - cs.clientHeight < 220) cs.scrollTop = cs.scrollHeight;
+          if (run.context) {
+            run.context.chars += (ev.text || "").length;
+            paintContextSoon();
+          }
         }
 else if (ev.type === "done") {
           card.setDone(ev.text || null);
           if (Array.isArray(ev.turn_changes)) {
-            state.turnChanges = ev.turn_changes;
+            run.changes = ev.turn_changes;
             if (ev.turn_id) state.turnChangesTurnId = String(ev.turn_id);
-            renderComposerChangesBar(ev.turn_changes);
+            if (!run.away) {
+              state.turnChanges = ev.turn_changes;
+              renderComposerChangesBar(ev.turn_changes);
+            }
           }
           document.getElementById("composer-approval-bar")?.classList.add("hidden");
           document.querySelector(".composer-shell-frame")?.classList.remove("hidden");
-          const cs = document.getElementById("chat-scroll");
-          if (cs) cs.scrollTop = cs.scrollHeight;
+          stickToBottom();
           if (ev.session_id) {
-            state.activeSessionId = ev.session_id;
+            run.sessionId = ev.session_id;
+            if (!run.away) state.activeSessionId = ev.session_id;
             if (curTab) curTab.sessionId = ev.session_id;
           }
         } else if (ev.type === "error") {
@@ -3306,14 +3927,15 @@ else if (ev.type === "done") {
         }
       }
     }
+    scheduleContextRefresh();
     await refreshBootstrap().catch(() => {});
   } catch (err) {
     if (err?.name === "AbortError") {
-      card.setDone(null);
+      card.setDone(null, "Stopped");
       toast("Generation stopped");
     } else if (/failed to fetch|networkerror|load failed/i.test(String(err?.message || ""))) {
       if (receivedAnyEvent) {
-        card.setDone(null);
+        card.setDone(null, "Interrupted");
         toast("Stream interrupted by bridge");
       } else {
         card.setError("Connection to Desktop bridge failed (Failed to fetch). Ensure CMDAI Desktop is running and retry.");
@@ -3322,19 +3944,158 @@ else if (ev.type === "done") {
       card.setError(err.message);
     }
   } finally {
+    card.endActivity();
     state.activeAbortController = null;
     state.activeStreamReader = null;
     state.activeTurnCard = null;
+    if (state.running === run) state.running = null;
     setGeneratingUI(false);
     renderWorkspacesSidebar();
+    if (!ctrl.signal.aborted || state.queueSendNow) setTimeout(drainPromptQueue, 0);
+    state.queueSendNow = false;
+    if (document.hidden) {
+      document.title = "\u25CF Done \u00B7 CMDAI CODE";
+      document.addEventListener("visibilitychange", () => (document.title = "CMDAI CODE"), { once: true });
+    }
   }
+}
+
+/* ================= QUEUE, SHELL, SUMMARY =================
+   What the CLI input can do besides sending a message. */
+
+const queueHere = () => (state.promptQueue || []).filter((q) => q.tabId === state.activeTabId);
+
+function renderPromptQueue() {
+  const host = document.getElementById("composer-queue");
+  const items = queueHere();
+  host.classList.toggle("hidden", !items.length);
+  host.innerHTML = items
+    .map((q, i) => `<div class="cq-row"><span class="cq-text" title="${escapeHtml(q.text)}">${escapeHtml(q.text || "Image")}</span><button type="button" data-cq="now" data-i="${i}">Send now</button><button type="button" data-cq="edit" data-i="${i}">Edit</button><button type="button" data-cq="drop" data-i="${i}">Remove</button></div>`)
+    .join("");
+  host.querySelectorAll("[data-cq]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const item = items[Number(b.dataset.i)];
+      state.promptQueue = state.promptQueue.filter((q) => q !== item);
+      if (b.dataset.cq === "now") {
+        state.promptQueue.unshift(item);
+        if (state.isGenerating) {
+          state.queueSendNow = true;
+          stopActiveGeneration();
+        } else drainPromptQueue();
+      } else if (b.dataset.cq === "edit") {
+        const inp = document.getElementById("composer-input");
+        inp.value = item.text;
+        state.attachedImages = item.images;
+        renderPinnedChips();
+        autoResizeComposer();
+        inp.focus();
+      }
+      renderPromptQueue();
+    })
+  );
+  syncChatBottomPadding();
+}
+
+function drainPromptQueue() {
+  if (state.isGenerating) return;
+  const next = queueHere()[0];
+  if (!next) return;
+  state.promptQueue = state.promptQueue.filter((q) => q !== next);
+  renderPromptQueue();
+  dispatchAgentPrompt(next.text, next.images);
+}
+
+const promptHistory = { items: JSON.parse(localStorage.getItem("cmdai_prompt_history") || "[]"), at: -1, draft: "" };
+
+function rememberPrompt(text) {
+  promptHistory.at = -1;
+  if (!text) return;
+  promptHistory.items = [...promptHistory.items.filter((t) => t !== text), text].slice(-100);
+  localStorage.setItem("cmdai_prompt_history", JSON.stringify(promptHistory.items));
+}
+
+// Up and Down walk through sent prompts, but only when the caret can't move further.
+function walkPromptHistory(inp, dir) {
+  const h = promptHistory;
+  const edge = dir < 0 ? !inp.value.slice(0, inp.selectionStart).includes("\n") : !inp.value.slice(inp.selectionEnd).includes("\n");
+  if (!edge || (h.at < 0 && (dir > 0 || !h.items.length))) return false;
+  if (h.at < 0) {
+    h.draft = inp.value;
+    h.at = h.items.length;
+  }
+  h.at = Math.max(0, h.at + dir);
+  if (h.at >= h.items.length) h.at = -1;
+  inp.value = h.at < 0 ? h.draft : h.items[h.at];
+  autoResizeComposer();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+  return true;
+}
+
+async function runShellLine(command) {
+  document.getElementById("hero-welcome").classList.add("hidden-hero");
+  appendUserBubble(`!${command}`, "", []);
+  const card = createAssistantTurnCard("Terminal", "shell", false, true);
+  setGeneratingUI(true);
+  card.startTool({ id: "sh", name: "command", args: { command } });
+  try {
+    const r = await fetch("/api/terminal/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ command }) });
+    const d = await r.json();
+    const out = [d.stdout, d.stderr].filter(Boolean).join("\n").trim() || d.detail || "(No output)";
+    card.finishTool({ id: "sh", name: "command", ok: Boolean(d.ok), preview: out === "(No output)" ? "No output" : out, duration_ms: d.duration_ms });
+    card.setDone(null);
+    const run = card.el.querySelector(".steps")?._run;
+    if (run) {
+      if (run.el.classList.contains("folded")) run.user = false;
+      applyStepFold(run);
+      run.el.querySelector(".cli-tool-block").classList.add("expanded");
+    }
+  } catch (err) {
+    card.setError(`Couldn't run the command: ${err.message}`);
+  } finally {
+    setGeneratingUI(false);
+    drainPromptQueue();
+  }
+}
+
+async function summarizeChat(focus = "") {
+  if (!state.activeSessionId || !document.querySelector("#chat-messages > *")) {
+    toast("There's no conversation to summarize yet");
+    return false;
+  }
+  const card = createAssistantTurnCard(findModelMeta(state.activeProvider, state.activeModel)?.name || state.activeModel, "summary", false, true);
+  card.setActivity("Summarizing the conversation");
+  setGeneratingUI(true);
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/summarize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ focus, provider: state.activeProvider, model: state.activeModel }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || "The conversation couldn't be summarized");
+    card.setDone(d.summary);
+    toast("Context freed. The conversation continues from this summary.", "ok");
+    scheduleContextRefresh();
+    return true;
+  } catch (err) {
+    card.setError(err.message);
+    return false;
+  } finally {
+    setGeneratingUI(false);
+  }
+}
+
+async function loadCustomCommands() {
+  const d = await fetch("/api/extensions/custom").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  state.customCommands = (d?.commands || []).map((c) => ({ cmd: c.name, icon: "sparkles", desc: c.description || "Custom command" }));
 }
 
 async function sendPrompt() {
   const inp = document.getElementById("composer-input");
   const raw = (inp?.value || "").trim();
   const hasImgs = (state.attachedImages || []).length > 0;
-  if ((!raw && !hasImgs) || state.isGenerating) return;
+  if (!raw && !hasImgs) return;
+  rememberPrompt(raw);
 
   if (raw.startsWith("/")) {
     const handled = await runSlashCommand(raw);
@@ -3347,6 +4108,18 @@ async function sendPrompt() {
 
   inp.value = "";
   autoResizeComposer();
+
+  if (state.isGenerating) {
+    state.promptQueue = [...(state.promptQueue || []), { text: raw, images: state.attachedImages || [], tabId: state.activeTabId }];
+    state.attachedImages = [];
+    renderPinnedChips();
+    renderPromptQueue();
+    return;
+  }
+  if (/^(!|\$ )/.test(raw) && raw.replace(/^(!|\$ )/, "").trim()) return runShellLine(raw.replace(/^(!|\$ )/, "").trim());
+  // Same limit as the CLI: summarize before the context runs out.
+  const ctx = state.contextInfo;
+  if (ctx?.compact_at && ctx.pct >= ctx.compact_at && state.activeSessionId) await summarizeChat();
 
   // Immediately show the new session tile in the sidebar under the active project / Without Project
   if (raw && (!state.activeSessionId || !(state.sessions || []).some((s) => s.id === state.activeSessionId))) {
@@ -3365,7 +4138,7 @@ async function sendPrompt() {
       ...(state.sessions || []).filter((s) => s.id !== tempId),
     ];
     state.expandedWorkspaces.add(isScratch ? "__scratch__" : normalizePathKey(state.workdir));
-    renderSessions();
+    renderWorkspacesSidebar();
   }
 
   await dispatchAgentPrompt(raw);
@@ -3374,13 +4147,14 @@ async function sendPrompt() {
 /* ================= SETTINGS & PROJECT PANES ================= */
 
 function openSettingsAtTab(tabId) {
-  renderSettingsProjectsNav();
   document.getElementById("settings-overlay")?.classList.remove("hidden");
-  document.querySelectorAll(".settings-tab, #settings-projects-nav .ag-sb-item").forEach((t) => t.classList.remove("active"));
+  document.querySelectorAll(".settings-tab").forEach((t) => t.classList.remove("active"));
   document.querySelectorAll(".settings-pane").forEach((p) => p.classList.remove("active"));
   document.querySelector(`.settings-tab[data-stab="${tabId}"]`)?.classList.add("active");
   document.getElementById(`stab-${tabId}`)?.classList.add("active");
   if (tabId === "permissions") loadToolsCatalog();
+  if (tabId === "usage") loadUsage();
+  if (tabId === "oauth") loadOauthPane();
 }
 
 function openRulesModal() {
@@ -3491,186 +4265,6 @@ function insertRulesSnippet(kind) {
   ta.focus();
 }
 
-function openNewProjectPane() {
-  document.getElementById("settings-overlay")?.classList.remove("hidden");
-  document.querySelectorAll(".settings-tab, #settings-projects-nav .ag-sb-item").forEach((t) => t.classList.remove("active"));
-  document.querySelectorAll(".settings-pane").forEach((p) => p.classList.remove("active"));
-  document.getElementById("stab-new-project")?.classList.add("active");
-
-  const nameInp = document.getElementById("new-proj-name-input");
-  const pathInp = document.getElementById("new-proj-path-input");
-  if (nameInp) nameInp.value = "";
-  if (pathInp) {
-    pathInp.value = "";
-    if (!mobileUI.isMobile) setTimeout(() => pathInp.focus(), 40);
-  }
-
-  const candHost = document.getElementById("new-proj-candidates-list");
-  if (candHost) {
-    const activeKey = normalizePathKey(state.workdir);
-    const others = (state.workspaces || []).filter((w) => normalizePathKey(w.path) !== activeKey);
-    if (!others.length) {
-      candHost.innerHTML = `<div class="ag-card-row"><div class="ag-row-desc">No other workspaces indexed yet — enter a path above to create or open a project.</div></div>`;
-    } else {
-      candHost.innerHTML = "";
-      others.forEach((w) => {
-        const row = document.createElement("div");
-        row.className = "ag-card-row";
-        row.innerHTML = `
-          <div>
-            <div class="ag-row-title">${escapeHtml(projectDisplayName(w))}</div>
-            <div class="ag-row-desc" style="font-family:var(--font-mono);">${escapeHtml(w.path)}</div>
-          </div>
-          <button class="ed-action-btn compact">Open Project</button>
-        `;
-        row.querySelector("button").addEventListener("click", async () => {
-          if (await switchWorkspacePath(w.path, false)) {
-            openProjectSettings(w.path);
-          }
-        });
-        candHost.appendChild(row);
-      });
-    }
-  }
-}
-
-async function openProjectSettings(wsPath = null, opts = {}) {
-  const target = wsPath || state.workdir || state.workspaces[0]?.path || "";
-  state.selectedProjectSettingsPath = target;
-  renderSettingsProjectsNav();
-  document.getElementById("settings-overlay")?.classList.remove("hidden");
-  document.querySelectorAll(".settings-tab").forEach((t) => t.classList.remove("active"));
-  document.querySelectorAll(".settings-pane").forEach((p) => p.classList.remove("active"));
-  document.getElementById("stab-project")?.classList.add("active");
-  await renderProjectSettingsPane(target, opts);
-}
-
-function renderSettingsProjectsNav() {
-  const nav = document.getElementById("settings-projects-nav");
-  if (!nav) return;
-  nav.innerHTML = "";
-  const selKey = normalizePathKey(state.selectedProjectSettingsPath || state.workdir);
-  (state.workspaces || []).forEach((w) => {
-    const k = normalizePathKey(w.path);
-    const btn = document.createElement("button");
-    btn.className = `ag-sb-item${k === selKey && document.getElementById("stab-project")?.classList.contains("active") ? " active" : ""}`;
-    btn.dataset.projPath = w.path;
-    btn.textContent = projectDisplayName(w);
-    btn.addEventListener("click", () => openProjectSettings(w.path));
-    nav.appendChild(btn);
-  });
-}
-
-async function renderProjectSettingsPane(wsPath, opts = {}) {
-  const ws = (state.workspaces || []).find((w) => normalizePathKey(w.path) === normalizePathKey(wsPath)) || {
-    name: wsPath.split(/[\\/]/).filter(Boolean).pop() || "Project",
-    path: wsPath,
-  };
-  const titleEl = document.getElementById("proj-settings-title");
-  if (titleEl) titleEl.textContent = projectDisplayName(ws);
-
-  const foldersHost = document.getElementById("proj-folders-list");
-  if (foldersHost) {
-    const isAct = normalizePathKey(ws.path) === normalizePathKey(state.workdir);
-    const shortSeg = ws.path.split(/[\\/]/).filter(Boolean).pop() || ws.path;
-    foldersHost.innerHTML = `
-      <div class="proj-folder-item">
-        <div class="proj-folder-left">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"/></svg>
-          <strong>${escapeHtml(shortSeg)}/</strong>
-          <span class="proj-folder-path">${escapeHtml(ws.path)}</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px;">
-          ${
-            isAct
-              ? `<span class="cap-tag" style="color:var(--accent-blue);background:var(--accent-blue-soft);border-color:var(--accent-blue-border);">Active</span>`
-              : `<button class="ed-action-btn compact btn-switch-proj-here">Open Workspace</button>`
-          }
-        </div>
-      </div>
-    `;
-    foldersHost.querySelector(".btn-switch-proj-here")?.addEventListener("click", async () => {
-      if (await switchWorkspacePath(ws.path)) {
-        await renderProjectSettingsPane(ws.path);
-      }
-    });
-  }
-
-  const addForm = document.getElementById("proj-add-folder-form");
-  if (addForm) {
-    addForm.classList.toggle("hidden", !opts.expandAddFolder);
-  }
-
-  const custStatus = document.getElementById("proj-customizations-status");
-  const custList = document.getElementById("proj-customizations-list");
-  const countEl = document.getElementById("proj-skills-count");
-  const skillsList = document.getElementById("proj-skills-list");
-
-  try {
-    const resp = await fetch(`/api/project/details?path=${encodeURIComponent(ws.path)}`);
-    const det = await resp.json();
-    const realCustoms = det.customizations || [];
-    const realSkills = det.skills || [];
-
-    if (custStatus) {
-      custStatus.textContent = realCustoms.length
-        ? `${realCustoms.length} project rule/command customization file(s) found.`
-        : "There are no workspace rule or command customizations in this folder.";
-    }
-    if (custList) {
-      custList.innerHTML = "";
-      realCustoms.forEach((c) => {
-        const row = document.createElement("div");
-        row.className = "proj-custom-row clickable";
-        row.title = `Click to read ${c.path}`;
-        row.innerHTML = `
-          <div><strong>${escapeHtml(c.name)}</strong> <span class="ag-skill-badge">${escapeHtml(c.kind)}</span></div>
-          <span style="font-family:var(--font-mono);color:var(--text-muted);">${escapeHtml(c.path)}</span>
-        `;
-        row.addEventListener("click", () => {
-          const pNorm = String(c.path || "").replace(/\\/g, "/");
-          if (pNorm === "AGENTS.md") {
-            openRulesModal();
-          } else {
-            openCustomizationReader(c.name, c.path);
-          }
-        });
-        custList.appendChild(row);
-      });
-    }
-
-    if (countEl) countEl.textContent = String(realSkills.length);
-    if (skillsList) {
-      skillsList.classList.toggle("hidden", state.skillsCollapsed);
-      if (!realSkills.length) {
-        skillsList.innerHTML = `
-          <div class="ag-card-row">
-            <div>
-              <div class="ag-row-title">No workspace skills defined</div>
-              <div class="ag-row-desc">Add markdown skills inside <code>.cmdaicode/skills/</code> in this repository to enable project-specific skills.</div>
-            </div>
-          </div>`;
-      } else {
-        skillsList.innerHTML = realSkills
-          .map(
-            (sk) => `
-            <div class="ag-card-row">
-              <div>
-                <div class="ag-row-title">${escapeHtml(sk.name)}<span class="ag-skill-badge">${escapeHtml(sk.scope)}</span></div>
-                <div class="ag-row-desc">${escapeHtml(sk.desc)}</div>
-              </div>
-            </div>`
-          )
-          .join("");
-      }
-    }
-  } catch {
-    if (custStatus) custStatus.textContent = "Could not inspect project customizations.";
-    if (countEl) countEl.textContent = "0";
-    if (skillsList) skillsList.innerHTML = "";
-  }
-}
-
 async function runSlashCommand(rawInput) {
   const tokens = rawInput.trim().split(/\s+/);
   const cmd = (tokens[0] || "").toLowerCase();
@@ -3690,6 +4284,11 @@ async function runSlashCommand(rawInput) {
     case "/hf":
       openModelsView("hf");
       return true;
+    case "/pull":
+    case "/installmodels":
+      openModelsView("hf");
+      return true;
+    case "/voice":
     case "/voicemodel":
       openModelsView("voice");
       return true;
@@ -3719,7 +4318,8 @@ async function runSlashCommand(rawInput) {
     }
     case "/thinking": {
       const lvl = arg.toLowerCase();
-      if (["off", "low", "medium", "high"].includes(lvl)) {
+      const offered = findModelMeta(state.activeProvider, state.activeModel).levels || [];
+      if (lvl === "off" || offered.includes(lvl)) {
         state.reasoningLevel = lvl;
         await fetch("/api/settings/general", {
           method: "POST",
@@ -3749,6 +4349,7 @@ async function runSlashCommand(rawInput) {
       document.getElementById("btn-expand-sidebar")?.classList.add("hidden");
       toast(`${state.sessions.length} conversations across ${state.workspaces.length} projects`);
       return true;
+    case "/tunel":
     case "/tunnel":
       if (arg.toLowerCase() === "stop") await stopShareTunnels();
       else await openShareTunnelModal("tunnel");
@@ -3756,6 +4357,7 @@ async function runSlashCommand(rawInput) {
     case "/share":
       await openShareTunnelModal("share");
       return true;
+    case "/spectate":
     case "/live":
       if (arg.toLowerCase() === "stop") await stopShareTunnels();
       else await openShareTunnelModal("live");
@@ -3817,10 +4419,6 @@ async function runSlashCommand(rawInput) {
     case "/review":
       await openSecondaryPanel("review");
       return true;
-    case "/verify":
-      await openSecondaryPanel("terminal");
-      toast(arg ? `Run in terminal: ${arg}` : "Terminal opened — run your test command (e.g. pytest -q, npm test, cargo check)");
-      return true;
     case "/revert":
     case "/checkpoints":
       await openSecondaryPanel("checkpoints");
@@ -3828,26 +4426,32 @@ async function runSlashCommand(rawInput) {
       return true;
     case "/branch":
     case "/git":
-      await populateBranchPopover();
-      toggleComposerPopover("popover-branch", true, true);
+      await openBranchPopover();
       return true;
     case "/worktree":
-      toast("Isolated worktrees are created in CLI/TUI (`cmdai --worktree` or `/worktree create|merge|remove`) or via `subagent` with `worktree: true`.");
+      await openBranchPopover();
+      return true;
+    case "/side":
+      await toggleSideChat(arg);
       return true;
     case "/commit":
       await dispatchAgentPrompt("Inspect git status and git diff, then propose a concise conventional commit message.");
       return true;
     case "/summarize":
-      await dispatchAgentPrompt("Summarize the key decisions, files changed, and next steps from this conversation into a concise handoff.");
+      if (state.isGenerating) toast("Wait for the reply to finish, then summarize");
+      else await summarizeChat(arg);
       return true;
     case "/ctx":
-      await openContextModal();
+      openContextPopover();
+      ctxPinned = true;
       return true;
     case "/map":
       await openSecondaryPanel("map");
       return true;
+    case "/status":
     case "/stats":
-      await openStatsModal();
+      openContextPopover();
+      ctxPinned = true;
       return true;
     case "/settings":
     case "/params":
@@ -3908,7 +4512,7 @@ async function runSlashCommand(rawInput) {
       return true;
     }
     case "/mcp":
-      await openSecondaryPanel("mcp");
+      openSettingsAtTab("mcp");
       return true;
     case "/system":
       await openSystemPromptModal();
@@ -3920,8 +4524,7 @@ async function runSlashCommand(rawInput) {
       await openPluginsModal();
       return true;
     case "/oauth":
-      showToast("OAuth Accounts: manage connected OpenRouter / GitHub Copilot / OpenCode Zen accounts via /oauth in TUI or Settings.");
-      await openSecondaryPanel("settings");
+      openSettingsAtTab("oauth");
       return true;
     case "/loop": {
       const lm = document.getElementById("loop-modal");
@@ -3930,11 +4533,9 @@ async function runSlashCommand(rawInput) {
       if (lm) lm.style.display = "flex";
       return true;
     }
-    case "/summarizing":
-      showToast("Context Summarizing: auto-compacts long sessions.");
-      return true;
+    case "/activity":
     case "/usage":
-      await openSecondaryPanel("stats");
+      openSettingsAtTab("usage");
       return true;
     case "/memory":
       await openMemoryModal();
@@ -3951,13 +4552,10 @@ async function runSlashCommand(rawInput) {
       return true;
     case "/cd":
       if (arg) await switchWorkspacePath(arg);
-      else openNewProjectPane();
+      else openNewProjectDialog();
       return true;
     case "/terminal":
       await openSecondaryPanel("terminal");
-      return true;
-    case "/sync":
-      await openSecondaryPanel("sync");
       return true;
     case "/exit":
       closeSecondaryPanel();
@@ -3966,8 +4564,13 @@ async function runSlashCommand(rawInput) {
       closeAllParityModals();
       toast("Closed panels and modals");
       return true;
-    default:
-      return false;
+    default: {
+      if (!(state.customCommands || []).some((c) => c.cmd === cmd) || state.isGenerating) return false;
+      const d = await fetch("/api/extensions/custom/expand", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: cmd, arg }) }).then((r) => r.json()).catch(() => null);
+      if (!d?.ok) return false;
+      await dispatchAgentPrompt(d.prompt);
+      return true;
+    }
   }
 }
 
@@ -3990,6 +4593,25 @@ async function cycleThinkingLevel() {
   await saveActiveModelSettings(state.activeProvider, state.activeModel);
   syncReasoningUI(meta);
   toast(`Thinking effort: ${state.reasoningLevel}`);
+}
+
+// Choosing a project: the label changes at once, and a chat of another project stays in its own tab.
+async function pickProject(path) {
+  closeAllComposerPopovers();
+  if (normalizePathKey(path) === normalizePathKey(state.workdir) && !state.scratchNoProject) return true;
+  if (state.isGenerating) {
+    toast("Wait for the reply to finish, then switch the project");
+    return false;
+  }
+  const label = document.getElementById("ctx-workdir-label");
+  const before = label.textContent;
+  label.textContent = projectDisplayName((state.workspaces || []).find((w) => normalizePathKey(w.path) === normalizePathKey(path)) || { path, name: path.split(/[\\/]/).filter(Boolean).pop() });
+  label.parentElement.classList.add("busy");
+  const ok = await switchWorkspacePath(path).catch(() => false);
+  label.parentElement.classList.remove("busy");
+  if (!ok) label.textContent = before;
+  else if (document.querySelector("#chat-messages > *")) startNewConversation(true);
+  return ok;
 }
 
 function populateWorkdirPopover() {
@@ -4028,7 +4650,7 @@ function populateWorkdirPopover() {
         ordered.push(w);
       }
     }
-    items = ordered.slice(0, 5);
+    items = ordered;
   }
 
   list.innerHTML = "";
@@ -4039,30 +4661,14 @@ function populateWorkdirPopover() {
 
   items.forEach((w) => {
     const active = normalizePathKey(w.path) === activeKey;
-    const row = document.createElement("div");
-    row.className = "wd-row";
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `wd-row${active ? " active" : ""}`;
     row.title = w.path;
-    row.innerHTML = `
-      <div class="wd-row-left">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"/></svg>
-        <span>${escapeHtml(projectDisplayName(w))}</span>
-      </div>
-      <div class="wd-row-actions">
-        ${active ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text-primary)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></svg>` : ""}
-        <button class="wd-gear-btn" type="button" title="Project Settings">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z"/><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"/></svg>
-        </button>
-      </div>
-    `;
-    row.querySelector(".wd-gear-btn")?.addEventListener("click", (e) => {
+    row.innerHTML = `<span class="wd-ico">${PROJ_ICON}</span><span class="wd-text"><b>${escapeHtml(projectDisplayName(w))}</b><small>${escapeHtml(w.path)}</small></span>${active ? '<svg class="wd-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="Open now"><path d="M5 12l5 5l10 -10"/></svg>' : ""}`;
+    row.addEventListener("click", (e) => {
       e.stopPropagation();
-      closeAllComposerPopovers();
-      openProjectSettings(w.path);
-    });
-    row.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      closeAllComposerPopovers();
-      await switchWorkspacePath(w.path);
+      pickProject(w.path);
     });
     list.appendChild(row);
   });
@@ -4154,6 +4760,7 @@ async function populateBranchPopover() {
   });
   nbInp?.addEventListener("click", (e) => e.stopPropagation());
   list.appendChild(newBrForm);
+  await populateWorktrees();
 }
 
 async function selectActiveModel(providerId, modelId, explicitReasoning = null) {
@@ -4164,7 +4771,13 @@ async function selectActiveModel(providerId, modelId, explicitReasoning = null) 
   state.visibleModels.add(modelKey(providerId, modelId));
   localStorage.setItem("cmdai_visible_models", JSON.stringify(Array.from(state.visibleModels)));
 
+  const ms = state.bootstrap?.models_state;
+  if (ms) Object.assign(ms, { active_provider: providerId, active_model: modelId });
+  syncReasoningUI(findModelMeta(providerId, modelId));
+  updateModelLabels();
+
   const freshMeta = await ensureModelMeta(providerId, modelId);
+  if (providerId !== state.activeProvider || modelId !== state.activeModel) return; // picked another one meanwhile
   syncReasoningUI(freshMeta);
   updateModelLabels();
   await saveActiveModelSettings(providerId, modelId);
@@ -4190,21 +4803,43 @@ async function toggleModelVisibility(providerId, modelId, forceVisible = null) {
   const next = forceVisible !== null ? forceVisible : !state.visibleModels.has(k);
   if (next) state.visibleModels.add(k);
   else state.visibleModels.delete(k);
-  await persistVisibleModels();
   const vc = document.getElementById("models-visible-count");
-  if (vc) vc.textContent = String(state.visibleModels.size);
+  if (vc) vc.textContent = String(pickerCount());
+  await persistVisibleModels();
 }
 
 /* Antigravity-Style Model Picker Directly Above Model Button with Hover Submenu */
-async function populateModelPopover() {
-  const listHost = document.getElementById("pop-models-list");
-  const submenu = document.getElementById("model-hover-submenu");
-  const providers = getAllProviders();
-  if (!listHost) return;
+function populateModelPopover() {
+  renderModelMenu(document.getElementById("popover-model"), {
+    provider: state.activeProvider,
+    model: state.activeModel,
+    level: state.reasoningLevel,
+    pick: (p, m, lvl) => selectActiveModel(p, m, lvl),
+  });
+}
 
+/* Used by the main and the side chat. `lead` is an optional first row. */
+function renderModelMenu(popBox, { provider: curProvider, model: curModel, level: curLevel, pick, lead = null }) {
+  const listHost = popBox.querySelector(".pop-models-list");
+  const submenu = popBox.querySelector(".hover-flyout-submenu");
+  const providers = connectedProviders();
   if (submenu) submenu.classList.add("hidden");
   listHost.innerHTML = "";
-  const activeKey = modelKey(state.activeProvider, state.activeModel);
+  const check = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></svg>`;
+  if (lead) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `model-opt-row${lead.active ? " active" : ""}`;
+    row.innerHTML = `<div class="model-opt-main"><span class="model-opt-title">${escapeHtml(lead.label)}</span></div>${lead.active ? `<div class="model-opt-caps">${check}</div>` : ""}`;
+    row.addEventListener("mouseenter", () => submenu?.classList.add("hidden"));
+    row.addEventListener("click", (e) => {
+      e.stopPropagation();
+      lead.pick();
+      closeAllComposerPopovers();
+    });
+    listHost.appendChild(row);
+  }
+  const activeKey = modelKey(curProvider, curModel);
 
   const allPairs = providers.flatMap((p) =>
     (p.models || [])
@@ -4213,15 +4848,15 @@ async function populateModelPopover() {
   );
 
   const candidates = allPairs.filter(({ key }) => state.visibleModels.has(key) || key === activeKey);
-  if (candidates.length === 0 && state.activeModel) {
-    const prov = providers.find((p) => p.id === state.activeProvider) || { id: state.activeProvider, name: state.activeProvider };
-    candidates.push({ provider: prov, model: findModelMeta(state.activeProvider, state.activeModel), key: activeKey });
+  if (candidates.length === 0 && curModel) {
+    const prov = providers.find((p) => p.id === curProvider) || { id: curProvider, name: curProvider };
+    candidates.push({ provider: prov, model: findModelMeta(curProvider, curModel), key: activeKey });
   }
 
   candidates.forEach(({ provider, model }) => {
-    const isActive = provider.id === state.activeProvider && model.id === state.activeModel;
+    const isActive = !lead?.active && provider.id === curProvider && model.id === curModel;
     const hasThinking = Boolean(model.thinking && Array.isArray(model.levels) && model.levels.length > 0);
-    const curEff = isActive ? state.reasoningLevel : (model.default_level || "medium");
+    const curEff = isActive ? curLevel : (model.default_level || "medium");
 
     const row = document.createElement("button");
     row.className = `model-opt-row${isActive ? " active" : ""}`;
@@ -4237,18 +4872,13 @@ async function populateModelPopover() {
       </div>
     `;
 
-    let hoverHideTimer = null;
-    const cancelHide = () => {
-      if (hoverHideTimer) {
-        clearTimeout(hoverHideTimer);
-        hoverHideTimer = null;
-      }
-    };
+    // Kept on the submenu: rows are redrawn, its listeners are not.
+    const cancelHide = () => clearTimeout(submenu?._hideTimer);
     if (submenu && !submenu.dataset.hoverBound) {
       submenu.dataset.hoverBound = "1";
       submenu.addEventListener("mouseenter", cancelHide);
       submenu.addEventListener("mouseleave", () => {
-        hoverHideTimer = setTimeout(() => submenu.classList.add("hidden"), 110);
+        submenu._hideTimer = setTimeout(() => submenu.classList.add("hidden"), 110);
       });
     }
 
@@ -4258,13 +4888,13 @@ async function populateModelPopover() {
       row.classList.add("hovered");
       if (!submenu) return;
       if (!hasThinking) {
-        hoverHideTimer = setTimeout(() => submenu.classList.add("hidden"), 80);
+        submenu._hideTimer = setTimeout(() => submenu.classList.add("hidden"), 80);
         return;
       }
       submenu.innerHTML = "";
       model.levels.forEach((lvl) => {
         const subRow = document.createElement("button");
-        const isSubAct = isActive && state.reasoningLevel === lvl;
+        const isSubAct = isActive && curLevel === lvl;
         subRow.className = `flyout-row${isSubAct ? " active" : ""}`;
         subRow.innerHTML = `
           <span>${escapeHtml(formatCapLabel(lvl))}</span>
@@ -4272,15 +4902,14 @@ async function populateModelPopover() {
         `;
         subRow.addEventListener("click", async (e) => {
           e.stopPropagation();
-          await selectActiveModel(provider.id, model.id, lvl);
           closeAllComposerPopovers();
+          await pick(provider.id, model.id, lvl);
         });
         submenu.appendChild(subRow);
       });
       const relTop = Math.max(4, row.offsetTop - listHost.scrollTop + listHost.offsetTop);
       submenu.style.top = `${relTop}px`;
       submenu.classList.remove("hidden");
-      const popBox = document.getElementById("popover-model");
       if (popBox) {
         const popRect = popBox.getBoundingClientRect();
         const subH = submenu.offsetHeight || 160;
@@ -4293,8 +4922,8 @@ async function populateModelPopover() {
 
     row.addEventListener("click", async (e) => {
       e.stopPropagation();
-      await selectActiveModel(provider.id, model.id);
       closeAllComposerPopovers();
+      await pick(provider.id, model.id);
     });
 
     listHost.appendChild(row);
@@ -4327,221 +4956,1510 @@ function populateThinkingPopover() {
   });
 }
 
-/* ================= FULL-STAGE MODELS & ENGINE (Dedicated Tabs: Show in Input, Engine, Providers) ================= */
+/* ================= MODELS (picker, providers, orchestrator, local engine, downloads, voice) ================= */
+
+const MODEL_NAV_PANES = {
+  show_in_input: "mpane-show-in-input",
+  providers: "mpane-providers",
+  provider: "mpane-provider",
+  add_provider: "mpane-add-provider",
+  orchestrator: "mpane-orchestrator",
+  engine: "mpane-engine",
+  hf: "mpane-hf",
+  voice: "mpane-voice",
+};
+
+const MX_STAR = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 17.75l-6.172 3.245l1.179 -6.873l-5 -4.867l6.9 -1l3.086 -6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873z"/></svg>`;
+
+/* ================= CONTEXT RING =================
+   Context use and session numbers, next to the thinking level. */
+
+let ctxTimer = 0;
+let ctxPinned = false; // opened by a click, so moving the mouse away keeps it
+
+function scheduleContextRefresh() {
+  clearTimeout(ctxTimer);
+  ctxTimer = setTimeout(refreshContextRing, 250);
+}
+
+async function refreshContextRing() {
+  const sid = state.activeSessionId || "";
+  try {
+    const resp = await fetch(`/api/context/inspect?session_id=${encodeURIComponent(sid)}`);
+    if (!resp.ok) return;
+    const info = await resp.json();
+    if (sid !== (state.activeSessionId || "")) return; // switched chats meanwhile
+    state.contextInfo = info;
+  } catch {
+    return; // the ring keeps its last value
+  }
+  paintContextRing();
+}
+
+// The saved conversation, or while the agent works what it holds right now.
+function contextNow() {
+  const info = state.contextInfo;
+  const live = state.running && !state.running.away ? state.running.context : null;
+  if (!info || !live) return info;
+  const tokens = live.messages + Math.round(live.chars / 4);
+  const breakdown = info.breakdown.map((r) => (r.label === "Conversation Messages" ? { ...r, tokens } : r));
+  const saved = info.breakdown.find((r) => r.label === "Conversation Messages")?.tokens || 0;
+  const total = info.total_tokens - saved + tokens;
+  return { ...info, breakdown, total_tokens: total, pct: Math.min(100, (total / Math.max(1, info.limit)) * 100) };
+}
+
+let ctxPaint = 0;
+function paintContextSoon() {
+  ctxPaint ||= setTimeout(() => {
+    ctxPaint = 0;
+    if (state.running) paintContextRing(); // afterwards the saved numbers take over
+  }, 250);
+}
+
+function paintContextRing() {
+  const now = contextNow();
+  if (!now) return;
+  const pct = Math.max(0, Math.min(100, Number(now.pct || 0)));
+  const btn = document.getElementById("btn-composer-context");
+  document.getElementById("ctx-ring-fill").setAttribute("stroke-dasharray", `${pct} 100`);
+  btn.classList.toggle("warn", pct >= 80 && pct < 95);
+  btn.classList.toggle("full", pct >= 95);
+  btn.setAttribute("aria-label", `Context: ${formatPct(pct)} used`);
+  if (!document.getElementById("popover-context").classList.contains("hidden")) renderContextPopover();
+}
+
+function formatPct(pct) {
+  return pct > 0 && pct < 1 ? "<1%" : `${Math.round(pct)}%`;
+}
+
+function formatTokens(n) {
+  const v = Number(n || 0);
+  if (v >= 1e6) return `${+(v / 1e6).toFixed(1)}M`;
+  return v >= 1000 ? `${+(v / 1000).toFixed(v < 10000 ? 1 : 0)}k` : String(v);
+}
+
+function renderContextPopover() {
+  const pop = document.getElementById("popover-context");
+  const d = contextNow();
+  if (!d) {
+    pop.innerHTML = `<div class="up-note">Context size isn't available right now.</div>`;
+    return;
+  }
+  const names = { "System Prompt & Tools": "System", "Conversation Messages": "Chat", "Project AGENTS.md": "AGENTS.md", "Persistent Memory": "Memory" };
+  const parts = (d.breakdown || []).filter((r) => r.tokens).map((r) => `${names[r.label] || r.label} ${formatTokens(r.tokens)}`);
+  const s = state.sessionStats;
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const chat = s?.user_turns ? [count(s.user_turns, "message"), s.tool_calls ? count(s.tool_calls, "tool call") : "", s.tokens_total ? `${formatTokens(s.tokens_in)} in, ${formatTokens(s.tokens_out)} out` : ""].filter(Boolean) : [];
+  const pct = Number(d.pct || 0);
+  pop.innerHTML = `
+    <div class="up-row"><span>Context</span><span class="up-dim">${formatTokens(d.total_tokens)} of ${formatTokens(d.limit)}</span><b>${formatPct(pct)}</b></div>
+    <div class="up-bar${pct >= 95 ? " full" : pct >= 80 ? " warn" : ""}"><i style="width:${pct ? Math.max(1, Math.min(100, pct)) : 0}%"></i></div>
+    <div class="up-dim">${escapeHtml(parts.join(" · "))}</div>
+    ${chat.length ? `<div class="up-row up-chat"><span>This chat</span></div><div class="up-dim">${escapeHtml(chat.join(" · "))}</div>` : ""}
+  `;
+}
+
+function closeContextPopover() {
+  ctxPinned = false;
+  document.getElementById("popover-context").classList.add("hidden");
+}
+
+async function openContextPopover() {
+  const pop = document.getElementById("popover-context");
+  if (!pop.classList.contains("hidden")) return;
+  closeAllComposerPopovers();
+  pop.classList.remove("hidden");
+  const sid = state.activeSessionId || "";
+  state.sessionStats = null;
+  renderContextPopover();
+  scheduleContextRefresh();
+  if (!sid) return;
+  const stats = await fetch(`/api/stats?session_id=${encodeURIComponent(sid)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!stats || sid !== state.activeSessionId) return;
+  state.sessionStats = stats;
+  renderContextPopover();
+}
+
+function bindContextRing() {
+  const wrap = document.getElementById("ctx-ring-wrap");
+  let leave = 0;
+  wrap.addEventListener("pointerenter", (e) => {
+    clearTimeout(leave);
+    if (e.pointerType === "mouse") openContextPopover();
+  });
+  wrap.addEventListener("pointerleave", (e) => {
+    if (e.pointerType === "mouse" && !ctxPinned) leave = setTimeout(closeContextPopover, 180);
+  });
+  wrap.addEventListener("click", (e) => e.stopPropagation());
+  document.getElementById("btn-composer-context").addEventListener("click", () => {
+    if (ctxPinned) return closeContextPopover();
+    openContextPopover();
+    ctxPinned = true;
+  });
+}
+
+/* ================= PROJECTS ================= */
+
+const PROJ_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"/></svg>`;
+
+async function openProjectsView(path = "") {
+  closeAllComposerPopovers();
+  closeSecondaryPanel();
+  closeModelsView();
+  document.getElementById("settings-overlay").classList.add("hidden");
+  document.getElementById("view-chat").classList.remove("active");
+  document.getElementById("view-projects").classList.add("active");
+  document.getElementById("btn-nav-projects").classList.add("active");
+  document.querySelector("#view-projects .mx-scroll").scrollTo(0, 0);
+  if (path) await renderProjectPage(path);
+  else await renderProjectList();
+}
+
+async function renderProjectList() {
+  const page = document.getElementById("projects-page");
+  page.innerHTML = `
+    <div class="pj-top"><h1 class="mx-title">Projects</h1><button type="button" class="ed-action-btn primary" data-pj="new">New project</button></div>
+    <input type="search" class="glass-input pj-search" placeholder="Search projects" aria-label="Search projects" />
+    <div class="pj-grid"></div>
+  `;
+  page.querySelector("[data-pj=new]").addEventListener("click", openNewProjectDialog);
+  const grid = page.querySelector(".pj-grid");
+  const search = page.querySelector(".pj-search");
+  const data = await fetch("/api/projects").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!data) {
+    grid.innerHTML = `<div class="mx-empty">Couldn't load projects.</div>`;
+    return;
+  }
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    const items = data.projects.filter((p) => `${projectDisplayName(p)} ${p.path}`.toLowerCase().includes(q));
+    grid.innerHTML = items.length ? "" : `<div class="mx-empty">No projects match "${escapeHtml(search.value.trim())}".</div>`;
+    items.forEach((p) => {
+      const card = document.createElement("article");
+      card.className = `pj-card${p.active ? " active" : ""}`;
+      const chats = p.count ? `${p.count} conversation${p.count === 1 ? "" : "s"}` : "No conversations";
+      card.innerHTML = `
+        <button type="button" class="pj-main" title="${escapeHtml(p.path)}"${p.active ? ' aria-current="true"' : ""}>
+          <span class="wd-ico">${PROJ_ICON}</span>
+          <span class="wd-text"><b>${escapeHtml(projectDisplayName(p))}${p.active ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="Open now"><path d="M5 12l5 5l10 -10"/></svg>' : ""}</b><small>${escapeHtml(p.path)}</small></span>
+          <span class="pj-meta"><span>${chats}</span><span>${escapeHtml(p.last || "")}</span></span>
+        </button>
+        <button type="button" class="sb-icon-tiny pj-more" title="Conversations, instructions and skills" aria-label="Details of ${escapeHtml(projectDisplayName(p))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.01"/><path d="M12 12h.01"/><path d="M19 12h.01"/></svg></button>
+      `;
+      card.querySelector(".pj-more").addEventListener("click", () => openProjectsView(p.path));
+      card.querySelector(".pj-main").addEventListener("click", async () => {
+        card.classList.add("busy");
+        if (await pickProject(p.path)) closeModelsView();
+        else card.classList.remove("busy");
+      });
+      grid.appendChild(card);
+    });
+  };
+  search.addEventListener("input", draw);
+  draw();
+}
+
+async function renderProjectPage(path) {
+  const page = document.getElementById("projects-page");
+  const key = normalizePathKey(path);
+  const ws = (state.workspaces || []).find((w) => normalizePathKey(w.path) === key) || { name: path.split(/[\\/]/).filter(Boolean).pop() || path, path };
+  const isOpen = key === normalizePathKey(state.workdir);
+  page.innerHTML = `
+    <button type="button" class="pj-back" data-pj="back"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6l6 6"/></svg>Projects</button>
+    <div class="pj-top">
+      <h1 class="mx-title">${escapeHtml(projectDisplayName(ws))}</h1>
+      <div class="pj-actions">
+        <button type="button" class="ed-action-btn" data-pj="rename">Rename</button>
+        ${isOpen ? "" : `<button type="button" class="ed-action-btn" data-pj="remove" title="Files and conversations stay on disk">Remove from list</button>`}
+        <button type="button" class="ed-action-btn primary" data-pj="chat">New conversation</button>
+      </div>
+    </div>
+    <div class="pj-path">${escapeHtml(path)}</div>
+    <div class="pj-cols">
+      <section><h2 class="mx-h2">Conversations</h2><div class="pj-sessions"></div></section>
+      <aside>
+        <section class="pj-box"><div class="pj-box-head"><h2 class="mx-h2">Instructions</h2><button type="button" class="ed-action-btn" data-pj="edit">Edit</button></div><div class="pj-rules"></div></section>
+        <section class="pj-box"><h2 class="mx-h2">Skills and files</h2><div class="pj-skills"></div></section>
+      </aside>
+    </div>
+  `;
+  const on = (name, handler) => page.querySelector(`[data-pj=${name}]`)?.addEventListener("click", handler);
+  on("back", () => openProjectsView());
+  on("chat", async () => {
+    if (!isOpen && !(await pickProject(path))) return;
+    startNewConversation(true);
+  });
+  on("remove", async () => {
+    const r = await fetch("/api/workspace/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
+    if (!r.ok) return toast((await r.json().catch(() => ({}))).detail || "Couldn't remove the project");
+    await refreshBootstrap();
+    toast("Removed from the list. Files are untouched.");
+    openProjectsView();
+  });
+  on("rename", () => {
+    const title = page.querySelector(".mx-title");
+    const inp = document.createElement("input");
+    inp.className = "glass-input pj-rename";
+    inp.value = title.textContent;
+    inp.setAttribute("aria-label", "Project name");
+    title.replaceWith(inp);
+    inp.select();
+    let finished = false;
+    const finish = (save) => {
+      if (finished) return;
+      finished = true;
+      const name = inp.value.trim();
+      if (save && name) {
+        state.projectLabels[key] = name;
+        localStorage.setItem("cmdai_project_labels", JSON.stringify(state.projectLabels));
+        title.textContent = name;
+        renderWorkspacesSidebar();
+      }
+      inp.replaceWith(title);
+    };
+    inp.addEventListener("blur", () => finish(true));
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") finish(true);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        finish(false);
+      }
+    });
+  });
+
+  const rulesHost = page.querySelector(".pj-rules");
+  const editBtn = page.querySelector("[data-pj=edit]");
+  const [details, rules] = await Promise.all([
+    fetch(`/api/project/details?path=${encodeURIComponent(path)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    fetch(`/api/rules?path=${encodeURIComponent(path)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+  ]);
+  if (!page.contains(rulesHost)) return; // another page was opened meanwhile
+
+  const sessHost = page.querySelector(".pj-sessions");
+  const sessions = details?.sessions || [];
+  sessHost.innerHTML = sessions.length ? "" : `<div class="mx-empty">${details ? "No conversations yet." : "Couldn't load this project."}</div>`;
+  sessions.forEach((s) => sessHost.appendChild(createSessionRowEl(s, false)));
+
+  let text = rules?.content || "";
+  const showRules = () => {
+    editBtn.classList.toggle("hidden", !rules);
+    editBtn.textContent = text ? "Edit" : "Add";
+    rulesHost.innerHTML = text ? `<pre>${escapeHtml(text)}</pre>` : `<p>${rules ? "Tell the agent how to work in this project. Saved as AGENTS.md." : "Couldn't load the instructions."}</p>`;
+  };
+  showRules();
+  editBtn.addEventListener("click", () => {
+    editBtn.classList.add("hidden");
+    rulesHost.innerHTML = `<textarea class="glass-input" aria-label="Project instructions"></textarea><div class="pj-actions"><button type="button" class="ed-action-btn">Cancel</button><button type="button" class="ed-action-btn primary">Save</button></div>`;
+    const area = rulesHost.querySelector("textarea");
+    const [cancel, save] = rulesHost.querySelectorAll("button");
+    area.value = text;
+    area.focus();
+    cancel.addEventListener("click", showRules);
+    save.addEventListener("click", async () => {
+      const r = await fetch("/api/rules", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: area.value, path }) }).catch(() => null);
+      if (!r?.ok) return toast("Couldn't save the instructions");
+      text = area.value;
+      showRules();
+      toast("Instructions saved");
+    });
+  });
+
+  const extras = [...(details?.skills || []), ...(details?.customizations || []).filter((c) => c.path !== "AGENTS.md")];
+  page.querySelector(".pj-skills").innerHTML = extras.length
+    ? extras.map((x, i) => `<button type="button" class="pj-extra" data-extra="${i}" title="${escapeHtml(x.path)}"${isOpen ? "" : " disabled"}><b>${escapeHtml(x.name)}</b><span>${escapeHtml(x.desc || "")}</span></button>`).join("")
+    : `<p>Add skills as markdown files in <code>.cmdaicode/skills</code>.</p>`;
+  // The reader loads files of the open project only.
+  page.querySelectorAll("[data-extra]").forEach((b) => b.addEventListener("click", () => openCustomizationReader(extras[b.dataset.extra].name, extras[b.dataset.extra].path)));
+}
+
+/* One dialog for every "add project" button. */
+
+const newProject = { mode: "open", dir: "", names: [], seq: 0 };
+
+function openNewProjectDialog() {
+  document.getElementById("settings-overlay").classList.add("hidden");
+  document.getElementById("new-project-overlay").classList.remove("hidden");
+  document.getElementById("np-name").value = "";
+  setNewProjectMode("open");
+  browseProjectFolder("");
+}
+
+function setNewProjectMode(mode) {
+  newProject.mode = mode;
+  const creating = mode === "create";
+  document.querySelectorAll("[data-np]").forEach((b) => b.classList.toggle("active", b.dataset.np === mode));
+  document.getElementById("np-name-row").classList.toggle("hidden", !creating);
+  document.getElementById("np-path-label").textContent = creating ? "Location" : "Folder";
+  document.getElementById("btn-np-go").textContent = creating ? "Create project" : "Open folder";
+  syncNewProject();
+  if (creating && !mobileUI.isMobile) document.getElementById("np-name").focus();
+}
+
+function newProjectTarget() {
+  if (!newProject.dir || newProject.dir === "/") return newProject.mode === "open" && newProject.dir === "/" && newProject.unixRoot ? "/" : "";
+  if (newProject.mode === "open") return newProject.dir;
+  const name = document.getElementById("np-name").value.trim();
+  return name && !/[<>:"/\\|?*]/.test(name) && !/^\.+$/.test(name) ? `${newProject.dir.replace(/\/$/, "")}/${name}` : "";
+}
+
+function syncNewProject() {
+  const target = newProjectTarget();
+  const name = document.getElementById("np-name").value.trim();
+  const exists = newProject.mode === "create" && target && newProject.names.includes(name.toLowerCase());
+  document.getElementById("btn-np-go").disabled = !target;
+  let note = "";
+  if (newProject.mode === "create") {
+    if (exists) note = "This folder already exists and will be opened.";
+    else if (target) note = target;
+    else if (name && newProject.dir !== "/") note = "This name can't be used for a folder.";
+  }
+  document.getElementById("np-result").textContent = note;
+}
+
+async function browseProjectFolder(path) {
+  const seq = ++newProject.seq;
+  const host = document.getElementById("np-dirs");
+  const r = await fetch(`/api/fs/dirs?path=${encodeURIComponent(path)}`).catch(() => null);
+  const d = await r?.json().catch(() => null);
+  if (seq !== newProject.seq) return false;
+  if (!r?.ok) {
+    host.innerHTML = `<div class="mx-empty">${escapeHtml(d?.detail || "Couldn't open this folder")}.</div>`;
+    newProject.dir = "";
+    syncNewProject();
+    return false;
+  }
+  newProject.dir = d.path;
+  newProject.unixRoot = d.path === "/" && d.parent === null && !d.dirs.some((x) => /^[A-Z]:\/$/.test(x.path));
+  newProject.names = d.dirs.map((x) => x.name.toLowerCase());
+  document.getElementById("np-path").value = d.path === "/" && !newProject.unixRoot ? "" : d.path;
+  host.innerHTML = "";
+  const add = (label, target, up) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "np-dir";
+    b.innerHTML = `${up ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M18 11l-6 -6l-6 6"/></svg>` : PROJ_ICON}<span>${escapeHtml(label)}</span>`;
+    b.addEventListener("click", () => browseProjectFolder(target));
+    host.appendChild(b);
+  };
+  if (d.parent) add(d.parent === "/" ? "All drives" : "Up one folder", d.parent, true);
+  d.dirs.forEach((x) => add(x.name, x.path, false));
+  if (!d.dirs.length) host.insertAdjacentHTML("beforeend", `<div class="mx-empty">No folders inside.</div>`);
+  host.scrollTop = 0;
+  syncNewProject();
+  return true;
+}
+
+async function submitNewProject() {
+  const typed = document.getElementById("np-path").value.trim();
+  if (typed && normalizePathKey(typed) !== normalizePathKey(newProject.dir) && !(await browseProjectFolder(typed))) return;
+  const target = newProjectTarget();
+  if (!target || !(await switchWorkspacePath(target, newProject.mode === "create"))) return;
+  document.getElementById("new-project-overlay").classList.add("hidden");
+  startNewConversation(true);
+}
+
+function bindProjects() {
+  const overlay = document.getElementById("new-project-overlay");
+  document.getElementById("btn-nav-projects").addEventListener("click", () => openProjectsView());
+  document.getElementById("btn-close-np").addEventListener("click", () => overlay.classList.add("hidden"));
+  document.querySelectorAll("[data-np]").forEach((b) => b.addEventListener("click", () => setNewProjectMode(b.dataset.np)));
+  document.getElementById("np-name").addEventListener("input", syncNewProject);
+  document.getElementById("np-path").addEventListener("change", (e) => browseProjectFolder(e.target.value.trim()));
+  document.getElementById("btn-np-go").addEventListener("click", submitNewProject);
+  overlay.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.id === "np-name") submitNewProject();
+    if (e.key === "Enter" && e.target.id === "np-path") browseProjectFolder(e.target.value.trim());
+  });
+}
 
 function openModelsView(navTab = null) {
   closeAllComposerPopovers();
   closeSecondaryPanel();
+  closeModelsView();
   document.getElementById("settings-overlay")?.classList.add("hidden");
   document.getElementById("view-chat")?.classList.remove("active");
   document.getElementById("view-models")?.classList.add("active");
   document.getElementById("btn-nav-models")?.classList.add("active");
-  if (navTab) state.modelsNav = navTab;
   if (!state.modalProvider) state.modalProvider = state.activeProvider || getAllProviders()[0]?.id || "openrouter";
-  renderModelsView();
-  if (state.modelsNav === "voice") refreshVoiceStatus();
-  else if (state.modelsNav === "hf") runHfSearch();
+  setModelsNav(navTab || state.modelsNav);
   mobileUI.syncNav();
 }
 
 function closeModelsView() {
   document.getElementById("view-models")?.classList.remove("active");
   document.getElementById("btn-nav-models")?.classList.remove("active");
+  document.getElementById("view-projects").classList.remove("active");
+  document.getElementById("btn-nav-projects").classList.remove("active");
   document.getElementById("view-chat")?.classList.add("active");
   mobileUI.syncNav();
 }
 
-function renderModelCardElement(provObj, model, onSelectRefresh) {
-  const isActive = provObj.id === state.activeProvider && model.id === state.activeModel;
-  const isVisible = state.visibleModels.has(modelKey(provObj.id, model.id));
-  const card = document.createElement("div");
-  card.className = `ag-model-card${isActive ? " active" : ""}`;
-
-  const ctxBadge = model.context_limit > 0 ? `<span class="cap-tag">${Math.round(model.context_limit / 1024)}k</span>` : "";
-  const activeBadge = isActive ? `<span class="cap-tag" style="background:var(--accent-blue);color:#fff;border-color:var(--accent-blue);">Active</span>` : "";
-
-  card.innerHTML = `
-    <button class="ag-model-select-zone" title="Activate ${escapeHtml(model.name || model.id)}">
-      <div style="min-width:0;">
-        <div class="model-opt-title">${escapeHtml(model.name || model.id)}</div>
-        <div class="model-opt-sub">${escapeHtml(provObj.name)} · ${escapeHtml(model.id)}</div>
-      </div>
-      <div class="model-opt-caps">
-        ${renderCapabilityIcons(model)}
-        ${ctxBadge}
-        ${activeBadge}
-      </div>
-    </button>
-    ${
-      model.is_placeholder
-        ? ""
-        : `<label class="vis-switch-wrap" title="Show in chat input quick-picker">
-            <span class="vis-switch-lbl">Show in Input</span>
-            <input type="checkbox" class="vis-switch" ${isVisible ? "checked" : ""} />
-          </label>`
-    }
-  `;
-
-  card.querySelector(".ag-model-select-zone").addEventListener("click", async () => {
-    if (model.is_placeholder) return;
-    await selectActiveModel(provObj.id, model.id);
-    onSelectRefresh();
-  });
-
-  const sw = card.querySelector(".vis-switch");
-  sw?.addEventListener("change", async (e) => {
-    e.stopPropagation();
-    await toggleModelVisibility(provObj.id, model.id, sw.checked);
-    toast(`${model.name || model.id}: ${sw.checked ? "shown in input" : "hidden from input"}`);
-  });
-
-  return card;
+function setModelsNav(nav) {
+  state.modelsNav = MODEL_NAV_PANES[nav] ? nav : "show_in_input";
+  renderModelsView();
+  document.querySelector("#view-models .mx-scroll")?.scrollTo(0, 0);
+  if (state.modelsNav === "voice") refreshVoiceStatus();
+  else if (state.modelsNav === "hf") {
+    if (!document.getElementById("hf-results-list")?.childElementCount) runHfSearch();
+    pollHfDownloadProgress();
+  } else if (state.modelsNav === "orchestrator") {
+    loadOrchestratorPresets();
+    loadRemoteModels().then(renderOrchestratorPicker);
+  }
 }
 
-function renderModelsView() {
-  const nav = document.getElementById("models-prov-nav");
-  const pq = (document.getElementById("models-prov-search")?.value || "").trim().toLowerCase();
-  const providers = getAllProviders();
-  if (!nav) return;
+/* Local servers count as ready only while they answer; cloud ones once a key is stored. */
+function providerStatus(p) {
+  const usable = (p.models || []).filter((m) => !m.is_placeholder).length;
+  if (LOCAL_FIRST_IDS.includes(p.id)) {
+    if (p.id === "local_gguf") return usable ? { ready: true, label: `${usable} on disk` } : { ready: false, label: "No models yet" };
+    return usable ? { ready: true, label: "Running" } : { ready: false, label: "Not running" };
+  }
+  return p.has_key ? { ready: true, label: "Key saved" } : { ready: false, label: "No key" };
+}
 
-  const visCountEl = document.getElementById("models-visible-count");
-  if (visCountEl) visCountEl.textContent = String(state.visibleModels.size);
+/* Models can only be used where there is a key, or a local server that answers. */
+function connectedProviders() {
+  return getAllProviders().filter((p) => providerStatus(p).ready || p.id === state.activeProvider);
+}
 
-  document.getElementById("btn-mnav-input")?.classList.toggle("active", state.modelsNav === "show_in_input");
-  document.getElementById("btn-mnav-engine")?.classList.toggle("active", state.modelsNav === "engine");
-  document.getElementById("btn-mnav-add-provider")?.classList.toggle("active", state.modelsNav === "add_provider");
+function pickerCount() {
+  const ids = connectedProviders().map((p) => `${p.id}:`);
+  return Array.from(state.visibleModels).filter((k) => ids.some((id) => k.startsWith(id)) && !isRetiredModel(k)).length;
+}
 
-  document.getElementById("mpane-show-in-input")?.classList.toggle("active", state.modelsNav === "show_in_input");
-  document.getElementById("mpane-engine")?.classList.toggle("active", state.modelsNav === "engine");
-  document.getElementById("mpane-voice")?.classList.toggle("active", state.modelsNav === "voice");
-  document.getElementById("mpane-hf")?.classList.toggle("active", state.modelsNav === "hf");
-  document.getElementById("mpane-add-provider")?.classList.toggle("active", state.modelsNav === "add_provider");
-  document.getElementById("mpane-provider")?.classList.toggle("active", state.modelsNav === "provider");
-  document.getElementById("btn-mnav-voice")?.classList.toggle("active", state.modelsNav === "voice");
-  document.getElementById("btn-mnav-hf")?.classList.toggle("active", state.modelsNav === "hf");
+/* Starred once, but the provider's own list no longer has it. */
+function isRetiredModel(key) {
+  const p = getAllProviders().find((x) => key.startsWith(`${x.id}:`));
+  return Boolean(p?._remoteListed) && !(p.models || []).some((m) => modelKey(p.id, m.id) === key);
+}
 
-  nav.innerHTML = "";
-  providers
-    .filter((p) => !pq || p.name.toLowerCase().includes(pq) || p.id.toLowerCase().includes(pq))
-    .forEach((p) => {
-      const btn = document.createElement("button");
-      const isSel = state.modelsNav === "provider" && p.id === state.modalProvider;
-      const isAct = p.id === state.activeProvider;
-      const isReady = LOCAL_FIRST_IDS.includes(p.id) || p.has_key || (p.models || []).some((m) => !m.is_placeholder);
-      btn.className = `ag-sb-item${isSel ? " active" : ""}`;
-      btn.innerHTML = `
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
-        <span class="ag-prov-dot${isAct ? " active-prov" : isReady ? " ready" : ""}"></span>
-      `;
-      btn.addEventListener("click", async () => {
-        state.modalProvider = p.id;
-        state.modelsNav = "provider";
-        renderModelsView();
-        if (!p._remoteFetched) {
-          p._remoteFetched = true;
-          try {
-            const resp = await fetch(`/api/providers/${encodeURIComponent(p.id)}/models`);
-            if (resp.ok) {
-              const data = await resp.json();
-              if (Array.isArray(data.models) && data.models.length > 0) {
-                p.models = data.models;
-                renderModelsView();
-              }
-            }
-          } catch {
-            // non-fatal
-          }
-        }
-      });
-      nav.appendChild(btn);
+function providerStatusHtml(p) {
+  const st = providerStatus(p);
+  return `<span class="mx-status${st.ready ? " ready" : ""}">${escapeHtml(st.label)}</span>`;
+}
+
+function formatContextLimit(n) {
+  const v = Number(n || 0);
+  if (!v) return "";
+  return v >= 1000000 ? `${+(v / 1000000).toFixed(1)}M` : `${Math.round(v / 1024)}K`;
+}
+
+function renderActiveModelPanel() {
+  const host = document.getElementById("mx-active");
+  if (!host) return;
+  const m = findModelMeta(state.activeProvider, state.activeModel);
+  const prov = getAllProviders().find((p) => p.id === state.activeProvider);
+  const levels = m.thinking && Array.isArray(m.levels) ? m.levels : [];
+  const facts = [prov?.name || state.activeProvider, m.context_limit ? `${formatContextLimit(m.context_limit)} context` : ""].filter(Boolean);
+  host.innerHTML = `
+    <div class="mx-active-main">
+      <div class="mx-active-name">${escapeHtml(m.name || state.activeModel || "No model selected")}</div>
+      <div class="mx-sub mx-active-facts">${escapeHtml(facts.join(" · "))}${renderCapabilityIcons(m)}</div>
+    </div>
+    ${levels.length ? `<div class="mx-effort"><span class="mx-sub">Thinking</span><div class="seg-switch">${levels
+      .map((l) => `<button type="button" class="seg-btn${l === state.reasoningLevel ? " active" : ""}" data-mx-level="${escapeHtml(l)}">${escapeHtml(formatCapLabel(l))}</button>`)
+      .join("")}</div></div>` : ""}
+  `;
+  host.querySelectorAll("[data-mx-level]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      state.reasoningLevel = btn.dataset.mxLevel;
+      syncReasoningUI(m);
+      renderActiveModelPanel();
+      await saveActiveModelSettings(state.activeProvider, state.activeModel);
     });
+  });
+}
 
-  if (state.modelsNav === "show_in_input") {
-    const host = document.getElementById("models-show-in-input-list");
-    const iq = (document.getElementById("models-input-search")?.value || "").trim().toLowerCase();
-    if (host) {
-      host.innerHTML = "";
-      const allModels = providers.flatMap((p) =>
-        (p.models || [])
-          .filter((m) => !m.is_placeholder)
-          .map((m) => ({ provObj: p, model: m, visible: state.visibleModels.has(modelKey(p.id, m.id)) }))
-      );
-      allModels.sort((a, b) => Number(b.visible) - Number(a.visible));
-      const filtered = allModels.filter(
-        ({ provObj, model }) =>
-          !iq ||
-          model.id.toLowerCase().includes(iq) ||
-          model.name.toLowerCase().includes(iq) ||
-          provObj.name.toLowerCase().includes(iq)
-      );
-      filtered.slice(0, 120).forEach(({ provObj, model }) => {
-        host.appendChild(renderModelCardElement(provObj, model, renderModelsView));
+function renderModelRow(prov, model, { missing = false } = {}) {
+  const isActive = prov.id === state.activeProvider && model.id === state.activeModel;
+  const inPicker = state.visibleModels.has(modelKey(prov.id, model.id));
+  const label = model.name || model.id;
+  const row = document.createElement("div");
+  row.className = `mx-row${isActive ? " active" : ""}${missing ? " missing" : ""}`;
+  const facts = missing
+    ? [LOCAL_FIRST_IDS.includes(prov.id) ? "Not available now" : ""].filter(Boolean)
+    : [];
+  row.innerHTML = `
+    <button type="button" class="mx-row-main" ${model.is_placeholder ? "disabled" : ""} aria-pressed="${isActive}">
+      <span class="mx-radio" aria-hidden="true"></span>
+      <span class="mx-row-text">
+        <span class="mx-row-name">${escapeHtml(label)}</span>
+        ${label !== model.id ? `<span class="mx-row-id">${escapeHtml(model.id)}</span>` : ""}
+      </span>
+      <span class="mx-row-facts">${facts.map((f) => `<span>${escapeHtml(f)}</span>`).join("")}${missing ? "" : `${renderCapabilityIcons(model)}<span class="mx-row-ctx">${formatContextLimit(model.context_limit)}</span>`}</span>
+    </button>
+    ${model.is_placeholder ? "" : `<button type="button" class="mx-star${inPicker ? " on" : ""}" aria-pressed="${inPicker}" title="${inPicker ? "Remove from the chat picker" : "Show in the chat picker"}" aria-label="${escapeHtml(`Show ${label} in the chat picker`)}">${MX_STAR}</button>`}
+  `;
+  row.querySelector(".mx-row-main").addEventListener("click", async () => {
+    document.querySelectorAll(".mx-row.active").forEach((r) => {
+      r.classList.remove("active");
+      r.querySelector(".mx-row-main").setAttribute("aria-pressed", "false");
+    });
+    row.classList.add("active");
+    row.querySelector(".mx-row-main").setAttribute("aria-pressed", "true");
+    const star = row.querySelector(".mx-star");
+    star?.classList.add("on");
+    star?.setAttribute("aria-pressed", "true");
+    const saved = selectActiveModel(prov.id, model.id);
+    renderActiveModelPanel();
+    await saved;
+    renderActiveModelPanel();
+  });
+  row.querySelector(".mx-star")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    toggleModelVisibility(prov.id, model.id); // saved in the background
+    const on = state.visibleModels.has(modelKey(prov.id, model.id));
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+    btn.title = on ? "Remove from the chat picker" : "Show in the chat picker";
+  });
+  return row;
+}
+
+function appendModelGroup(host, prov, entries, cap = Infinity) {
+  // Starring a model re-renders the list; an opened group stays open.
+  state.expandedModelGroups ||= new Set();
+  if (state.expandedModelGroups.has(prov.id)) cap = Infinity;
+  const group = document.createElement("section");
+  group.className = "mx-group";
+  group.innerHTML = `<h2 class="mx-group-head">${escapeHtml(prov.name)} <span class="mx-group-n">${entries.length}</span></h2><div class="mx-list"></div>`;
+  const list = group.querySelector(".mx-list");
+  entries.slice(0, cap).forEach((e) => list.appendChild(renderModelRow(prov, e.model, e)));
+  if (entries.length > cap) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "mx-more";
+    more.textContent = `Show all ${entries.length}`;
+    more.addEventListener("click", () => {
+      state.expandedModelGroups.add(prov.id);
+      more.remove();
+      entries.slice(cap).forEach((e) => list.appendChild(renderModelRow(prov, e.model, e)));
+    });
+    list.appendChild(more);
+  }
+  host.appendChild(group);
+}
+
+function renderModelPickerPane(providers) {
+  const host = document.getElementById("models-show-in-input-list");
+  if (!host) return;
+  const q = (document.getElementById("models-input-search")?.value || "").trim().toLowerCase();
+  // The whole catalogue comes first; a search always covers everything, whatever chip is on.
+  const filter = q ? "all" : state.modelsFilter || "all";
+  document.querySelectorAll("#mx-filters .mx-chip").forEach((c) => c.classList.toggle("active", c.dataset.mxFilter === filter));
+
+  const pass = (p, m) => {
+    if (q) return [m.id, m.name, p.name].some((s) => String(s || "").toLowerCase().includes(q));
+    if (filter === "picker") return state.visibleModels.has(modelKey(p.id, m.id));
+    if (filter === "thinking") return m.thinking;
+    if (filter === "vision") return m.vision;
+    if (filter === "local") return LOCAL_FIRST_IDS.includes(p.id);
+    return true;
+  };
+
+  if (filter !== "local") loadRemoteModels();
+
+  host.innerHTML = "";
+  const listed = new Set();
+  providers.forEach((p) => {
+    const entries = (p.models || []).filter((m) => !m.is_placeholder && pass(p, m)).map((model) => ({ model }));
+    entries.forEach((e) => listed.add(modelKey(p.id, e.model.id)));
+    if (filter === "picker") {
+      state.visibleModels.forEach((key) => {
+        const id = key.slice(p.id.length + 1);
+        if (!key.startsWith(`${p.id}:`) || listed.has(key) || isRetiredModel(key)) return;
+        listed.add(key);
+        entries.push({ model: { id, name: id }, missing: true });
       });
     }
-    return;
+    // Models in use and starred ones lead, so the short view is the useful one.
+    const lead = ({ model: m }) => {
+      const key = modelKey(p.id, m.id);
+      return key === modelKey(state.activeProvider, state.activeModel) ? 0 : state.visibleModels.has(key) ? 1 : 2;
+    };
+    entries.sort((a, b) => lead(a) - lead(b));
+    if (entries.length) appendModelGroup(host, p, entries, filter === "picker" ? Infinity : 10);
+  });
+  if (!host.childElementCount) {
+    host.innerHTML = `<div class="mx-empty">${
+      q
+        ? `No model matches "${escapeHtml(q)}".`
+        : filter === "picker"
+          ? "No models in the chat picker yet. Open All and star the ones you use."
+          : filter === "local"
+            ? "No local models detected. Start Ollama or LM Studio, or get a model from Download."
+            : "No models found. Add a key under Providers."
+    }</div>`;
   }
+}
 
-  if (state.modelsNav === "engine") {
-    const loaderSel = document.getElementById("engine-loader-select");
-    const portInp = document.getElementById("engine-port-input");
-    const srvEnabled = document.getElementById("set-server-enabled");
-    const srvHost = document.getElementById("set-server-host");
-    const gs = state.bootstrap?.general_settings || {};
-    if (loaderSel && gs.active_loader) loaderSel.value = gs.active_loader;
-    if (portInp && gs.server_port) portInp.value = String(gs.server_port);
-    if (srvEnabled) srvEnabled.checked = gs.server_enabled !== false;
-    if (srvHost) srvHost.value = gs.server_host || "127.0.0.1";
+function renderProvidersPane(providers) {
+  const host = document.getElementById("mx-prov-list");
+  if (!host) return;
+  const q = (document.getElementById("models-prov-search")?.value || "").trim().toLowerCase();
+  const matches = providers.filter((p) => !q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q));
+  const local = matches.filter((p) => LOCAL_FIRST_IDS.includes(p.id));
+  const cloud = matches.filter((p) => !LOCAL_FIRST_IDS.includes(p.id));
+  const groups = [
+    ["Ready", cloud.filter((p) => p.has_key)],
+    ["On this PC", local],
+    ["Needs a key", cloud.filter((p) => !p.has_key)],
+  ];
+  host.innerHTML = "";
+  groups.forEach(([title, items]) => {
+    if (!items.length) return;
+    const sec = document.createElement("section");
+    sec.className = "mx-group";
+    sec.innerHTML = `<h2 class="mx-group-head">${title}</h2><div class="mx-list"></div>`;
+    const list = sec.querySelector(".mx-list");
+    items.forEach((p) => {
+      const n = (p.models || []).filter((m) => !m.is_placeholder).length;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mx-prov";
+      btn.innerHTML = `
+        <span class="mx-row-name">${escapeHtml(p.name)}</span>
+        ${p.id === state.activeProvider ? `<span class="mx-inuse">In use</span>` : ""}
+        <span class="mx-prov-count">${n ? `${n} model${n === 1 ? "" : "s"}` : ""}</span>
+        ${providerStatusHtml(p)}
+      `;
+      btn.addEventListener("click", () => openProviderPane(p.id));
+      list.appendChild(btn);
+    });
+    host.appendChild(sec);
+  });
+  if (!host.childElementCount) host.innerHTML = `<div class="mx-empty">No provider matches "${escapeHtml(q)}".</div>`;
+}
 
-    const engList = document.getElementById("engine-local-models-list");
-    if (engList) {
-      engList.innerHTML = "";
-      const localProvs = providers.filter((p) => LOCAL_FIRST_IDS.includes(p.id));
-      localProvs.forEach((p) => {
-        const models = (p.models || []).filter((m) => !m.is_placeholder);
-        if (!models.length) {
-          const card = document.createElement("div");
-          card.className = "ag-model-card";
-          card.innerHTML = `
-            <div style="min-width:0;">
-              <div class="model-opt-title">${escapeHtml(p.name)}</div>
-              <div class="model-opt-sub">${escapeHtml(p.base_url || "Local runtime")} · no models currently running</div>
-            </div>
-            <span class="cap-tag">STANDBY</span>
-          `;
-          engList.appendChild(card);
-        } else {
-          models.forEach((m) => engList.appendChild(renderModelCardElement(p, m, renderModelsView)));
+async function openProviderPane(providerId) {
+  state.modalProvider = providerId;
+  const search = document.getElementById("models-list-search");
+  if (search) search.value = "";
+  fillProviderForm();
+  setModelsNav("provider");
+  await loadRemoteModels([providerId]);
+}
+
+/* The bootstrap only knows a few models per cloud provider; the full lists come from the providers. */
+async function loadRemoteModels(ids = null) {
+  const todo = (state.bootstrap?.models_state?.providers || []).filter((p) => !p._remoteFetched && (ids ? ids.includes(p.id) : p.has_key));
+  await Promise.all(
+    todo.map(async (p) => {
+      p._remoteFetched = true;
+      try {
+        const resp = await fetch(`/api/providers/${encodeURIComponent(p.id)}/models`);
+        const data = resp.ok ? await resp.json() : {};
+        if (Array.isArray(data.models) && data.models.length > 0) {
+          p.models = data.models;
+          p._remoteListed = true;
+          renderModelsView();
         }
-      });
-    }
-    return;
-  }
+      } catch {
+        // The catalogued list stays on screen.
+      }
+    })
+  );
+}
 
-  if (state.modelsNav === "voice" || state.modelsNav === "hf" || state.modelsNav === "add_provider") {
-    return;
-  }
+/* Starred models can sit outside the built-in list, so redraw an open menu once the live lists arrive. */
+async function refreshOpenMenu(id, redraw) {
+  const pending = (state.bootstrap?.models_state?.providers || []).some((p) => p.has_key && !p._remoteFetched);
+  if (!pending) return;
+  await loadRemoteModels();
+  if (!document.getElementById(id).classList.contains("hidden")) redraw();
+}
 
-  // Provider view
-  const prov = providers.find((p) => p.id === state.modalProvider) || providers[0];
+/* Kept apart from rendering so a refresh never wipes a half-typed key. */
+function fillProviderForm() {
+  const prov = getAllProviders().find((p) => p.id === state.modalProvider);
   if (!prov) return;
-
-  document.getElementById("models-pane-title").textContent = prov.name;
-  document.getElementById("models-pane-sub").textContent = `Provider ID: ${prov.id} · ${(prov.models || []).length} models cataloged`;
-  document.getElementById("models-provider-type-badge").textContent = String(prov.provider_type || "API").toUpperCase();
-  document.getElementById("models-key-status").textContent = prov.has_key ? `Configured (${prov.masked_key})` : "Not configured (optional for local/free)";
   const keyInp = document.getElementById("models-api-key-input");
   const urlInp = document.getElementById("models-base-url-input");
   if (keyInp) keyInp.value = "";
   if (urlInp) urlInp.value = prov.base_url || "";
+}
 
-  const listHost = document.getElementById("models-pane-list");
-  const mq = (document.getElementById("models-list-search")?.value || "").trim().toLowerCase();
-  listHost.innerHTML = "";
-  (prov.models || [])
-    .filter((m) => !mq || m.id.toLowerCase().includes(mq) || m.name.toLowerCase().includes(mq))
-    .forEach((model) => {
-      listHost.appendChild(renderModelCardElement(prov, model, renderModelsView));
+function renderProviderPane(providers) {
+  const prov = providers.find((p) => p.id === state.modalProvider) || providers[0];
+  if (!prov) return;
+  const models = (prov.models || []).filter((m) => !m.is_placeholder);
+  document.getElementById("models-pane-title").textContent = prov.name;
+  document.getElementById("models-pane-sub").textContent = prov.id;
+  document.getElementById("models-provider-status").outerHTML = providerStatusHtml(prov).replace("<span ", `<span id="models-provider-status" `);
+  document.getElementById("models-key-status").textContent = prov.has_key
+    ? `Saved (${prov.masked_key}). Paste a new one to replace it.`
+    : LOCAL_FIRST_IDS.includes(prov.id) ? "Usually not needed for a local server" : "Not set";
+  const link = document.getElementById("models-key-link");
+  const safeUrl = /^https?:\/\//i.test(prov.key_url || "") ? prov.key_url : "";
+  link.classList.toggle("hidden", !safeUrl);
+  if (safeUrl) link.href = safeUrl;
+
+  const host = document.getElementById("models-pane-list");
+  const q = (document.getElementById("models-list-search")?.value || "").trim().toLowerCase();
+  const hits = models.filter((m) => !q || m.id.toLowerCase().includes(q) || String(m.name || "").toLowerCase().includes(q));
+  host.innerHTML = "";
+  if (hits.length) appendModelGroup(host, { ...prov, name: "Models" }, hits.map((model) => ({ model })), 40);
+  else host.innerHTML = `<div class="mx-empty">${q ? `No model matches "${escapeHtml(q)}".` : "No models listed. Save a key, or add a model ID above."}</div>`;
+}
+
+function renderEnginePane(providers) {
+  const gs = state.bootstrap?.general_settings || {};
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.value = v;
+  };
+  setVal("engine-loader-select", gs.active_loader || "cpu");
+  setVal("engine-port-input", String(gs.server_port || 8080));
+  setVal("set-server-host", gs.server_host || "127.0.0.1");
+  const srv = document.getElementById("set-server-enabled");
+  if (srv) srv.checked = gs.server_enabled !== false;
+
+  const host = document.getElementById("engine-local-models-list");
+  if (!host) return;
+  host.innerHTML = `<div class="mx-list"></div>`;
+  providers.filter((p) => LOCAL_FIRST_IDS.includes(p.id)).forEach((p) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mx-prov";
+    btn.innerHTML = `<span class="mx-row-name">${escapeHtml(p.name)}</span><span class="mx-prov-count">${escapeHtml(p.base_url || "models folder")}</span>${providerStatusHtml(p)}`;
+    btn.addEventListener("click", () => openProviderPane(p.id));
+    host.firstElementChild.appendChild(btn);
+  });
+}
+
+/* ---- Orchestrator presets ---- */
+
+let _orchPresets = [];
+let _orchEditingId = "";
+
+async function loadOrchestratorPresets() {
+  try {
+    const r = await fetch("/api/orchestrator/presets");
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    _orchPresets = (await r.json()).presets || [];
+    renderOrchestratorPane();
+  } catch (err) {
+    const host = document.getElementById("mx-orch-list");
+    if (host) host.innerHTML = `<div class="mx-empty">Couldn't load presets: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+const _orchPick = { slot: "planner", planner: "", coder: "" };
+
+function orchModelName(key) {
+  const i = key.indexOf(":");
+  return i > 0 ? findModelMeta(key.slice(0, i), key.slice(i + 1)).name || key.slice(i + 1) : "";
+}
+
+function fillOrchestratorForm(preset = null) {
+  _orchEditingId = preset?.id || "";
+  _orchPick.slot = "planner";
+  _orchPick.planner = preset ? modelKey(preset.planner_provider, preset.planner_model) : "";
+  _orchPick.coder = preset ? modelKey(preset.coder_provider, preset.coder_model) : "";
+  document.getElementById("mx-orch-name").value = preset?.name || "";
+  document.getElementById("mx-orch-search").value = "";
+  document.getElementById("mx-orch-form-title").textContent = preset ? `Edit ${preset.name}` : "New preset";
+  document.getElementById("btn-mx-orch-cancel")?.classList.toggle("hidden", !preset);
+  renderOrchestratorPicker();
+}
+
+/* Two slots and one list: a click fills the highlighted slot, then moves on to the empty one. */
+function renderOrchestratorPicker() {
+  document.querySelectorAll("[data-orch-slot]").forEach((btn) => {
+    const slot = btn.dataset.orchSlot;
+    const key = _orchPick[slot];
+    btn.classList.toggle("active", slot === _orchPick.slot);
+    btn.classList.toggle("empty", !key);
+    btn.setAttribute("aria-pressed", String(slot === _orchPick.slot));
+    btn.innerHTML = `<span class="mx-sub">${slot === "planner" ? "Plans the work" : "Writes the code"}</span><span class="mx-row-name">${escapeHtml(orchModelName(key) || "Pick a model below")}</span>`;
+  });
+  const host = document.getElementById("mx-orch-models");
+  if (!host) return;
+  const q = (document.getElementById("mx-orch-search")?.value || "").trim().toLowerCase();
+  const top = host.scrollTop;
+  host.innerHTML = "";
+  connectedProviders().forEach((p) => {
+    (p.models || []).forEach((m) => {
+      if (m.is_placeholder || (q && ![m.id, m.name, p.name].some((t) => String(t || "").toLowerCase().includes(q)))) return;
+      const key = modelKey(p.id, m.id);
+      const on = key === _orchPick[_orchPick.slot];
+      const row = document.createElement("div");
+      row.className = `mx-row${on ? " active" : ""}`;
+      row.innerHTML = `
+        <button type="button" class="mx-row-main" aria-pressed="${on}" style="padding-right:14px;">
+          <span class="mx-radio" aria-hidden="true"></span>
+          <span class="mx-row-text"><span class="mx-row-name">${escapeHtml(m.name || m.id)}</span><span class="mx-sub">${escapeHtml(p.name)}</span></span>
+          <span class="mx-row-facts">${renderCapabilityIcons(m)}<span class="mx-row-ctx">${formatContextLimit(m.context_limit)}</span></span>
+        </button>`;
+      row.firstElementChild.addEventListener("click", () => {
+        _orchPick[_orchPick.slot] = key;
+        const other = _orchPick.slot === "planner" ? "coder" : "planner";
+        if (!_orchPick[other]) _orchPick.slot = other;
+        renderOrchestratorPicker();
+      });
+      host.appendChild(row);
     });
+  });
+  if (!host.childElementCount) host.innerHTML = `<div class="mx-empty">${q ? "No connected model matches." : "No connected models. Add a key under Providers or start a local server."}</div>`;
+  host.scrollTop = top;
+}
+
+function renderOrchestratorPane() {
+  const host = document.getElementById("mx-orch-list");
+  if (!host) return;
+  host.innerHTML = _orchPresets.length ? `<div class="mx-list"></div>` : "";
+  _orchPresets.forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "mx-orch";
+    row.innerHTML = `
+      <span class="mx-row-text">
+        <span class="mx-row-name">${escapeHtml(p.name)}</span>
+        <span class="mx-row-id">${escapeHtml(p.planner_model)} plans, ${escapeHtml(p.coder_model)} codes</span>
+      </span>
+      <button type="button" class="ed-action-btn">Edit</button>
+      <button type="button" class="ed-action-btn danger-soft">Delete</button>
+    `;
+    const [edit, del] = row.querySelectorAll("button");
+    edit.addEventListener("click", () => {
+      fillOrchestratorForm(p);
+      document.getElementById("mx-orch-form-title")?.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+    del.addEventListener("click", async () => {
+      if (!window.confirm(`Delete the preset "${p.name}"?`)) return;
+      const r = await fetch(`/api/orchestrator/presets/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+      if (!r.ok) return toast("Couldn't delete the preset");
+      _orchPresets = (await r.json()).presets || [];
+      renderOrchestratorPane();
+    });
+    host.firstElementChild.appendChild(row);
+  });
+  fillOrchestratorForm();
+}
+
+async function saveOrchestratorPreset() {
+  const split = (v) => {
+    const i = v.indexOf(":");
+    return i > 0 ? [v.slice(0, i), v.slice(i + 1)] : ["", ""];
+  };
+  const [planner_provider, planner_model] = split(_orchPick.planner);
+  const [coder_provider, coder_model] = split(_orchPick.coder);
+  if (!planner_model || !coder_model) return toast("Choose both a planner and a coder");
+  const r = await fetch("/api/orchestrator/presets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: _orchEditingId, name: document.getElementById("mx-orch-name").value.trim(), planner_provider, planner_model, coder_provider, coder_model }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return toast(d.detail || "Couldn't save the preset");
+  _orchPresets = d.presets || [];
+  renderOrchestratorPane();
+  toast(`Saved ${d.preset.name}`);
+}
+
+function renderModelsView() {
+  const nav = state.modelsNav;
+  const providers = getAllProviders();
+  const count = document.getElementById("models-visible-count");
+  if (count) count.textContent = String(pickerCount());
+
+  Object.entries(MODEL_NAV_PANES).forEach(([key, id]) => document.getElementById(id)?.classList.toggle("active", key === nav));
+  const tabKey = nav === "provider" || nav === "add_provider" ? "providers" : nav;
+  document.querySelectorAll("#view-models .mx-tab").forEach((t) => {
+    const on = t.dataset.mnav === tabKey;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", String(on));
+  });
+
+  renderActiveModelPanel();
+  if (nav === "show_in_input") renderModelPickerPane(connectedProviders());
+  else if (nav === "providers") renderProvidersPane(providers);
+  else if (nav === "provider") renderProviderPane(providers);
+  else if (nav === "engine") renderEnginePane(providers);
+}
+
+/* The system dropdown can't be styled, so the <select> keeps the value and a menu of ours shows it. */
+function enhanceSelect(sel) {
+  if (sel._enhanced) return;
+  sel._enhanced = true;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "sel-btn";
+  btn.setAttribute("aria-haspopup", "listbox");
+  btn.setAttribute("aria-expanded", "false");
+  btn.style.width = sel.style.width;
+  btn.innerHTML = `<span></span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10l5 5l5 -5"/></svg>`;
+  const sync = () => {
+    const text = sel.selectedOptions[0]?.textContent || "";
+    btn.firstElementChild.textContent = text;
+    btn.setAttribute("aria-label", `${sel.getAttribute("aria-label") || sel.closest(".ag-card-row")?.querySelector(".ag-row-title")?.textContent || "Choose"}: ${text}`);
+  };
+  // Code sets sel.value directly all over the app, and that fires no event.
+  const native = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  Object.defineProperty(sel, "value", {
+    get: () => native.get.call(sel),
+    set: (v) => {
+      native.set.call(sel, v);
+      sync();
+    },
+  });
+  sel.addEventListener("change", sync);
+  sel.style.display = "none";
+  sel.after(btn);
+  sync();
+
+  let menu = null;
+  let index = 0;
+  const close = () => {
+    menu?.remove();
+    menu = null;
+    btn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", outside, true);
+    window.removeEventListener("resize", close);
+    document.removeEventListener("scroll", onScroll, true);
+  };
+  const outside = (e) => {
+    if (!menu?.contains(e.target) && !btn.contains(e.target)) close();
+  };
+  const onScroll = (e) => {
+    if (e.target !== menu) close();
+  };
+  const focusOpt = (i) => {
+    const opts = Array.from(menu.children);
+    index = Math.max(0, Math.min(opts.length - 1, i));
+    opts.forEach((o, n) => o.classList.toggle("focus", n === index));
+    opts[index]?.scrollIntoView({ block: "nearest" });
+  };
+  const choose = (i) => {
+    const opt = sel.options[i];
+    close();
+    btn.focus();
+    if (!opt || opt.value === sel.value) return;
+    sel.value = opt.value;
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const open = () => {
+    menu = document.createElement("div");
+    menu.className = "sel-menu";
+    menu.setAttribute("role", "listbox");
+    Array.from(sel.options).forEach((o, i) => {
+      const el = document.createElement("div");
+      el.className = "sel-opt";
+      el.setAttribute("role", "option");
+      el.setAttribute("aria-selected", String(i === sel.selectedIndex));
+      el.innerHTML = `<span>${escapeHtml(o.textContent)}</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5l10 -10"/></svg>`;
+      el.addEventListener("pointerenter", () => focusOpt(i));
+      el.addEventListener("click", () => choose(i));
+      menu.appendChild(el);
+    });
+    document.body.appendChild(menu);
+    const r = btn.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom - 14;
+    const up = below < menu.offsetHeight && r.top > below;
+    menu.style.minWidth = `${r.width}px`;
+    menu.style.maxHeight = `${Math.min(320, up ? r.top - 14 : below)}px`;
+    menu.style.left = `${Math.max(8, r.right - Math.max(menu.offsetWidth, r.width))}px`;
+    if (up) menu.style.bottom = `${window.innerHeight - r.top + 5}px`;
+    else menu.style.top = `${r.bottom + 5}px`;
+    btn.setAttribute("aria-expanded", "true");
+    focusOpt(sel.selectedIndex);
+    document.addEventListener("pointerdown", outside, true);
+    window.addEventListener("resize", close);
+    document.addEventListener("scroll", onScroll, true);
+  };
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    menu ? close() : open();
+  });
+  btn.addEventListener("blur", () => setTimeout(() => menu && document.activeElement !== btn && close(), 150));
+  btn.addEventListener("keydown", (e) => {
+    if (!menu) {
+      if (["ArrowDown", "ArrowUp"].includes(e.key)) {
+        e.preventDefault();
+        open();
+      }
+      return;
+    }
+    const step = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: sel.options.length - 1 }[e.key];
+    if (step !== undefined) focusOpt(step);
+    else if (e.key === "Enter" || e.key === " ") choose(index);
+    else if (e.key === "Escape") close();
+    else if (e.key.length === 1) {
+      const hit = Array.from(sel.options).findIndex((o) => o.textContent.toLowerCase().startsWith(e.key.toLowerCase()));
+      if (hit >= 0) focusOpt(hit);
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+}
+
+function bindModelsViewEvents() {
+  const $ = (id) => document.getElementById(id);
+  document.querySelectorAll("#view-models .mx-tab").forEach((t) => t.addEventListener("click", () => setModelsNav(t.dataset.mnav)));
+  document.querySelectorAll("[data-mnav-back]").forEach((b) => b.addEventListener("click", () => setModelsNav("providers")));
+  document.querySelectorAll("#mx-filters .mx-chip").forEach((c) =>
+    c.addEventListener("click", () => {
+      state.modelsFilter = c.dataset.mxFilter;
+      if ($("models-input-search")) $("models-input-search").value = "";
+      renderModelsView();
+    })
+  );
+  $("btn-mnav-add-provider")?.addEventListener("click", () => setModelsNav("add_provider"));
+  document.querySelectorAll("[data-orch-slot]").forEach((b) =>
+    b.addEventListener("click", () => {
+      _orchPick.slot = b.dataset.orchSlot;
+      renderOrchestratorPicker();
+    })
+  );
+  $("mx-orch-search")?.addEventListener("input", renderOrchestratorPicker);
+  document.querySelector('[data-mx-filter="thinking"]')?.insertAdjacentHTML("afterbegin", renderCapabilityIcons({ thinking: true }));
+  document.querySelector('[data-mx-filter="vision"]')?.insertAdjacentHTML("afterbegin", renderCapabilityIcons({ vision: true }));
+  document.querySelectorAll("select.glass-select").forEach(enhanceSelect);
+  $("btn-mx-orch-save")?.addEventListener("click", saveOrchestratorPreset);
+  $("btn-mx-orch-cancel")?.addEventListener("click", () => fillOrchestratorForm());
+
+  const saveEngine = async () => {
+    const port = Number($("engine-port-input").value);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return toast("Port must be between 1024 and 65535");
+    const resp = await fetch("/api/settings/general", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        active_loader: $("engine-loader-select").value,
+        server_port: port,
+        server_enabled: $("set-server-enabled").checked,
+        server_host: $("set-server-host").value.trim() || "127.0.0.1",
+      }),
+    }).catch(() => null);
+    if (!resp?.ok) return toast("Couldn't save engine settings");
+    const data = await resp.json();
+    if (state.bootstrap) state.bootstrap.general_settings = data.general_settings;
+    applyGeneralSettingsToModal(data.general_settings || {});
+    toast("Engine settings saved");
+  };
+  ["engine-loader-select", "engine-port-input", "set-server-enabled", "set-server-host"].forEach((id) => $(id)?.addEventListener("change", saveEngine));
+
+  const saveVoice = async () => {
+    const r = await fetch("/api/voice/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voice_provider: $("voice-provider-select").value,
+        voice_model: $("voice-model-select").value,
+        voice_language: $("voice-lang-select").value,
+      }),
+    }).catch(() => null);
+    toast(r?.ok ? "Voice settings saved" : "Couldn't save voice settings");
+    await refreshVoiceStatus();
+  };
+  ["voice-provider-select", "voice-model-select", "voice-lang-select"].forEach((id) => $(id)?.addEventListener("change", saveVoice));
+}
+
+/* ================= CLI PARITY: /side, /verify, /worktree, /oauth ================= */
+
+const sideChat = { messages: [], abort: null, images: [], provider: "", model: "", level: "" };
+
+/* The side chat follows the main chat until you pick something here. */
+function sideModel() {
+  const provider = sideChat.model ? sideChat.provider : state.activeProvider;
+  const model = sideChat.model || state.activeModel;
+  const meta = findModelMeta(provider, model) || {};
+  const levels = meta.thinking && Array.isArray(meta.levels) ? meta.levels : [];
+  const level = [sideChat.level, state.reasoningLevel, meta.default_level].find((l) => levels.includes(l)) || levels[0] || "off";
+  return { provider, model, meta, levels, level };
+}
+
+function syncSideComposer() {
+  const name = document.getElementById("side-model-name");
+  if (!name) return;
+  const { model, meta, levels, level } = sideModel();
+  name.textContent = meta.name || model || "Select model";
+  document.getElementById("btn-side-thinking").classList.toggle("hidden", !levels.length);
+  document.getElementById("side-thinking-label").textContent = formatCapLabel(level);
+}
+
+function renderSideChips() {
+  const host = document.getElementById("side-chips");
+  host.innerHTML = "";
+  sideChat.images.forEach((img) =>
+    host.appendChild(
+      buildImageChip(img, () => {
+        sideChat.images.splice(sideChat.images.indexOf(img), 1);
+        renderSideChips();
+      })
+    )
+  );
+}
+
+function openSideMenu(id, title, items) {
+  const pop = document.getElementById(id);
+  const wasHidden = pop.classList.contains("hidden");
+  toggleComposerPopover(id, false, wasHidden);
+  if (!wasHidden) return;
+  pop.innerHTML = `<div class="ag-pop-title">${title}</div>`;
+  items.forEach(({ label, active, pick }) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `flyout-row${active ? " active" : ""}`;
+    btn.innerHTML = `<span>${escapeHtml(label)}</span>${active ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></svg>` : ""}`;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      pick();
+      closeAllComposerPopovers();
+      syncSideComposer();
+    });
+    pop.appendChild(btn);
+  });
+}
+
+function openSideModelMenu() {
+  const pop = document.getElementById("popover-side-model");
+  const wasHidden = pop.classList.contains("hidden");
+  toggleComposerPopover(pop.id, false, wasHidden);
+  if (!wasHidden) return;
+  const cur = sideModel();
+  const use = (provider, model, level) => {
+    Object.assign(sideChat, { provider, model }, level ? { level } : {});
+    syncSideComposer();
+  };
+  renderModelMenu(pop, { ...cur, pick: use, lead: { label: "Same as main chat", active: !sideChat.model, pick: () => use("", "") } });
+}
+
+function openSideThinkingMenu() {
+  const { levels, level } = sideModel();
+  openSideMenu("popover-side-thinking", "Thinking", levels.map((l) => ({ label: formatCapLabel(l), active: l === level, pick: () => (sideChat.level = l) })));
+}
+
+function setSideBusy(busy) {
+  const btn = document.getElementById("btn-side-send");
+  if (!btn) return;
+  btn.classList.toggle("is-stopping", busy);
+  btn.title = busy ? "Stop" : "Send (Enter)";
+  btn.innerHTML = busy
+    ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>`
+    : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5l0 14"/><path d="M18 11l-6 -6"/><path d="M6 11l6 -6"/></svg>`;
+}
+
+function renderSideMessages(live = null) {
+  const host = document.getElementById("side-messages");
+  if (!host) return;
+  const stick = host.scrollHeight - host.scrollTop - host.clientHeight < 60;
+  host.innerHTML = "";
+  if (!sideChat.messages.length && !live) {
+    host.innerHTML = `<div class="side-empty"><h4>Ask on the side</h4>It sees the recent main chat and can read files, but can't change anything.</div>`;
+    return;
+  }
+  sideChat.messages.forEach((m) => {
+    const el = document.createElement("div");
+    if (m.role === "user") {
+      el.className = "msg-user-row";
+      el.innerHTML = `<div class="msg-user-wrap"><div class="msg-user-bubble">${m.images?.length ? `<div class="msg-user-images${m.content ? "" : " no-text"}">${m.images.map((src) => `<img class="msg-user-img-thumb" src="${escapeHtml(src)}" alt="Attached image" />`).join("")}</div>` : ""}${escapeHtml(m.content)}</div></div>`;
+      el.querySelectorAll("img").forEach((im) => im.addEventListener("click", () => openImageLightbox(im.src)));
+    } else {
+      el.className = "msg-assistant-turn";
+      el.innerHTML = `<div class="assistant-md">${formatMd(m.content)}</div>`;
+    }
+    host.appendChild(el);
+  });
+  if (live) {
+    const el = document.createElement("div");
+    el.className = "msg-assistant-turn";
+    el.innerHTML = `${live.tools.map((t) => `<div class="side-tool">${escapeHtml(t)}</div>`).join("")}${live.text ? `<div class="assistant-md">${formatMd(live.text)}</div>` : ""}
+      <div class="cli-loading-block" role="status">${workingMark()}<span class="cli-loading-text">${live.text ? "Writing" : live.tools.length ? "Looking through the code" : "Thinking"}</span></div>`;
+    host.appendChild(el);
+  }
+  if (stick || !live) host.scrollTop = host.scrollHeight;
+}
+
+function mainChatTurns() {
+  return Array.from(document.querySelectorAll("#chat-messages .msg-user-bubble, #chat-messages .msg-assistant-turn .assistant-md"))
+    .slice(-4)
+    .map((el) => ({ role: el.classList.contains("assistant-md") ? "assistant" : "user", content: el.innerText.slice(0, 700) }));
+}
+
+function clearSideChat() {
+  const running = sideChat.abort;
+  sideChat.abort = null;
+  running?.abort();
+  sideChat.messages = [];
+  sideChat.images.length = 0;
+  renderSideChips();
+  setSideBusy(false);
+  renderSideMessages();
+}
+
+async function askSideChat(text) {
+  const clean = String(text || "").trim();
+  if (clean === "/clear") return clearSideChat();
+  if ((!clean && !sideChat.images.length) || sideChat.abort) return;
+  const use = sideModel();
+  if (sideChat.images.length && !use.meta.vision) {
+    toast(`${use.meta.name || use.model} can't read images. Pick a model with vision or remove the image.`);
+    const inp = document.getElementById("side-input");
+    if (inp && !inp.value) inp.value = clean;
+    return;
+  }
+  sideChat.messages.push({ role: "user", content: clean, images: sideChat.images.map((i) => i.dataUrl) });
+  sideChat.images.length = 0;
+  renderSideChips();
+  const live = { text: "", tools: [] };
+  const abort = new AbortController();
+  sideChat.abort = abort;
+  setSideBusy(true);
+  renderSideMessages(live);
+  let answer = "";
+  try {
+    const resp = await fetch("/api/side/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: abort.signal,
+      body: JSON.stringify({
+        messages: sideChat.messages,
+        main_context: mainChatTurns(),
+        provider: use.provider,
+        model: use.model,
+        thinking_level: use.level,
+      }),
+    });
+    if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || `HTTP ${resp.status}`);
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for (const part of parts) {
+        if (!part.startsWith("data: ")) continue;
+        const ev = JSON.parse(part.slice(6));
+        if (ev.type === "text") live.text = ev.text;
+        else if (ev.type === "tool") {
+          live.tools.push(`${ev.name} ${ev.target || ""}`.trim());
+          live.text = "";
+        } else if (ev.type === "final") answer = ev.text;
+        else if (ev.type === "error") throw new Error(ev.error);
+      }
+      if (sideChat.abort === abort) renderSideMessages(live);
+    }
+  } catch (err) {
+    if (err.name !== "AbortError") answer = `**Error:** ${err.message}`;
+  }
+  if (sideChat.abort !== abort) return; // cleared meanwhile
+  sideChat.abort = null;
+  answer = answer || live.text;
+  if (answer) sideChat.messages.push({ role: "assistant", content: answer });
+  setSideBusy(false);
+  renderSideMessages();
+}
+
+async function toggleSideChat(prompt = "") {
+  if (state.secondaryView === "side" && !prompt) return closeSecondaryPanel("side");
+  await openSecondaryPanel("side");
+  if (prompt) askSideChat(prompt);
+}
+
+async function worktreeAction(action, name) {
+  const r = await fetch(`/api/worktrees/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.ok) {
+    toast(d.error || d.detail || `Worktree ${action} failed`);
+    return null;
+  }
+  return d;
+}
+
+async function createWorktree(name) {
+  const d = await worktreeAction("create", name);
+  if (!d) return;
+  closeAllComposerPopovers();
+  await switchWorkspacePath(d.path);
+  toast(`Working in ${d.branch}`);
+}
+
+async function finishWorktree(action, name) {
+  const d = await worktreeAction(action, name);
+  if (d) toast(action === "merge" ? `Merged ${d.merged_branch} into ${d.into_branch}` : "Worktree removed");
+  await refreshBootstrap();
+  await populateBranchPopover();
+}
+
+async function openBranchPopover() {
+  if (!state.bootstrap?.git?.is_repo) return toast("This project isn't a git repository");
+  await populateBranchPopover();
+  toggleComposerPopover("popover-branch", true, true);
+}
+
+async function populateWorktrees() {
+  const host = document.getElementById("worktree-options");
+  const d = await fetch("/api/worktrees").then((r) => r.json()).catch(() => null);
+  if (!d?.is_git) {
+    host.innerHTML = "";
+    return;
+  }
+  host.innerHTML = `
+    <div class="pop-divider"></div>
+    <div class="pop-header"><span>Worktrees</span></div>
+    <div class="wt-note">Separate copies of the project, each on its own branch.</div>
+    <div class="pop-list"></div>
+    <form class="pop-inline-form"><input type="text" placeholder="New worktree name..." aria-label="Worktree name" /><button class="ed-action-btn compact">Create</button></form>
+  `;
+  const list = host.querySelector(".pop-list");
+  d.worktrees.forEach((wt) => {
+    const row = document.createElement("div");
+    row.className = `wt-row${wt.active ? " active" : ""}`;
+    const ask = (action) => {
+      row.innerHTML = `
+        <span class="wt-ask">${action === "merge" ? "Merge into the main checkout? Uncommitted changes are committed first, then this copy is removed." : "Remove this copy? Its branch and any unmerged work are deleted for good."}</span>
+        <span class="wt-acts"><button type="button" class="ed-action-btn compact" data-no>Cancel</button><button type="button" class="ed-action-btn compact ${action === "merge" ? "primary" : "danger-soft"}" data-yes>${action === "merge" ? "Merge" : "Remove"}</button></span>
+      `;
+      row.querySelector("[data-no]").addEventListener("click", draw);
+      row.querySelector("[data-yes]").addEventListener("click", (e) => {
+        row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+        finishWorktree(action, wt.name);
+      });
+    };
+    const draw = () => {
+      row.innerHTML = `
+        <button type="button" class="wt-open" title="${escapeHtml(wt.path)}"><span>${escapeHtml(wt.branch)}</span>${wt.active ? "<i>Open</i>" : ""}</button>
+        ${wt.managed ? `<span class="wt-acts"><button type="button" class="ed-action-btn compact" data-act="merge">Merge</button><button type="button" class="ed-action-btn compact" data-act="remove">Remove</button></span>` : ""}
+      `;
+      row.querySelector(".wt-open").addEventListener("click", async () => {
+        if (wt.active) return;
+        closeAllComposerPopovers();
+        await switchWorkspacePath(wt.path);
+      });
+      row.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => ask(b.dataset.act)));
+    };
+    draw();
+    list.appendChild(row);
+  });
+  host.querySelector("form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = host.querySelector("input").value.trim();
+    if (name) createWorktree(name);
+  });
+}
+
+function setOauthStatus(html) {
+  const el = document.getElementById("oauth-status");
+  if (!el) return;
+  el.innerHTML = html;
+  el.classList.toggle("hidden", !html);
+}
+
+async function loadOauthPane() {
+  const accHost = document.getElementById("oauth-accounts");
+  const provHost = document.getElementById("oauth-providers");
+  if (!accHost || !provHost) return;
+  const d = await fetch("/api/oauth/accounts").then((r) => r.json()).catch(() => null);
+  if (!d?.ok) {
+    accHost.innerHTML = `<div class="mx-empty">Couldn't load accounts.</div>`;
+    return;
+  }
+  accHost.innerHTML = d.accounts.length ? "" : `<div class="mx-empty">No accounts connected.</div>`;
+  d.accounts.forEach((a) => {
+    const row = document.createElement("div");
+    row.className = "ag-card-row";
+    row.innerHTML = `<div><div class="ag-row-title">${escapeHtml(a.label)}</div><div class="ag-row-desc">${a.expired ? "Expired, connect again" : "Connected"}</div></div><button type="button" class="ed-action-btn danger-soft">Disconnect</button>`;
+    row.querySelector("button").addEventListener("click", async () => {
+      if (!window.confirm(`Disconnect ${a.label}?`)) return;
+      await fetch("/api/oauth/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: a.id }) });
+      loadOauthPane();
+    });
+    accHost.appendChild(row);
+  });
+  provHost.innerHTML = "";
+  // Only these two have a sign-in flow in core/oauth.py.
+  d.providers.filter((p) => ["openrouter_oauth", "github_copilot"].includes(p.id)).forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "ag-card-row";
+    row.innerHTML = `<div class="ag-row-title">${escapeHtml(p.name)}</div><button type="button" class="ed-action-btn">Connect</button>`;
+    const btn = row.querySelector("button");
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      setOauthStatus("Finish signing in on the page that just opened. This waits up to 2 minutes.");
+      const res = await fetch("/api/oauth/connect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: p.id }) }).then((r) => r.json()).catch((err) => ({ ok: false, error: err.message }));
+      btn.disabled = false;
+      if (res.user_code) setOauthStatus(`Enter code <strong>${escapeHtml(res.user_code)}</strong> at ${escapeHtml(res.verification_uri)}`);
+      else setOauthStatus(escapeHtml(res.ok ? res.message : res.error || "Sign-in failed"));
+      if (res.ok && !res.user_code) {
+        await refreshBootstrap();
+        loadOauthPane();
+      }
+    });
+    provHost.appendChild(row);
+  });
+}
+
+function bindCliParityEvents() {
+  const $ = (id) => document.getElementById(id);
+  $("side-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (sideChat.abort) return sideChat.abort.abort();
+    const inp = $("side-input");
+    const text = inp.value;
+    inp.value = "";
+    askSideChat(text);
+  });
+  $("side-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (!sideChat.abort) $("side-form").requestSubmit();
+    }
+  });
+  $("btn-side-model")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const wasHidden = $("popover-side-model").classList.contains("hidden");
+    openSideModelMenu();
+    if (wasHidden) {
+      refreshOpenMenu("popover-side-model", () => {
+        $("popover-side-model").classList.add("hidden");
+        openSideModelMenu();
+      });
+    }
+  });
+  $("btn-side-thinking")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openSideThinkingMenu();
+  });
+  const addSideImages = async (files) => {
+    for (const f of files) await addImageAttachmentFromFile(f, sideChat.images);
+    $("side-input").focus();
+  };
+  $("btn-side-image")?.addEventListener("click", () => $("side-image-input").click());
+  $("side-image-input")?.addEventListener("change", async (e) => {
+    await addSideImages(Array.from(e.target.files));
+    e.target.value = "";
+  });
+  const pane = $("view-side");
+  const drag = (on) => $("side-form").classList.toggle("drag-over", on);
+  pane?.addEventListener("dragover", (e) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+    e.preventDefault();
+    e.stopPropagation(); // the window handler would mark it as not droppable
+    e.dataTransfer.dropEffect = "copy";
+    drag(true);
+  });
+  pane?.addEventListener("dragleave", (e) => {
+    if (!pane.contains(e.relatedTarget)) drag(false);
+  });
+  pane?.addEventListener("drop", async (e) => {
+    drag(false);
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    const images = Array.from(e.dataTransfer.files).filter(isImageAttachmentFile);
+    if (!images.length) return toast("Only images can be dropped here");
+    await addSideImages(images);
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey && e.key === "\\") || (e.altKey && !e.ctrlKey && e.key.toLowerCase() === "s")) {
+      e.preventDefault();
+      toggleSideChat();
+    }
+  });
+  document.querySelector('.settings-tab[data-stab="oauth"]')?.addEventListener("click", loadOauthPane);
 }
 
 /* ================= INLINE SLASH & FILE AUTOCOMPLETE ================= */
@@ -4561,7 +6479,11 @@ function updateAutocomplete() {
     state.acMode = "slash";
     state.acTokenStart = 0;
     const query = before.toLowerCase();
-    state.acItems = SLASH_COMMANDS.filter((c) => c.cmd.includes(query) || c.desc.toLowerCase().includes(query.slice(1)));
+    // Exact name first, then names that start with the text, then the rest.
+    const rank = (c) => (c.cmd === query ? 0 : c.cmd.startsWith(query) ? 1 : c.cmd.includes(query.slice(1)) ? 2 : 3);
+    state.acItems = [...SLASH_COMMANDS, ...(state.customCommands || [])]
+      .filter((c) => rank(c) < 3 || (query.length > 3 && c.desc.toLowerCase().includes(query.slice(1))))
+      .sort((a, b) => rank(a) - rank(b));
     title.textContent = `Commands (${state.acItems.length})`;
   } else {
     const atMatch = before.match(/(^|\s)@([^\s]*)$/);
@@ -4647,7 +6569,6 @@ function autoResizeComposer() {
   if (!inp) return;
   inp.style.height = "auto";
   inp.style.height = Math.min(150, Math.max(24, inp.scrollHeight)) + "px";
-  document.getElementById("composer-dock")?.classList.toggle("has-text", Boolean(inp.value.trim()));
 }
 
 async function submitAddMcpServer(nameInp, cmdInp, argsInp) {
@@ -4834,7 +6755,7 @@ function renderOrbitPanels() {
           <div style="font-size:11.5px;color:var(--text-secondary);margin-top:4px;">${escapeHtml(s.summary || s.goal || "")}</div>
         </div>`;
       }).join("")
-    : `<div class="orbit-card" style="color:var(--text-muted);">No active background tasks or subagents running.</div>`;
+    : `<div class="mx-empty">Nothing is running. Subagents and background commands show up here.</div>`;
 
   const mcpHtml = mcps.length
     ? mcps
@@ -4853,7 +6774,7 @@ function renderOrbitPanels() {
 
   const cpHtml = cps.length
     ? cps.map((c) => `<div class="orbit-card"><strong>${escapeHtml(c.prompt || c.id)}</strong> <span class="cap-tag">${escapeHtml(c.timestamp)}</span></div>`).join("")
-    : `<div class="orbit-card" style="color:var(--text-muted);">No workspace checkpoints saved yet</div>`;
+    : `<div class="mx-empty">No checkpoints yet.</div>`;
 
   [["orbit-subagent-count", subs.length], ["orbit-mcp-count", mcps.length], ["orbit-cp-count", cps.length],
    ["set-orbit-sub-count", subs.length], ["set-orbit-mcp-count", mcps.length], ["set-orbit-cp-count", cps.length]]
@@ -4970,7 +6891,7 @@ async function startScratchWithoutProject() {
   const lbl = document.getElementById("ctx-workdir-label");
   if (lbl) lbl.textContent = "Without Project";
   document.getElementById("ctx-branch-wrap")?.classList.add("hidden");
-  renderSessions();
+  renderWorkspacesSidebar();
   toast("Started conversation without project");
 }
 
@@ -5000,11 +6921,9 @@ function applyGeneralSettingsToModal(gs) {
   setChk("set-auto-approve-readonly", gs.auto_approve_readonly !== false);
 
   setChk("set-enable-anim", gs.enable_thinking_animation !== false);
-  setChk("set-hide-ctx-type", gs.hide_context_on_type !== false);
   setChk("set-confirm-exit", Boolean(gs.confirm_exit));
   setChk("set-auto-copy", gs.auto_copy_selection !== false);
   document.body.classList.toggle("no-anim", gs.enable_thinking_animation === false);
-  document.getElementById("composer-dock")?.classList.toggle("no-hide-ctx", gs.hide_context_on_type === false);
 
   setChk("set-server-enabled", gs.server_enabled !== false);
   setVal("set-server-host", gs.server_host || "127.0.0.1");
@@ -5017,7 +6936,6 @@ function applyGeneralSettingsToModal(gs) {
   setVal("set-terminal-shell", gs.shell || "powershell.exe");
 
   editor.applyPreferences({ fontSize: gs.font_size || 13, tabSize: gs.tab_size || 4 });
-  if (gs.shell) editor.setShellLabel(gs.shell);
 }
 
 function bindEvents() {
@@ -5051,14 +6969,32 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("hero-banner-host")?.addEventListener("click", () => {
-    applyBrandState(state.brandCycleIdx + 1);
-  });
-
-  ["popover-model", "popover-thinking", "popover-permissions", "popover-workdir", "popover-branch", "popover-tasks", "composer-autocomplete"].forEach((id) => {
+  ["popover-add", "popover-context", "popover-model", "popover-thinking", "popover-permissions", "popover-workdir", "popover-branch", "popover-tasks", "composer-autocomplete"].forEach((id) => {
     document.getElementById(id)?.addEventListener("click", (e) => e.stopPropagation());
   });
 
+  document.addEventListener("click", (e) => {
+    const img = e.target.closest?.(".md-img img");
+    if (img) openImageLightbox(img.src, img.alt);
+  });
+  // Neither event bubbles, so both are caught on the way down.
+  document.addEventListener("load", (e) => e.target.matches?.(".md-img img") && stickToBottom(), true);
+  document.addEventListener("error", (e) => {
+    if (!e.target.matches?.(".md-img img")) return;
+    const note = document.createElement("div");
+    note.className = "img-missing";
+    note.textContent = `Image not available: ${e.target.dataset.path}`;
+    e.target.replaceWith(note);
+  }, true);
+  const chatScroll = document.getElementById("chat-scroll");
+  let lastTop = 0;
+  chatScroll.addEventListener("scroll", () => {
+    // The event comes late, when the reply has already grown, so only moving up means "stop".
+    const top = chatScroll.scrollTop;
+    if (chatScroll.scrollHeight - top - chatScroll.clientHeight < 60) following = true;
+    else if (top < lastTop - 2) following = false;
+    lastTop = top;
+  }, { passive: true });
   document.getElementById("btn-toggle-sidebar")?.addEventListener("click", () => {
     document.getElementById("left-sidebar")?.classList.add("collapsed");
     document.getElementById("btn-expand-sidebar")?.classList.remove("hidden");
@@ -5066,6 +7002,13 @@ function bindEvents() {
   document.getElementById("btn-expand-sidebar")?.addEventListener("click", () => {
     document.getElementById("left-sidebar")?.classList.remove("collapsed");
     document.getElementById("btn-expand-sidebar")?.classList.add("hidden");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "b") return;
+    e.preventDefault();
+    const hidden = document.getElementById("left-sidebar").classList.contains("collapsed");
+    document.getElementById(hidden ? "btn-expand-sidebar" : "btn-toggle-sidebar").click();
   });
 
   document.getElementById("btn-new-thread")?.addEventListener("click", () => startNewConversation(true));
@@ -5077,7 +7020,7 @@ function bindEvents() {
   });
   document.getElementById("btn-plus-with-project")?.addEventListener("click", () => {
     document.getElementById("sb-plus-menu")?.classList.add("hidden");
-    openNewProjectPane();
+    openNewProjectDialog();
   });
   document.getElementById("btn-plus-without-project")?.addEventListener("click", () => {
     document.getElementById("sb-plus-menu")?.classList.add("hidden");
@@ -5090,86 +7033,8 @@ function bindEvents() {
   document.addEventListener("click", () => {
     document.getElementById("sb-plus-menu")?.classList.add("hidden");
   });
-  document.getElementById("btn-settings-add-project")?.addEventListener("click", openNewProjectPane);
-
-  // Add New Project Pane handlers
-  document.getElementById("btn-create-new-proj")?.addEventListener("click", async () => {
-    const pathInp = document.getElementById("new-proj-path-input");
-    const nameInp = document.getElementById("new-proj-name-input");
-    const targetPath = pathInp?.value.trim();
-    const customLabel = nameInp?.value.trim();
-    if (!targetPath) {
-      toast("Enter a local folder path for the new project.");
-      pathInp?.focus();
-      return;
-    }
-    if (await switchWorkspacePath(targetPath, true)) {
-      if (customLabel) {
-        state.projectLabels[normalizePathKey(targetPath)] = customLabel;
-        localStorage.setItem("cmdai_project_labels", JSON.stringify(state.projectLabels));
-        renderWorkspacesSidebar();
-      }
-      await openProjectSettings(targetPath);
-    }
-  });
-  document.getElementById("new-proj-path-input")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") document.getElementById("btn-create-new-proj")?.click();
-  });
-
-  // Project Details inline folder & rename interactions
-  document.getElementById("btn-proj-add-folder")?.addEventListener("click", () => {
-    const form = document.getElementById("proj-add-folder-form");
-    form?.classList.toggle("hidden");
-    if (!form?.classList.contains("hidden")) {
-      document.getElementById("proj-folder-path-input")?.focus();
-    }
-  });
-  document.getElementById("btn-proj-folder-add-go")?.addEventListener("click", async () => {
-    const inp = document.getElementById("proj-folder-path-input");
-    const val = inp?.value.trim();
-    if (!val) return;
-    if (await switchWorkspacePath(val, true)) {
-      inp.value = "";
-      await openProjectSettings(val);
-    }
-  });
-  document.getElementById("proj-folder-path-input")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") document.getElementById("btn-proj-folder-add-go")?.click();
-  });
-  document.getElementById("btn-toggle-proj-skills")?.addEventListener("click", () => {
-    state.skillsCollapsed = !state.skillsCollapsed;
-    document.getElementById("proj-skills-list")?.classList.toggle("hidden", state.skillsCollapsed);
-  });
-  document.getElementById("btn-proj-rename")?.addEventListener("click", () => {
-    const titleEl = document.getElementById("proj-settings-title");
-    if (!titleEl) return;
-    const key = normalizePathKey(state.selectedProjectSettingsPath || state.workdir);
-    const parent = titleEl.parentElement;
-    if (parent.querySelector(".proj-inline-rename")) return;
-    const inp = document.createElement("input");
-    inp.className = "glass-input proj-inline-rename";
-    inp.value = titleEl.textContent;
-    titleEl.classList.add("hidden");
-    parent.insertBefore(inp, titleEl);
-    inp.focus();
-    const commit = () => {
-      const nv = inp.value.trim();
-      if (nv && key) {
-        state.projectLabels[key] = nv;
-        localStorage.setItem("cmdai_project_labels", JSON.stringify(state.projectLabels));
-        titleEl.textContent = nv;
-        renderWorkspacesSidebar();
-        renderSettingsProjectsNav();
-      }
-      inp.remove();
-      titleEl.classList.remove("hidden");
-    };
-    inp.addEventListener("blur", commit);
-    inp.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") commit();
-      if (e.key === "Escape") { inp.remove(); titleEl.classList.remove("hidden"); }
-    });
-  });
+  bindProjects();
+  bindContextRing();
 
   // Top-right Overview dropdown
   const ovBtn = document.getElementById("btn-overview-menu");
@@ -5177,12 +7042,15 @@ function bindEvents() {
   ovBtn?.addEventListener("click", (e) => {
     e.stopPropagation();
     const isHidden = ovPop.classList.contains("hidden");
+    if (isHidden) renderOverviewHead();
     ovPop.classList.toggle("hidden", !isHidden);
     ovBtn.classList.toggle("open", isHidden);
   });
-  document.querySelectorAll(".ov-item").forEach((b) => {
+  bindSessionPanel();
+  document.querySelectorAll(".ov-item[data-ov-action]").forEach((b) => {
     b.addEventListener("click", () => openSecondaryPanel(b.dataset.ovAction));
   });
+  document.querySelectorAll("[data-run-cmd]").forEach((b) => b.addEventListener("click", () => runSlashCommand(b.dataset.runCmd)));
   document.getElementById("btn-close-secondary")?.addEventListener("click", closeSecondaryPanel);
 
   // Composer strip & footer popovers anchored directly above each button
@@ -5191,15 +7059,25 @@ function bindEvents() {
     const searchInp = document.getElementById("workdir-search-input");
     if (searchInp) searchInp.value = "";
     populateWorkdirPopover();
+    // The list opens upwards, so it can only be as tall as the room above the button.
+    document.getElementById("workdir-options-list").style.maxHeight = `${Math.max(130, Math.min(340, e.currentTarget.getBoundingClientRect().top - 220))}px`;
     toggleComposerPopover("popover-workdir", true);
     if (!mobileUI.isMobile) setTimeout(() => searchInp?.focus(), 20);
   });
   document.getElementById("workdir-search-input")?.addEventListener("input", () => populateWorkdirPopover());
   document.getElementById("workdir-search-input")?.addEventListener("click", (e) => e.stopPropagation());
+  document.getElementById("popover-workdir").addEventListener("keydown", (e) => {
+    const rows = Array.from(document.querySelectorAll("#workdir-options-list .wd-row"));
+    if (e.key === "Enter" && e.target.id === "workdir-search-input") rows[0]?.click();
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const at = rows.indexOf(document.activeElement) + (e.key === "ArrowDown" ? 1 : -1);
+    (rows[at] || (at < 0 ? document.getElementById("workdir-search-input") : rows[rows.length - 1]))?.focus();
+  });
   document.getElementById("btn-pop-new-project")?.addEventListener("click", (e) => {
     e.stopPropagation();
     closeAllComposerPopovers();
-    openNewProjectPane();
+    openNewProjectDialog();
   });
   document.getElementById("btn-ctx-branch")?.addEventListener("click", async (e) => {
     e.stopPropagation();
@@ -5211,7 +7089,14 @@ function bindEvents() {
     e.stopPropagation();
     const wasHidden = document.getElementById("popover-model")?.classList.contains("hidden");
     toggleComposerPopover("popover-model", false, wasHidden);
-    if (wasHidden) populateModelPopover();
+    if (wasHidden) {
+      populateModelPopover();
+      refreshOpenMenu("popover-model", populateModelPopover);
+    }
+  });
+  document.getElementById("btn-side-models-window")?.addEventListener("click", () => {
+    closeAllComposerPopovers();
+    openModelsView();
   });
   document.getElementById("btn-open-models-window")?.addEventListener("click", () => {
     closeAllComposerPopovers();
@@ -5242,6 +7127,7 @@ function bindEvents() {
 
   document.getElementById("btn-pin-file")?.addEventListener("click", (e) => {
     e.stopPropagation();
+    closeAllComposerPopovers();
     const inp = document.getElementById("composer-input");
     if (!inp) return;
     inp.value = inp.value ? `${inp.value.trimEnd()} @` : "@";
@@ -5252,6 +7138,7 @@ function bindEvents() {
   const imgInputEl = document.getElementById("composer-image-input");
   document.getElementById("btn-attach-image")?.addEventListener("click", (e) => {
     e.stopPropagation();
+    closeAllComposerPopovers();
     imgInputEl?.click();
   });
   imgInputEl?.addEventListener("change", async () => {
@@ -5265,8 +7152,8 @@ function bindEvents() {
   // Ctrl+V paste image into composer (works across chat view unless inside modals/code editor/terminal)
   document.addEventListener("paste", async (e) => {
     if (document.body.classList.contains("spectate-readonly")) return;
-    if (!document.getElementById("view-chat")?.classList.contains("active")) return;
     const tgt = e.target;
+    if (!document.getElementById("view-chat")?.classList.contains("active") && !tgt?.closest?.("#view-side")) return;
     if (
       tgt &&
       tgt.closest &&
@@ -5293,10 +7180,11 @@ function bindEvents() {
     if (!imgFiles.length) return;
     e.preventDefault();
     e.stopPropagation();
+    const side = tgt?.closest?.("#view-side");
     for (const f of imgFiles) {
-      await addImageAttachmentFromFile(f);
+      await addImageAttachmentFromFile(f, side ? sideChat.images : null);
     }
-    document.getElementById("composer-input")?.focus();
+    document.getElementById(side ? "side-input" : "composer-input")?.focus();
   });
 
   // Prevent browser navigation on file drops anywhere in window, and attach images/workspace files in chat
@@ -5428,31 +7316,24 @@ function bindEvents() {
       cycleThinkingLevel();
       return;
     }
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.ctrlKey && !e.altKey && walkPromptHistory(compInp, e.key === "ArrowUp" ? -1 : 1)) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendPrompt();
     }
   });
 
-  // Full-Stage Models & Engine Navigation Tabs
-  document.getElementById("btn-mnav-input")?.addEventListener("click", () => {
-    state.modelsNav = "show_in_input";
-    renderModelsView();
-  });
-  document.getElementById("btn-mnav-engine")?.addEventListener("click", () => {
-    state.modelsNav = "engine";
-    renderModelsView();
-  });
-  document.getElementById("btn-mnav-add-provider")?.addEventListener("click", () => {
-    state.modelsNav = "add_provider";
-    renderModelsView();
-  });
+  bindModelsViewEvents();
+  bindCliParityEvents();
 
   document.getElementById("tl-arrow-up")?.addEventListener("click", () => jumpTimelineStep(-1));
   document.getElementById("tl-arrow-down")?.addEventListener("click", () => jumpTimelineStep(1));
 
-  document.getElementById("btn-ctx-quick-files")?.addEventListener("click", () => openSecondaryPanel("files"));
-  document.getElementById("btn-ctx-quick-cp")?.addEventListener("click", () => openSecondaryPanel("checkpoints"));
+  document.getElementById("btn-ctx-quick-files")?.addEventListener("click", () => toggleSecondaryPanel("files"));
+  document.getElementById("btn-ctx-quick-cp")?.addEventListener("click", () => toggleSecondaryPanel("checkpoints"));
   document.getElementById("btn-ctx-tasks")?.addEventListener("click", (e) => {
     e.stopPropagation();
     const drawer = document.getElementById("composer-tasks-drawer");
@@ -5474,7 +7355,6 @@ function bindEvents() {
         sp.textContent = isMax ? "Split View" : "Full Window";
       });
       if (state.secondaryView === "map") mindMap.resizeCanvas();
-      else editor.updateStatusBar();
     });
   });
 
@@ -5486,42 +7366,7 @@ function bindEvents() {
   document.getElementById("btn-review-refresh")?.addEventListener("click", () => {
     loadReviewSubApp(state.reviewSelectedPath || "");
   });
-  document.getElementById("btn-review-stage")?.addEventListener("click", async () => {
-    const fp = state.reviewSelectedPath || "";
-    try {
-      const resp = await fetch("/api/git/stage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file_path: fp }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) return toast(data.detail || "Stage failed");
-      toast(fp ? `Staged ${fp}` : "Staged all changes");
-      await loadReviewSubApp(fp);
-    } catch (err) {
-      toast(`Stage failed: ${err.message}`);
-    }
-  });
-  document.getElementById("btn-review-discard")?.addEventListener("click", async () => {
-    const fp = state.reviewSelectedPath || "";
-    if (!fp) return toast("Select a modified file to discard first");
-    if (!window.confirm(`Discard all uncommitted changes in "${fp}"?`)) return;
-    try {
-      const resp = await fetch("/api/git/discard", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file_path: fp }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) return toast(data.detail || "Discard failed");
-      toast(`Reverted ${fp}`);
-      state.reviewSelectedPath = "";
-      await loadReviewSubApp("");
-      await refreshTree();
-    } catch (err) {
-      toast(`Discard failed: ${err.message}`);
-    }
-  });
+  document.getElementById("btn-review-stage")?.addEventListener("click", () => reviewFileAction("stage", ""));
   const doReviewCommit = async () => {
     const inp = document.getElementById("review-commit-msg");
     const msg = (inp?.value || "").trim();
@@ -5550,11 +7395,7 @@ function bindEvents() {
       doReviewCommit();
     }
   });
-  document.getElementById("btn-review-open-editor")?.addEventListener("click", async () => {
-    const p = state.reviewSelectedPath || state.filePaths[0];
-    await openSecondaryPanel("files");
-    if (p) await editor.openFile(p, 1).catch(() => {});
-  });
+
 
   document.querySelectorAll(".term-quick-cmd").forEach((btn) => {
     btn.addEventListener("click", () => runSubappTerminalCommand(btn.dataset.cmd || ""));
@@ -5758,24 +7599,6 @@ function bindEvents() {
   document.getElementById("models-input-search")?.addEventListener("input", renderModelsView);
   document.getElementById("models-list-search")?.addEventListener("input", renderModelsView);
 
-  document.getElementById("btn-engine-save")?.addEventListener("click", async () => {
-    const loader = document.getElementById("engine-loader-select")?.value || "vulkan";
-    const port = Number(document.getElementById("engine-port-input")?.value || 8080);
-    const server_enabled = Boolean(document.getElementById("set-server-enabled")?.checked);
-    const server_host = (document.getElementById("set-server-host")?.value || "127.0.0.1").trim() || "127.0.0.1";
-    const resp = await fetch("/api/settings/general", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ active_loader: loader, server_port: port, server_enabled, server_host }),
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      if (state.bootstrap) state.bootstrap.general_settings = data.general_settings;
-      applyGeneralSettingsToModal(data.general_settings || {});
-      toast(`Engine saved (${loader.toUpperCase()}, ${server_host}:${port})`);
-    }
-  });
-
   document.getElementById("btn-models-save-provider")?.addEventListener("click", async () => {
     const resp = await fetch("/api/settings/general", {
       method: "POST",
@@ -5891,7 +7714,6 @@ function bindEvents() {
       perm_command: document.getElementById("set-perm-command")?.value || "ask",
       auto_approve_readonly: Boolean(document.getElementById("set-auto-approve-readonly")?.checked),
       enable_thinking_animation: Boolean(document.getElementById("set-enable-anim")?.checked),
-      hide_context_on_type: Boolean(document.getElementById("set-hide-ctx-type")?.checked),
       confirm_exit: Boolean(document.getElementById("set-confirm-exit")?.checked),
       auto_copy_selection: Boolean(document.getElementById("set-auto-copy")?.checked),
       theme: state.theme,
@@ -5919,20 +7741,29 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("btn-editor-quick-open")?.addEventListener("click", () => {
-    renderQuickOpen("");
-    document.getElementById("quick-open-overlay")?.classList.remove("hidden");
-    if (!mobileUI.isMobile) document.getElementById("qo-search-input")?.focus();
-  });
   document.getElementById("qo-search-input")?.addEventListener("input", (e) => renderQuickOpen(e.target.value));
   document.getElementById("qo-search-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Escape") document.getElementById("quick-open-overlay")?.classList.add("hidden");
   });
 
+  // Menus above the inputs close as soon as you press, type or go anywhere else.
+  document.addEventListener("pointerdown", (e) => {
+    const away = (el) => el && !el.classList.contains("hidden") && !el.contains(e.target);
+    if (Array.from(document.querySelectorAll(".ctrl-anchor-wrap > .upward-popover, .ctx-anchor-wrap > .upward-popover")).some((p) => away(p) && !p.parentElement.contains(e.target))) closeAllComposerPopovers();
+    const ac = document.getElementById("composer-autocomplete");
+    if (away(ac) && e.target.id !== "composer-input") ac.classList.add("hidden");
+    const drawer = document.getElementById("composer-tasks-drawer");
+    const pill = document.getElementById("btn-ctx-tasks");
+    if (away(drawer) && !pill.contains(e.target)) {
+      drawer.classList.add("hidden");
+      pill.classList.remove("open");
+      syncChatBottomPadding();
+    }
+  }, true);
+  ["composer-input", "side-input"].forEach((id) => document.getElementById(id).addEventListener("input", closeAllComposerPopovers));
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".overview-anchor")) {
-      ovPop?.classList.add("hidden");
-      ovBtn?.classList.remove("open");
+      closeOverview();
     }
     if (!e.target.closest("#composer-dock")) {
       closeAllComposerPopovers();
@@ -5947,8 +7778,7 @@ function bindEvents() {
     "rules-overlay",
     "system-prompt-overlay",
     "memory-overlay",
-    "context-overlay",
-    "stats-overlay",
+    "new-project-overlay",
     "plan-overlay",
     "custom-commands-overlay",
     "plugins-overlay",
@@ -5976,8 +7806,7 @@ function bindEvents() {
     for (const pid of [
       "system-prompt-overlay",
       "memory-overlay",
-      "context-overlay",
-      "stats-overlay",
+      "new-project-overlay",
       "plan-overlay",
       "custom-commands-overlay",
       "plugins-overlay",
@@ -6002,12 +7831,16 @@ function bindEvents() {
       return;
     }
     if (!document.getElementById("overview-popover")?.classList.contains("hidden")) {
-      ovPop?.classList.add("hidden");
-      ovBtn?.classList.remove("open");
+      closeOverview();
       return;
     }
-    closeAllComposerPopovers();
-    document.getElementById("composer-autocomplete")?.classList.add("hidden");
+    if (document.querySelector(".upward-popover:not(.hidden)")) {
+      closeAllComposerPopovers();
+      document.getElementById("composer-autocomplete")?.classList.add("hidden");
+      return;
+    }
+    const asking = !document.getElementById("composer-approval-bar").classList.contains("hidden");
+    if (state.isGenerating && state.activeAbortController && !asking && !e.defaultPrevented) stopActiveGeneration();
   });
 }
 
@@ -6027,7 +7860,7 @@ function renderQuickOpen(query) {
       btn.addEventListener("click", async () => {
         document.getElementById("quick-open-overlay")?.classList.add("hidden");
         await openSecondaryPanel("files");
-        await editor.openFile(p, 1);
+        await editor.openFile(p);
       });
       list.appendChild(btn);
     });
@@ -6140,8 +7973,7 @@ function renderSpectatePayload(data) {
         if (txt || imgs.length) appendUserBubble(txt, tStr, imgs);
       } else if (ev.kind === "loading") {
         const c = ensureCard();
-        const lt = c.el?.querySelector(".cli-loading-text");
-        if (lt) lt.textContent = String(ev.text || "Thinking...");
+        c.setActivity(String(ev.text || "Thinking"));
       } else if (ev.kind === "thinking") {
         const th = String(ev.text || ev.content || "");
         if (th.trim()) ensureCard().appendThinking(th);
@@ -6165,6 +7997,7 @@ function renderSpectatePayload(data) {
             ok,
             summary: ev.summary || firstLine || (ok ? "Completed" : "Failed"),
             preview: rawOut,
+          result: resObj,
           });
         }
       } else if (ev.kind === "assistant") {
@@ -6287,14 +8120,11 @@ async function initSpectateMode() {
 }
 
 async function boot() {
-  renderBannerSvgInto(document.getElementById("splash-banner-host"));
-  renderBannerSvgInto(document.getElementById("hero-banner-host"));
-  renderCcSvgInto(document.getElementById("sidebar-cc-host"));
-  renderCcSvgInto(document.getElementById("expand-cc-host"));
-  rotateHeroTitle();
+  document.querySelectorAll("[data-logo]").forEach((el) => (el.innerHTML = LOGO_MARK));
+  updateHeroTitle();
+  loadCustomCommands();
 
   applyTheme(state.theme);
-  applyBrandState(dayOfYearCycle());
   renderTopbarTabs();
   bindEvents();
   mobileUI.init();
@@ -6313,6 +8143,7 @@ async function boot() {
   try {
     await refreshBootstrap();
     await refreshTree();
+    refreshVoiceStatus();
   } catch (err) {
     toast("Bridge warning: " + err.message);
   }
@@ -6323,7 +8154,8 @@ async function boot() {
     if (!holdSplash) {
       document.getElementById("startup-splash")?.classList.add("fade-out");
     }
-  }, holdSplash ? 900 : 750);
+    // Long enough for the logo to finish drawing, no longer.
+  }, Math.max(0, 1150 - performance.now()));
 }
 
 boot();
@@ -6337,8 +8169,6 @@ boot();
 const PARITY_OVERLAY_IDS = [
   "system-prompt-overlay",
   "memory-overlay",
-  "context-overlay",
-  "stats-overlay",
   "plan-overlay",
   "custom-commands-overlay",
   "plugins-overlay",
@@ -6389,7 +8219,12 @@ async function refreshVoiceStatus() {
     const provSel = document.getElementById("voice-provider-select");
     const modelSel = document.getElementById("voice-model-select");
     const langSel = document.getElementById("voice-lang-select");
-    if (tag) tag.textContent = d.ready ? "READY (OFFLINE)" : (d.provider && d.provider !== "local" ? `${String(d.provider).toUpperCase()} API` : "NOT INSTALLED");
+    state.voiceReady = Boolean(d.ready);
+    state.voiceDetail = d.detail || "";
+    if (tag) {
+      tag.textContent = d.ready ? "Ready" : "Not ready";
+      tag.classList.toggle("ready", Boolean(d.ready));
+    }
     if (detail) detail.textContent = d.detail || (d.ready ? "Whisper model ready." : "Configure local or API voice dictation.");
     if (provSel && d.provider) provSel.value = d.provider;
     if (modelSel && d.model) modelSel.value = d.model;
@@ -6601,81 +8436,6 @@ async function openMemoryModal() {
   }
 }
 
-async function openContextModal() {
-  document.getElementById("context-overlay")?.classList.remove("hidden");
-  const sub = document.getElementById("ctx-inspector-sub");
-  const fill = document.getElementById("ctx-meter-fill");
-  const listEl = document.getElementById("ctx-breakdown-list");
-  const pinEl = document.getElementById("ctx-pinned-list");
-  try {
-    const sid = encodeURIComponent(state.activeSessionId || "");
-    const r = await fetch(`/api/context/inspect?session_id=${sid}`);
-    const d = await r.json();
-    const pct = Math.max(0, Math.min(100, Number(d.pct || 0)));
-    if (sub) sub.textContent = `${d.provider || ""}/${d.model || ""} · ${Number(d.total_tokens || 0).toLocaleString()} / ${Number(d.limit || 0).toLocaleString()} tokens (${pct}%)`;
-    if (fill) fill.style.width = `${pct}%`;
-    if (listEl) {
-      listEl.innerHTML = (d.breakdown || []).map((row) => `
-        <div class="parity-list-row">
-          <span class="ag-row-title">${escapeHtml(row.label)}</span>
-          <span class="cap-tag">${Number(row.tokens || 0).toLocaleString()} tok</span>
-        </div>
-      `).join("");
-    }
-  } catch (err) {
-    if (sub) sub.textContent = `Context inspection failed: ${err.message}`;
-  }
-  if (pinEl) {
-    if (!state.pinnedFiles.length) {
-      pinEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">No files pinned via @ in composer.</span></div>`;
-    } else {
-      pinEl.innerHTML = state.pinnedFiles.map((f) => `
-        <div class="parity-list-row">
-          <span class="ag-row-title" style="font-family:var(--font-mono);font-size:12px;">${escapeHtml(f)}</span>
-          <button type="button" class="ed-action-btn compact btn-ctx-unpin" data-unpin-path="${escapeHtml(f)}">Unpin</button>
-        </div>
-      `).join("");
-      pinEl.querySelectorAll(".btn-ctx-unpin").forEach((b) => {
-        b.addEventListener("click", () => {
-          togglePinnedFile(b.dataset.unpinPath || "", false);
-          openContextModal();
-        });
-      });
-    }
-  }
-}
-
-async function openStatsModal() {
-  document.getElementById("stats-overlay")?.classList.remove("hidden");
-  const sub = document.getElementById("stats-modal-sub");
-  const grid = document.getElementById("stats-metrics-grid");
-  if (!grid) return;
-  try {
-    const sid = encodeURIComponent(state.activeSessionId || "");
-    const r = await fetch(`/api/stats?session_id=${sid}`);
-    const d = await r.json();
-    if (sub) sub.textContent = `${d.title || "Session"} · ${d.workdir || ""}`;
-    const cards = [
-      ["Model", d.model || state.activeModel || "-"],
-      ["Mode", d.mode || state.mode || "code"],
-      ["User Turns", d.user_turns ?? 0],
-      ["Messages", d.message_count ?? 0],
-      ["Tool Calls", d.tool_calls ?? 0],
-      ["Tokens In", Number(d.tokens_in || 0).toLocaleString()],
-      ["Tokens Out", Number(d.tokens_out || 0).toLocaleString()],
-      ["Total Tokens", Number(d.tokens_total || 0).toLocaleString()],
-    ];
-    grid.innerHTML = cards.map(([lbl, val]) => `
-      <div class="parity-stat-card">
-        <div class="parity-stat-val">${escapeHtml(String(val))}</div>
-        <div class="parity-stat-lbl">${escapeHtml(lbl)}</div>
-      </div>
-    `).join("");
-  } catch (err) {
-    grid.innerHTML = `<div class="parity-stat-card"><span style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
-  }
-}
-
 async function openPlanModal() {
   document.getElementById("plan-overlay")?.classList.remove("hidden");
   const listEl = document.getElementById("plan-steps-list");
@@ -6861,26 +8621,6 @@ async function stopShareTunnels() {
 (function initCmdaiCliParity() {
   const $ = (id) => document.getElementById(id);
 
-  // 1. Horizontal mouse-wheel scroll on Editor Open Tabs Strip (no vertical slider)
-  const tabsList = $("editor-tabs-list");
-  if (tabsList) {
-    tabsList.addEventListener("wheel", (e) => {
-      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-        e.preventDefault();
-        tabsList.scrollLeft += e.deltaY;
-      }
-    }, { passive: false });
-  }
-
-  // 2. Models & Engine extra tabs: Voice Dictation & HF GGUF Hub
-  function activateExtraModelsPane(paneId, btnId, navName) {
-    state.modelsNav = navName;
-    document.querySelectorAll(".models-tab-pane").forEach((p) => p.classList.remove("active"));
-    document.querySelectorAll("#view-models .ag-sb-item").forEach((b) => b.classList.remove("active"));
-    $(paneId)?.classList.add("active");
-    $(btnId)?.classList.add("active");
-  }
-
   async function refreshCliSettings() {
     try {
       const r = await fetch("/api/settings/cli");
@@ -6897,37 +8637,17 @@ async function stopShareTunnels() {
 
   async function saveCliPatch(patch) {
     try {
-      await fetch("/api/settings/cli", {
+      const r = await fetch("/api/settings/cli", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.settings?.error) toast(d.settings?.error || "Couldn't save the setting");
       await refreshCliSettings();
     } catch (_) {}
   }
 
-  $("btn-mnav-voice")?.addEventListener("click", () => {
-    activateExtraModelsPane("mpane-voice", "btn-mnav-voice", "voice");
-    refreshVoiceStatus();
-  });
-
-  $("btn-voice-save")?.addEventListener("click", async () => {
-    const provider = $("voice-provider-select")?.value || "local";
-    const model = $("voice-model-select")?.value || "large-v3-turbo";
-    const language = $("voice-lang-select")?.value || "auto";
-    await fetch("/api/voice/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ voice_provider: provider, voice_model: model, voice_language: language }),
-    });
-    await refreshVoiceStatus();
-    toast(`Voice saved (${provider} / ${model})`);
-  });
-
-  $("btn-mnav-hf")?.addEventListener("click", () => {
-    activateExtraModelsPane("mpane-hf", "btn-mnav-hf", "hf");
-    runHfSearch();
-  });
   $("btn-hf-search")?.addEventListener("click", runHfSearch);
   $("hf-search-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") runHfSearch();
@@ -6965,8 +8685,6 @@ async function stopShareTunnels() {
     openMemoryModal();
   });
 
-  $("btn-close-context")?.addEventListener("click", () => $("context-overlay")?.classList.add("hidden"));
-  $("btn-close-stats")?.addEventListener("click", () => $("stats-overlay")?.classList.add("hidden"));
 
   $("btn-close-plan")?.addEventListener("click", () => $("plan-overlay")?.classList.add("hidden"));
   const switchPlanExecMode = async (targetMode) => {
@@ -7083,9 +8801,29 @@ async function stopShareTunnels() {
   $("btn-sidebar-settings")?.addEventListener("click", refreshCliSettings);
   refreshCliSettings();
 
-  // 3. Real-Time Word-by-Word Live Voice Dictation (Instant Web Speech interim + Local PC Whisper finish)
-  let vRec = false, vCtx = null, vStream = null, vProc = null, vChunks = [], vTimer = null, vSnapTimer = null, vSpeechRec = null;
-  let vPrefixText = "", vDirtyAudio = false, vSnapshotBusy = false, vSilenceSec = 0.0, vLiveHadSpeechApi = false;
+  // 3. Voice dictation: record, then turn it into text
+  let vRec = false, vCtx = null, vStream = null, vProc = null, vChunks = [], vTimer = null;
+  let vPrefixText = "", vSilenceSec = 0.0;
+  const VOICE_AT = {
+    main: { btn: "btn-composer-voice", input: "composer-input" },
+    side: { btn: "btn-side-voice", input: "side-input" },
+  };
+  // While recording, the wave and its two buttons stand where the text is typed.
+  Object.values(VOICE_AT).forEach((at) => {
+    const icon = (path) => `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+    at.bar = document.createElement("div");
+    at.bar.className = "voice-bar";
+    at.bar.innerHTML = `<canvas class="voice-wave-canvas" aria-hidden="true"></canvas>
+      <span class="voice-time" role="timer">0:00</span>
+      <button type="button" class="voice-cancel" title="Cancel (Esc)" aria-label="Cancel dictation">${icon('<path d="M18 6l-12 12"/><path d="M6 6l12 12"/>')}</button>
+      <button type="button" class="voice-done" title="Use the text (Enter)" aria-label="Finish dictation">${icon('<path d="M5 12l5 5l10 -10"/>')}</button>`;
+    at.row = $(at.input).parentElement;
+    at.row.appendChild(at.bar);
+    at.bar.querySelector(".voice-cancel").addEventListener("click", () => stopVoiceRecording(true));
+    at.bar.querySelector(".voice-done").addEventListener("click", () => stopVoiceRecording());
+  });
+  let vStarting = false; // waiting for the microphone
+  let vAt = VOICE_AT.main; // where the current recording types
   function encodeWav16k(chunks, sr) {
     const total = chunks.reduce((a, c) => a + c.length, 0);
     const merged = new Float32Array(total);
@@ -7125,36 +8863,20 @@ async function stopShareTunnels() {
     } catch (_) {}
   }
 
-  async function stopVoiceRecording() {
+  async function stopVoiceRecording(discard = false) {
     if (!vRec) return;
-    const btn = $("btn-composer-voice");
-    const waveCanvas = $("composer-voice-wave");
-    const lbl = $("composer-voice-lbl");
-    const inp = $("composer-input");
-    const footer = btn?.closest(".composer-footer");
-
+    const inp = $(vAt.input);
     vRec = false;
     clearInterval(vTimer);
-    clearInterval(vSnapTimer);
-    try { vSpeechRec?.stop(); } catch (_) {}
-    vSpeechRec = null;
-    btn?.classList.remove("recording");
-    btn?.classList.add("transcribing");
-    footer?.classList.add("voice-active");
-    waveCanvas?.classList.add("hidden");
-    if (lbl) {
-      lbl.textContent = "transcribing...";
-      lbl.classList.remove("hidden");
-    }
+    vAt.bar.classList.toggle("finishing", !discard);
     const sr = vCtx ? vCtx.sampleRate : 44100;
-    const finalChunks = vChunks.slice();
+    const finalChunks = discard ? [] : vChunks.slice();
     try {
       vProc?.disconnect();
       await vCtx?.close();
       vStream?.getTracks().forEach((t) => t.stop());
     } catch (_) {}
 
-    // Final finishing pass over complete audio on PC Whisper model
     if (finalChunks.length >= 1) {
       try {
         const b64 = encodeWav16k(finalChunks, sr);
@@ -7165,8 +8887,8 @@ async function stopShareTunnels() {
         });
         const d = await r.json().catch(() => ({}));
         if (r.ok && d.ok && d.text) {
+          vAt.row.classList.remove("voice-active"); // the box measures its text, so it has to show
           applyVoiceText(inp, d.text);
-          if (!mobileUI.isMobile) inp?.focus();
         } else if (!r.ok || d.error) {
           toast("Voice error: " + (d.error || `HTTP ${r.status}`));
         }
@@ -7174,141 +8896,137 @@ async function stopShareTunnels() {
         toast("Voice error: " + (err?.message || "network failed"));
       }
     }
-    btn?.classList.remove("transcribing");
-    footer?.classList.remove("voice-active");
-    lbl?.classList.add("hidden");
+    vAt.bar.classList.remove("finishing");
+    vAt.row.classList.remove("voice-active");
+    if (!mobileUI.isMobile) inp.focus();
   }
 
-  $("btn-composer-voice")?.addEventListener("click", async () => {
-    const btn = $("btn-composer-voice");
-    const waveCanvas = $("composer-voice-wave");
-    const lbl = $("composer-voice-lbl");
-    const inp = $("composer-input");
-    const footer = btn?.closest(".composer-footer");
-    if (!vRec) {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        toast("Microphone requires localhost or HTTPS (Cloudflare Tunnel).");
-        return;
-      }
-      try {
-        vStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
-        const AC = window.AudioContext || window.webkitAudioContext;
-        vCtx = new AC();
-        if (vCtx.state === "suspended") {
-          await vCtx.resume();
-        }
-        const src = vCtx.createMediaStreamSource(vStream);
-        vProc = vCtx.createScriptProcessor(4096, 1, 1);
-        const silentGain = vCtx.createGain();
-        silentGain.gain.value = 0;
+  // Enter takes the text, Esc drops the recording.
+  document.addEventListener("keydown", (e) => {
+    if (!vRec || (e.key !== "Escape" && (e.key !== "Enter" || e.shiftKey))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopVoiceRecording(e.key === "Escape");
+  }, true);
 
-        vChunks = [];
-        vPrefixText = inp?.value || "";
-        vDirtyAudio = false;
-        vSnapshotBusy = false;
-        vSilenceSec = 0.0;
-        let lvl = 0;
-        let phase = 0;
-        let hadAnySpeech = false;
-        let lastSentChunks = 0;
+  // Send takes the text first, so it can be read before it goes out.
+  document.addEventListener("click", (e) => {
+    if (!vRec || !e.target.closest?.(".send-glow-btn")?.closest(".composer-inner-card")?.contains(vAt.row)) return;
+    if (vAt === VOICE_AT.main && state.isGenerating) return; // there it is the stop button
+    e.preventDefault();
+    e.stopPropagation();
+    stopVoiceRecording();
+  }, true);
 
-        vProc.onaudioprocess = (ev) => {
-          const ch = ev.inputBuffer.getChannelData(0);
-          vChunks.push(new Float32Array(ch));
-          let sum = 0;
-          for (let i = 0; i < ch.length; i += 16) sum += Math.abs(ch[i]);
-          lvl = Math.min(1, (sum / (ch.length / 16)) * 10.0);
-          if (lvl >= 0.005) {
-            vDirtyAudio = true;
-            hadAnySpeech = true;
-            vSilenceSec = 0.0;
-          }
-        };
-        src.connect(vProc);
-        vProc.connect(silentGain);
-        silentGain.connect(vCtx.destination);
-        vRec = true;
-        btn.classList.add("recording");
-        btn.classList.remove("transcribing");
-        footer?.classList.add("voice-active");
-        if (lbl) {
-          lbl.textContent = "listening...";
-          lbl.classList.remove("hidden");
-        }
-        waveCanvas?.classList.remove("hidden");
-
-        // Live Dot-Matrix Sine Waveform Renderer + 5s silence auto-stop
-        const drawWave = () => {
-          if (!vRec || !waveCanvas) return;
-          if (hadAnySpeech && !vSnapshotBusy && lvl < 0.006) {
-            vSilenceSec += 0.045;
-            if (vSilenceSec >= 5.0) {
-              stopVoiceRecording();
-              return;
-            }
-          }
-          const ctx = waveCanvas.getContext("2d");
-          const W = waveCanvas.width, H = waveCanvas.height;
-          ctx.clearRect(0, 0, W, H);
-          const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-          const cols = 19, rows = 5;
-          const stepX = W / (cols + 1), stepY = H / (rows + 1);
-          phase += 0.24;
-          const amp = 0.22 + lvl * 1.9;
-          for (let c = 0; c < cols; c++) {
-            const normX = c / (cols - 1);
-            const env = Math.sin(normX * Math.PI);
-            const waveY = (rows - 1) / 2 + Math.sin(normX * 7.5 - phase) * amp * env * ((rows - 1) / 2);
-            for (let r = 0; r < rows; r++) {
-              const dist = Math.abs(r - waveY);
-              const alpha = dist < 0.7 ? 0.95 : dist < 1.35 ? 0.35 : 0.12;
-              ctx.fillStyle = isDark ? `rgba(241,245,249,${alpha})` : `rgba(17,24,39,${alpha})`;
-              ctx.beginPath();
-              ctx.arc((c + 1) * stepX, (r + 1) * stepY, dist < 0.7 ? 1.45 : 1.05, 0, Math.PI * 2);
-              ctx.fill();
-            }
-          }
-        };
-        vTimer = setInterval(drawWave, 45);
-
-        // Live Whisper transcription snapshots directly on PC (/api/voice/transcribe) every 1.1s
-        // Appends continuously to any pre-existing text in #composer-input while you speak!
-        vLiveHadSpeechApi = false;
-        vSnapTimer = setInterval(async () => {
-          if (!vRec || vSnapshotBusy || vChunks.length < 3) return;
-          if (!vDirtyAudio && vChunks.length <= lastSentChunks + 2) return;
-          vSnapshotBusy = true;
-          vDirtyAudio = false;
-          lastSentChunks = vChunks.length;
-          if (lbl && vRec) lbl.textContent = "transcribing...";
-          try {
-            const sr = vCtx ? vCtx.sampleRate : 44100;
-            const b64 = encodeWav16k(vChunks.slice(), sr);
-            const r = await fetch("/api/voice/transcribe", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ audio_wav_base64: b64 }),
-            });
-            const d = await r.json().catch(() => ({}));
-            if (vRec && r.ok && d.ok && d.text) {
-              applyVoiceText(inp, d.text);
-            }
-          } catch (_) {
-          } finally {
-            vSnapshotBusy = false;
-            if (lbl && vRec) lbl.textContent = "listening...";
-          }
-        }, 1100);
-      } catch (err) {
-        footer?.classList.remove("voice-active");
-        toast("Mic error: " + (err?.message || "permission denied"));
-      }
-    } else {
+  Object.values(VOICE_AT).forEach((at) => $(at.btn)?.addEventListener("click", async () => {
+    if (vStarting || vAt.bar.classList.contains("finishing")) return; // one recording at a time
+    if (vRec) {
+      const same = vAt === at;
       await stopVoiceRecording();
+      if (same) return;
     }
-  });
+    vAt = at;
+    const inp = $(vAt.input);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast("Microphone requires localhost or HTTPS (Cloudflare Tunnel).");
+      return;
+    }
+    if (state.voiceReady === false) {
+      toast(state.voiceDetail || "Set up a voice model first");
+      openModelsView("voice");
+      return;
+    }
+    vStarting = true;
+    try {
+      vStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const AC = window.AudioContext || window.webkitAudioContext;
+      vCtx = new AC();
+      if (vCtx.state === "suspended") {
+        await vCtx.resume();
+      }
+      const src = vCtx.createMediaStreamSource(vStream);
+      vProc = vCtx.createScriptProcessor(4096, 1, 1);
+      const silentGain = vCtx.createGain();
+      silentGain.gain.value = 0;
+
+      vChunks = [];
+      vPrefixText = inp?.value || "";
+      vSilenceSec = 0.0;
+      const levels = [];
+      let hadAnySpeech = false;
+      let drawnAt = Date.now();
+
+      vProc.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        vChunks.push(new Float32Array(ch));
+      };
+      src.connect(vProc);
+      vProc.connect(silentGain);
+      silentGain.connect(vCtx.destination);
+      vRec = true;
+      const canvas = vAt.bar.querySelector("canvas");
+      const time = vAt.bar.querySelector(".voice-time");
+      time.textContent = "0:00";
+      vAt.bar.style.minHeight = `${inp.offsetHeight}px`; // the box keeps its size
+      vAt.row.classList.add("voice-active");
+      const startedAt = Date.now();
+      const ear = vCtx.createAnalyser();
+      ear.fftSize = 2048;
+      src.connect(ear);
+      const heard = new Float32Array(ear.fftSize);
+
+      // The newest sound enters on the right and slides left; silence is a row of dots.
+      const STEP = 4;
+      const drawWave = () => {
+        if (!vRec) return;
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        time.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+        ear.getFloatTimeDomainData(heard);
+        const loud = Math.sqrt(heard.reduce((sum, v) => sum + v * v, 0) / heard.length);
+        levels.push(loud);
+        // Speech stands out from the room: the quietest moment of the last 3 s.
+        const room = Math.min(...levels.slice(-60));
+        if (loud > Math.max(0.008, room * 2.5)) {
+          hadAnySpeech = true;
+          vSilenceSec = 0.0;
+        } else if (hadAnySpeech) {
+          vSilenceSec += (Date.now() - drawnAt) / 1000;
+        }
+        drawnAt = Date.now();
+        if (vSilenceSec >= 3.0) return void stopVoiceRecording();
+        const dpr = window.devicePixelRatio || 1;
+        const W = canvas.clientWidth, H = canvas.clientHeight;
+        if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+          canvas.width = Math.round(W * dpr);
+          canvas.height = Math.round(H * dpr);
+        }
+        const count = Math.floor(W / STEP);
+        if (levels.length > count) levels.splice(0, levels.length - count);
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = getComputedStyle(canvas).color;
+        for (let i = 0; i < count; i++) {
+          const v = levels[levels.length - count + i];
+          // Loudness is felt by its root, so quiet speech still moves the bars.
+          const h = v > 0.004 ? Math.max(4, Math.min(1, Math.sqrt(v) * 1.7) * H) : 2;
+          ctx.globalAlpha = v === undefined ? 0.22 : h > 2 ? 1 : 0.45;
+          ctx.beginPath();
+          ctx.roundRect(W - (count - i) * STEP, (H - h) / 2, 2, h, 1);
+          ctx.fill();
+        }
+      };
+      drawWave();
+      vTimer = setInterval(drawWave, 50);
+    } catch (err) {
+      vStream?.getTracks().forEach((t) => t.stop());
+      toast("Mic error: " + (err?.message || "permission denied"));
+    } finally {
+      vStarting = false;
+    }
+  }));
 })();
 
 
