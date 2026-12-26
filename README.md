@@ -27,7 +27,6 @@ Run it fully offline with local GGUF models, or plug in the cloud provider you a
 
 </div>
 
-![CMDAI CODE fixing a bug in the terminal](assets/screenshots/cli.png)
 
 ## Install
 
@@ -102,7 +101,7 @@ cd CMDAI-CODE
 
 The same agent in your browser: projects, side chat, voice, worktrees and a layout made for phones. It is optional: the installer adds it if you have [Rust](https://rustup.rs), and you can install it later at any time.
 
-![The CMDAI CODE web UI](assets/screenshots/web.png)
+
 
 ```text
 cmdai code --web install     install or update the web UI
