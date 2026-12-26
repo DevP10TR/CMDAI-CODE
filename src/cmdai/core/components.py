@@ -19,10 +19,12 @@ Two rules drive everything here:
 Nothing in this module prints; callers pass a reporter or read the result.
 """
 
+import glob
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -50,7 +52,8 @@ def normalize_channel(channel: str) -> str:
     return ch if ch in CHANNELS else "stable"
 
 
-def _git(args: List[str], cwd: str, timeout: float = 60.0) -> Tuple[int, str]:
+def _git(args: List[str], cwd: str, timeout: float = 60.0,
+         env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
     """Run git quietly; returns (returncode, combined output). Never raises."""
     try:
         flags = 0
@@ -63,6 +66,7 @@ def _git(args: List[str], cwd: str, timeout: float = 60.0) -> Tuple[int, str]:
             capture_output=True,
             timeout=timeout,
             creationflags=flags,
+            env=env,
         )
         return res.returncode, f"{res.stdout or ''}\n{res.stderr or ''}".strip()
     except Exception as exc:  # pragma: no cover - defensive
@@ -250,6 +254,14 @@ def web_ui_ready(app_root: str) -> bool:
 
 
 
+def default_update_names(app_root: str) -> List[str]:
+    """What a plain update covers: the CLI, and the web UI only if it is installed.
+
+    The web UI is optional, so updating must not install it.
+    """
+    return ["cli"] + (["web_ui"] if web_ui_ready(app_root) else [])
+
+
 ALIASES = {
     "web": "web_ui",
     "webui": "web_ui",
@@ -364,14 +376,64 @@ def find_cargo() -> Optional[str]:
     return None
 
 
+def checkout_paths(comp: Component, app_root: str, rev: str, base: str = "") -> Tuple[bool, str]:
+    """Write the component's files from `rev` into the working tree.
+
+    Returns (False, "edited") and writes nothing when they differ from `base`,
+    the revision they were installed from. A separate index is used, so nothing
+    gets staged and it does not matter whether the current branch tracks them.
+    """
+    with tempfile.TemporaryDirectory(prefix="cmdai_index_") as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        if base and _git(["read-tree", base], app_root, env=env)[0] == 0:
+            code, _ = _git(["diff", "--quiet", "--ignore-cr-at-eol", base, "--", *comp.paths],
+                           app_root, env=env)
+            if code == 1:
+                return False, "edited"
+        code, out = _git(["checkout", rev, "--", *comp.paths], app_root, env=env)
+        return code == 0, out
+
+
+def _set_running_host_aside(release_dir: str) -> List[Tuple[str, str]]:
+    """Rename a web host that is running, because Windows cannot overwrite it.
+
+    Returns (original, renamed) pairs. Copies left by earlier updates are
+    removed once nothing runs them.
+    """
+    moved: List[Tuple[str, str]] = []
+    if sys.platform != "win32":
+        return moved
+    for path in (os.path.join(release_dir, "cmdai-web.exe"),
+                 os.path.join(release_dir, "deps", "cmdai_web.exe")):
+        for old in glob.glob(glob.escape(path[:-4]) + ".running-*.exe"):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        try:
+            with open(path, "r+b"):
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError:
+            aside = f"{path[:-4]}.running-{time.time_ns()}.exe"
+        try:
+            os.rename(path, aside)
+            moved.append((path, aside))
+        except OSError:
+            pass
+    return moved
+
+
 def _run_cargo_build(comp: Component, app_root: str, timeout: float = 1800.0) -> Tuple[bool, str]:
-    """Build the Rust web host. Only ever called when the binary is missing."""
+    """Build the Rust web host. A failed build leaves the previous one in place."""
     manifest = os.path.join(comp.resolve_root(app_root), "web", "Cargo.toml")
     if not os.path.isfile(manifest):
         return False, f"Cargo manifest not found: {manifest}"
     cargo = find_cargo()
     if not cargo:
         return False, "cargo not found (install Rust: https://rustup.rs)"
+    moved = _set_running_host_aside(os.path.join(os.path.dirname(manifest), "target", "release"))
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         res = subprocess.run(
@@ -387,14 +449,21 @@ def _run_cargo_build(comp: Component, app_root: str, timeout: float = 1800.0) ->
         return False, "cargo not found (install Rust: https://rustup.rs)"
     except Exception as exc:  # pragma: no cover - defensive
         return False, str(exc)
+    finally:
+        for path, aside in moved:
+            if not os.path.exists(path):
+                try:
+                    os.rename(aside, path)
+                except OSError:
+                    pass
 
 
-def _write_stamp(comp: Component, app_root: str, extra: str = "") -> None:
+def _write_stamp(comp: Component, app_root: str, extra: str = "", built: bool = True) -> None:
     try:
         path = comp.install_stamp_path(app_root)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
-            f.write(f"{int(time.time())}\n{extra}\n")
+            f.write(f"{int(time.time())}\n{extra}\n" + ("" if built else "not built\n"))
     except Exception:
         pass
 
@@ -402,7 +471,7 @@ def _write_stamp(comp: Component, app_root: str, extra: str = "") -> None:
 def install_stamp(comp: Component, app_root: str) -> Dict[str, Any]:
     """When the component was last installed/updated, for the status row."""
     path = comp.install_stamp_path(app_root)
-    out: Dict[str, Any] = {"timestamp": 0.0, "note": ""}
+    out: Dict[str, Any] = {"timestamp": 0.0, "note": "", "built": True}
     if not os.path.isfile(path):
         return out
     try:
@@ -412,6 +481,7 @@ def install_stamp(comp: Component, app_root: str) -> Dict[str, Any]:
             out["timestamp"] = float(lines[0].strip() or 0)
         if len(lines) > 1:
             out["note"] = lines[1].strip()
+        out["built"] = "not built" not in lines[2:]
     except Exception:
         pass
     return out
@@ -437,10 +507,21 @@ def ensure_installed(
         on_status(f"{comp.label} is not installed - installing...")
 
     if name == "web_ui":
+        note = install_stamp(comp, app_root)["note"] or "built"
+        if not os.path.isfile(comp.marker_path(app_root)):
+            # The CLI branches do not hold the web code; get it from its own.
+            branch = comp.branch_for("stable")
+            found, rev = remote_rev(app_root, branch)
+            if not found:
+                return False, f"could not download the '{branch}' branch"
+            done, detail = checkout_paths(comp, app_root, rev)
+            if not done:
+                return False, detail
+            note = rev
         ok, detail = _run_cargo_build(comp, app_root)
         if not ok:
             return False, detail or "build failed"
-        _write_stamp(comp, app_root, "built")
+        _write_stamp(comp, app_root, note)
         return True, "built cmdai-web"
 
     # cli is the checkout itself; if the marker is gone there is nothing to
@@ -482,8 +563,8 @@ def needs_update(name: str, app_root: str, channel: str = "stable") -> Tuple[boo
         found, latest = remote_rev(app_root, comp.branch_for(channel))
         if not found:
             return False, 0
-        current = install_stamp(comp, app_root).get("note", "")
-        if latest == current:
+        stamp = install_stamp(comp, app_root)
+        if latest == stamp["note"] and stamp["built"]:
             return False, 0
         return True, 1
     branch = comp.branch_for(channel)
