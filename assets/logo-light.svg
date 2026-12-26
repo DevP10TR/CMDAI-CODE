@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="140" height="140" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="CMDAI CODE">
+  <style>
+    path { stroke-dasharray: 100; animation: draw .7s cubic-bezier(.5, 0, .2, 1) .3s both; }
+    .in { animation: draw .45s cubic-bezier(.5, 0, .2, 1) .7s both, breathe 1.6s ease-in-out 1.3s infinite; }
+    @keyframes draw { from { stroke-dashoffset: 100; opacity: 0; } 12% { opacity: 1; } to { stroke-dashoffset: 0; opacity: 1; } }
+    @keyframes breathe { 50% { opacity: .45; } }
+    @media (prefers-reduced-motion: reduce) { path, .in { animation: none; } }
+  </style>
+  <path pathLength="100" stroke="#18181b" d="M20.6 7L12 2L3.4 7V17L12 22L20.6 17"/>
+  <path class="in" pathLength="100" stroke="#2563eb" d="M16 10L12 7.7L8.2 9.9V14.1L12 16.3L16 14"/>
+</svg>
