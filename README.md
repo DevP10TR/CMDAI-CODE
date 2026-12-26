@@ -45,8 +45,6 @@ If Rust was already there when you installed CMDAI CODE, the installer has added
 
 ## Features
 
-<img align="right" src="assets/screenshots/phone.png" alt="The web UI on a phone" width="230">
-
 - **Projects.** Conversations are grouped by folder, and you can add or hide projects.
 - **Side chat.** A second conversation next to the main one, with its own thinking level, voice and images.
 - **Changes under control.** See which files the agent changed, review the diff, then accept or revert it.
@@ -57,9 +55,10 @@ If Rust was already there when you installed CMDAI CODE, the installer has added
 - **Phone layout.** Slide-out menu and panels made for touch.
 - **Light and dark theme.**
 
-<br clear="both">
-
-![The start screen](assets/screenshots/home.png)
+<p align="center">
+  <img src="assets/screenshots/home.png" alt="The start screen" width="77%">
+  <img src="assets/screenshots/phone.png" alt="The web UI on a phone" width="20.85%">
+</p>
 
 ## Build from source
 
