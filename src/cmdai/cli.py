@@ -179,8 +179,8 @@ def handle_update(argv: Optional[List[str]] = None) -> int:
     """Updates CMDAI CODE from GitHub, optionally one component at a time.
 
     `--component cli|web|all` picks what to update, `--channel main|demo`
-    picks the channel for that component. Without flags the whole checkout is
-    updated, which is what the command has always done.
+    picks the channel for that component. Without flags the checkout is
+    updated, and the web UI too if it is installed.
     """
     from cmdai.core import components as comps
     from cmdai.core.updater import run_cli_update
@@ -194,7 +194,7 @@ def handle_update(argv: Optional[List[str]] = None) -> int:
 
     if raw_comp or raw_channel:
         picked: List[str] = []
-        for part in (raw_comp or "all").replace(",", " ").split():
+        for part in (raw_comp or " ".join(comps.default_update_names(APP_ROOT))).replace(",", " ").split():
             if part.strip().lower() == "all":
                 picked = [c.name for c in comps.list_components()]
                 break

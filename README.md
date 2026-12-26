@@ -114,14 +114,15 @@ components, each on its own channel branch:
 | `web` (Rust `cmdai-web` host) | `web` | `web` |
 
 The web UI has no channel split: it lives on its own dedicated `web` branch
-holding only the web code, so updating the CLI never touches the web UI.
+holding only the web code, so it is updated separately from the CLI code. A plain update also refreshes
+the web UI when it is installed, and never installs it for you.
 
 Installation happens **only when a component is missing** - an existing build is
 never rebuilt or re-downloaded. Updates fast-forward the component's own branch
 to its newest revision and skip the work when nothing moved.
 
 ```text
-cmdai code --update                            # update everything (default)
+cmdai code --update                            # the CLI, and the web UI if it is installed
 cmdai code --update --component cli            # terminal app only
 cmdai code --update --component web            # Rust web UI only
 cmdai code --update --component all --channel demo   # both, on the demo channel

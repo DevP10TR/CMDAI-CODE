@@ -1,7 +1,11 @@
 import os
+import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
@@ -173,36 +177,98 @@ def _git(cwd, *args):
     return out.stdout.strip()
 
 
-def test_web_update_never_replaces_local_edits(tmp_path, monkeypatch):
+@pytest.fixture
+def web_repo(tmp_path, monkeypatch):
+    """A CLI checkout with the web UI installed from the `web` branch of its origin."""
     from cmdai.core import updater
 
     origin, app = tmp_path / "origin", tmp_path / "app"
-    page = origin / "web" / "ui" / "app.js"
-    page.parent.mkdir(parents=True)
-    page.write_text("v1")
+    origin.mkdir()
+    (origin / "cmdai.py").write_text("cli")
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "cli")
+    _git(origin, "checkout", "-q", "--orphan", "web")
+    _git(origin, "rm", "-rqf", ".")
+    (origin / "web" / "ui").mkdir(parents=True)
+    (origin / "web" / "ui" / "app.js").write_text("v1")
     (origin / "web" / "Cargo.toml").write_text("x")
-    _git(origin, "init", "-q", "-b", "web")
     _git(origin, "add", ".")
     _git(origin, "commit", "-qm", "v1")
-    _git(tmp_path, "clone", "-q", str(origin), str(app))
+    _git(tmp_path, "clone", "-q", "-b", "main", str(origin), str(app))
     comp = comps.get_component("web_ui")
-    binary = app / comp.binary
-    binary.parent.mkdir(parents=True)
-    binary.write_text("exe")
-    (app / "notes.txt").write_text("mine")
-    comps._write_stamp(comp, str(app), _git(app, "rev-parse", "HEAD"))
+    builds = []
+
+    def build(*_a, **_k):
+        builds.append((app / "web" / "ui" / "app.js").read_text())
+        binary = app / comp.binary
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("exe")
+        return True, ""
+
     monkeypatch.setattr(updater, "resolve_app_root", lambda root=None: str(app))
-    monkeypatch.setattr(comps, "_run_cargo_build", lambda *a, **k: (True, ""))
-    local = app / "web" / "ui" / "app.js"
+    monkeypatch.setattr(updater, "_ensure_safe_directory", lambda root: None)
+    monkeypatch.setattr(comps, "_run_cargo_build", build)
+    releases = MagicMock()
+    releases.get_display_version.return_value = "v1"
 
     def publish(text):
-        page.write_text(text)
+        (origin / "web" / "ui" / "app.js").write_text(text)
         _git(origin, "commit", "-qam", text)
-        return updater.update_component("web_ui", str(app))
 
-    assert publish("v2") == (True, "updated")
-    assert local.read_text() == "v2"
-    local.write_text("my edit")
-    assert publish("v3") == (True, "updated")
-    assert local.read_text() == "my edit"
-    assert (app / "notes.txt").read_text() == "mine" and _git(app, "stash", "list") == ""
+    return SimpleNamespace(app=app, page=app / "web" / "ui" / "app.js", builds=builds, publish=publish,
+                           update=lambda **kw: updater.run_update(str(app), releases_module=releases, **kw))
+
+
+def test_update_skips_a_web_ui_that_is_not_installed(web_repo):
+    result = web_repo.update()
+    assert result.ok and result.web == "" and not (web_repo.app / "web").exists()
+    assert comps.default_update_names(str(web_repo.app)) == ["cli"]
+
+
+def test_update_refreshes_an_installed_web_ui(web_repo):
+    assert comps.ensure_installed("web_ui", str(web_repo.app))[0]  # downloads the web code first
+    assert comps.default_update_names(str(web_repo.app)) == ["cli", "web_ui"]
+    assert web_repo.update().web == "" and web_repo.builds == ["v1"]  # nothing new, no rebuild
+    web_repo.publish("v2")
+    result = web_repo.update()
+    assert result.ok and "Web UI updated" in result.summary
+    assert web_repo.page.read_text() == "v2" and web_repo.builds == ["v1", "v2"]
+    assert _git(web_repo.app, "diff", "--cached", "--name-only") == ""
+
+
+def test_failed_web_build_is_retried_and_keeps_the_cli_update(web_repo, monkeypatch):
+    comps.ensure_installed("web_ui", str(web_repo.app))
+    build = comps._run_cargo_build
+    web_repo.publish("v2")
+    monkeypatch.setattr(comps, "_run_cargo_build", lambda *a, **k: (False, "no cargo"))
+    result = web_repo.update()
+    assert result.ok and result.web == "failed"
+    assert not web_repo.update(components=["web_ui"]).ok
+    monkeypatch.setattr(comps, "_run_cargo_build", build)
+    assert web_repo.update().web == "updated" and web_repo.builds == ["v1", "v2"]
+
+
+def test_web_update_never_replaces_local_edits(web_repo):
+    comps.ensure_installed("web_ui", str(web_repo.app))
+    (web_repo.app / "notes.txt").write_text("mine")
+    web_repo.page.write_text("my edit")
+    web_repo.publish("v2")
+    assert web_repo.update().ok
+    assert web_repo.page.read_text() == "my edit" and web_repo.builds[-1] == "my edit"
+    assert (web_repo.app / "notes.txt").read_text() == "mine" and _git(web_repo.app, "stash", "list") == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows locks a running program")
+def test_running_web_host_can_be_replaced(tmp_path):
+    host = tmp_path / "cmdai-web.exe"
+    shutil.copy(os.path.join(os.environ["SystemRoot"], "System32", "PING.EXE"), host)
+    run = subprocess.Popen([str(host), "-n", "30", "127.0.0.1"], stdout=subprocess.DEVNULL)
+    try:
+        moved = comps._set_running_host_aside(str(tmp_path))
+        assert [old for old, _ in moved] == [str(host)] and not host.exists()
+    finally:
+        run.kill()
+        run.wait()
+    comps._set_running_host_aside(str(tmp_path))
+    assert list(tmp_path.iterdir()) == []

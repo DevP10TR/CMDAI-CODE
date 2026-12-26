@@ -1584,7 +1584,7 @@ class CommandsMixin:
         badge. Whatever is already current is skipped by the updater itself, so
         calling this on every start costs a `git fetch` and nothing else.
         """
-        from ...core.components import component_channel, list_components
+        from ...core.components import component_channel, default_update_names, list_components
         from ...core.updater import run_update
 
         if getattr(self, "_update_running", False) or getattr(self, "is_generating", False):
@@ -1611,7 +1611,7 @@ class CommandsMixin:
                 run_update(
                     app_root,
                     reporter=_SilentReporter(),
-                    components=list(channels.keys()),
+                    components=default_update_names(app_root),
                     channels=channels,
                 )
             finally:
@@ -1635,6 +1635,7 @@ class CommandsMixin:
         """
         from ...core.components import (
             component_channel,
+            default_update_names,
             list_components,
             save_component_channel,
         )
@@ -1691,7 +1692,7 @@ class CommandsMixin:
                     app_root,
                     reporter=reporter,
                     on_updated=write_pending_notice,
-                    components=list(channels.keys()),
+                    components=default_update_names(app_root),
                     channels=channels,
                 )
             except Exception as e:

@@ -242,6 +242,7 @@ class UpdateResult:
     version_after: str = ""
     steps: List[str] = field(default_factory=list)
     detail: str = ""
+    web: str = ""  # what happened to the web UI: "", "updated" or "failed"
 
     @property
     def changed(self) -> bool:
@@ -251,11 +252,12 @@ class UpdateResult:
     @property
     def summary(self) -> str:
         """The closing line, in the wording the CLI has always used."""
+        web = {"updated": " · Web UI updated, restart it", "failed": " · Web UI not updated"}.get(self.web, "")
         if self.changed:
-            return f"Updated: {self.version_before} -> {self.version_after}"
+            return f"Updated: {self.version_before} -> {self.version_after}{web}"
         if self.version_after:
-            return f"Already up to date ({self.version_after})"
-        return "CMDAI CODE has been successfully updated!"
+            return f"Already up to date ({self.version_after}){web}"
+        return f"CMDAI CODE has been successfully updated!{web}"
 
 
 class NullReporter:
@@ -452,8 +454,8 @@ def run_update(
         from . import releases as releases_module  # noqa: PLC0415
 
     # Component-aware mode: each component follows its own channel branch and
-    # is skipped when already current. The default stays the whole-checkout
-    # update so `cmdai code --update` behaves exactly as before.
+    # is skipped when already current. The default pulls the current branch and
+    # then updates the web UI if it is installed.
     if components:
         return run_component_updates(
             app_root,
@@ -549,6 +551,18 @@ def run_update(
                 reporter.message(pip_detail)
             reporter.message("Error: dependency sync failed (see lines above).")
 
+    # ------------------------------------------------------------- web UI
+    # Optional, so only when it is installed. Like pip it is not fatal: the CLI
+    # is already updated, and the next update tries the web UI again.
+    from .components import web_ui_ready
+
+    if web_ui_ready(app_root):
+        done, detail = update_component("web_ui", app_root, reporter=reporter)
+        result.steps.append(f"web_ui:{'ok' if done else 'fail'}")
+        result.web = _web_outcome(done, detail)
+        if not done:
+            reporter.message(f"Error: the web UI was not updated. {(detail or '').strip()[-400:]}")
+
     # ------------------------------------------------------------- version
     def _refresh_work() -> Tuple[str, str]:
         releases_module.get_releases(refresh=True)
@@ -575,6 +589,12 @@ def run_update(
             pass
 
     return result
+
+
+def _web_outcome(done: bool, detail: str) -> str:
+    if not done:
+        return "failed"
+    return "updated" if detail == "updated" else ""
 
 
 def update_component(
@@ -615,6 +635,8 @@ def update_component(
     if not needs:
         return True, "already up to date"
 
+    state = {"kept": False}
+
     def _sync_work() -> Tuple[str, str]:
         if not os.path.isdir(os.path.join(app_root, ".git")):
             return "FAIL", "not a git checkout"
@@ -624,26 +646,24 @@ def update_component(
         if not comp.git_branch:
             # The branch may be older than what is being worked on here: edits
             # made since the last install stay, and get built instead.
-            installed = comps.install_stamp(comp, app_root).get("note", "")
-            edited = _run(["git", "diff", "--quiet", "--ignore-cr-at-eol", installed, "--"]
-                          + list(comp.paths), app_root).returncode if installed else 0
-            if edited == 1:
-                return "OK", "kept the local version"
+            rev = _run(["git", "rev-parse", f"origin/{branch}"], app_root).stdout.strip()
+            stamp = comps.install_stamp(comp, app_root)
+            wrote, out = comps.checkout_paths(comp, app_root, rev, stamp["note"])
+            if wrote:
+                comps._write_stamp(comp, app_root, rev, built=False)
+            elif out == "edited":
+                state["kept"] = True
+            else:
+                return "FAIL", out
+            return "OK", out
         dirty = _run(["git", "status", "--porcelain"], app_root)
         stashed = False
-        # Only a branch switch touches the whole tree; an artifact component
-        # replaces its own paths, so other work can stay where it is.
-        if comp.git_branch and dirty.returncode == 0 and (dirty.stdout or "").strip():
+        if dirty.returncode == 0 and (dirty.stdout or "").strip():
             st = _run(["git", "stash", "push", "--include-untracked",
                        "-m", "cmdai-component-update"], app_root)
             stashed = st.returncode == 0
-        if comp.git_branch:
-            co = _run(["git", "checkout", "-B", branch, f"origin/{branch}"], app_root)
-            _run(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], app_root)
-        else:
-            # Artifact component: pull just its own paths, leaving the rest of
-            # the working tree (the CLI) exactly where it is.
-            co = _run(["git", "checkout", f"origin/{branch}", "--"] + list(comp.paths), app_root)
+        co = _run(["git", "checkout", "-B", branch, f"origin/{branch}"], app_root)
+        _run(["git", "branch", f"--set-upstream-to=origin/{branch}", branch], app_root)
         out_txt = f"{co.stdout or ''}\n{co.stderr or ''}"
         if stashed:
             pop = _run(["git", "stash", "pop"], app_root)
@@ -688,6 +708,9 @@ def update_component(
         )
         if b_status != "OK":
             return False, b_detail
+        if state["kept"]:
+            return True, "kept the local version"
+        comps._write_stamp(comp, app_root, comps.install_stamp(comp, app_root)["note"])
 
     return True, "updated"
 
@@ -728,7 +751,7 @@ def run_component_updates(
 
     result.version_before = _display_version(app_root, releases_module)
 
-    names = list(components) if components else [c.name for c in comps.list_components()]
+    names = list(components) if components else comps.default_update_names(app_root)
     chans = channels or {}
     failures: List[str] = []
 
@@ -736,8 +759,11 @@ def run_component_updates(
         ch = chans.get(name) or "stable"
         done, detail = update_component(name, app_root, channel=ch, reporter=reporter)
         result.steps.append(f"{name}:{'ok' if done else 'fail'}")
+        if name == "web_ui":
+            result.web = _web_outcome(done, detail)
         if not done:
-            failures.append(name)
+            if name != "web_ui" or names == ["web_ui"]:
+                failures.append(name)  # next to the CLI a failed web UI is only reported
             text = (detail or "").strip()
             if text:
                 reporter.message(text[-400:])
@@ -773,7 +799,7 @@ def run_cli_update(
 ) -> int:
     """CLI entry point for cmdai code --update / cmdai code --update.
 
-    Without `components` this updates the whole checkout, exactly as before.
+    Without `components` this updates the checkout, and the web UI if installed.
     With component names (`cli`, `web_ui`, `web`) each one follows its own
     channel branch and is skipped when already up to date.
     """
