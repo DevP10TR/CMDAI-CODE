@@ -1,4 +1,4 @@
-"""Inline lightweight terminal coding mode (`cmdai code tiny`)."""
+"""Inline lightweight terminal coding mode (`cmdai code --tiny`)."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ from .resource_limits import (
 )
 from .sessions import SessionManager, clean_title_from_prompt
 from .settings import get_settings
+from .system_prompts import get_active_system_prompt
 from .tiny_pickers import (
     _provider_display_name,
     pick_checkpoint_inline,
@@ -59,7 +60,6 @@ from .tiny_pickers import (
     pick_verify_inline,
     view_diff_inline,
     view_help_inline,
-    view_tools_inline,
 )
 from .usage_stats import record_turn_usage
 
@@ -89,11 +89,10 @@ TINY_COMMANDS: List[Tuple[str, str]] = [
     ("/add", "Pin a workspace file to agent context"),
     ("/drop", "Unpin a file or all files from context"),
     ("/cd", "Change current working directory (/cd <path>)"),
-    ("/summarizing", "Summarize conversation history into a context handoff"),
+    ("/summarize", "Summarize conversation history (/summarize [what to focus on])"),
     ("/diff", "Inspect uncommitted workspace changes & diffs"),
     ("/revert", "Revert workspace files to a saved checkpoint"),
     ("/verify", "Run project verification or custom test command"),
-    ("/tools", "Inspect & expand/collapse session tool & thinking blocks"),
     ("/full", "Open full-screen CMDAI CODE TUI with this session"),
     ("/exit", "Exit CMDAI CODE tiny"),
 ]
@@ -424,7 +423,7 @@ def _get_inline_matches(
 
 
 class TinySession:
-    """Stateful inline agent session backing `cmdai code tiny`."""
+    """Stateful inline agent session backing `cmdai code --tiny`."""
 
     def __init__(
         self,
@@ -536,7 +535,10 @@ class TinySession:
                 self.console.print(f"\n  [dim]{disp_mod} · {mode} · {elapsed:.1f}s[/]\n")
 
     def _ensure_system_prompt(self) -> None:
-        if self._cached_base_prompt[0] == self.mode and self._cached_base_prompt[1]:
+        native = self.resolve_effective_model()[0] not in ("local_gguf", "localllmapi")
+        custom = get_active_system_prompt(self.settings.config)
+        cache_key = f"{self.mode}|{native}|{self.workdir}|{custom}"
+        if self._cached_base_prompt[0] == cache_key and self._cached_base_prompt[1]:
             sys_prompt = self._cached_base_prompt[1]
         else:
             mode_note = (
@@ -560,18 +562,24 @@ class TinySession:
                 if self.mode != "plan"
                 else ""
             )
+            tools_doc = (
+                "Call the provided functions directly.\n\n"
+                if native
+                else "Invoke tools directly using these exact XML tags (do NOT use JSON tool-call syntax):\n"
+                f"{read_only_tools_doc}{write_tools_doc}\n\n"
+            )
             sys_prompt = (
-                f"You are CMDAI CODE (tiny), a focused terminal coding agent.\n"
+                f"{custom or 'You are CMDAI CODE (tiny), a focused terminal coding agent.'}\n"
                 f"Current working directory: {self.workdir}\n"
                 f"Mode: {self.mode} — {mode_note}\n\n"
-                "Invoke tools directly using these exact XML tags (do NOT use JSON tool-call syntax):\n"
-                f"{read_only_tools_doc}{write_tools_doc}\n\n"
+                f"{tools_doc}"
                 "Rules:\n"
-                "- Do NOT stop at saying you will check/inspect something — emit the <tool:...> tag immediately.\n"
+                "- Do NOT stop at saying you will check/inspect something — call the tool immediately.\n"
+                "- Request independent reads and searches together in one response.\n"
                 "- Read files before editing; make surgical edits and verify changes when appropriate.\n"
                 "- Keep final answers concise, accurate, and grounded in observed tool output."
             )
-            self._cached_base_prompt = (self.mode, sys_prompt)
+            self._cached_base_prompt = (cache_key, sys_prompt)
         if self.pinned_files:
             pinned_blocks = [
                 f"### Pinned file: {rel}\n```\n{content}\n```"
@@ -777,6 +785,7 @@ class TinySession:
         self,
         *,
         completion_fn: Optional[Callable[[str, str, List[Dict[str, Any]]], Tuple[str, str]]] = None,
+        focus: str = "",
     ) -> Tuple[int, int, bool]:
         """Summarize older conversation turns using TUI's compaction pipeline."""
         sys_msg = self.messages[0] if self.messages and self.messages[0].get("role") == "system" else None
@@ -793,7 +802,7 @@ class TinySession:
 
         if completion_fn is not None or api_key or eff_prov in ("local_gguf", "localllmapi", "ollama", "lmstudio", "vllm", "openrouter"):
             try:
-                payload = build_summarization_payload(body, max_budget_tokens=2500)
+                payload = build_summarization_payload(body, max_budget_tokens=2500, focus=focus)
                 resp_text, _think, _usage = call_model_step(
                     eff_prov,
                     eff_mod,
@@ -1350,14 +1359,6 @@ def _handle_slash_command(
         ok, msg = sess.change_workdir(arg)
         sess.set_notice(msg)
         return "continue"
-    if cmd == "/tools":
-        if not sess.tool_log:
-            sess.set_notice("no tool or thinking blocks yet")
-            return "continue"
-        changed = view_tools_inline(sess, pt_input=pt_input, pt_output=pt_output)
-        if changed and sess.transcript_events:
-            sess.replay_transcript()
-        return "continue"
     if cmd == "/help":
         view_help_inline(TINY_COMMANDS, pt_input=pt_input, pt_output=pt_output)
         return "continue"
@@ -1429,8 +1430,8 @@ def _handle_slash_command(
             sess.set_notice(msg)
         return "continue"
 
-    if cmd in ("/summarizing", "/summarize"):
-        before_c, after_c, used_llm = sess.summarize_history()
+    if cmd == "/summarize":
+        before_c, after_c, used_llm = sess.summarize_history(focus=arg)
         if before_c == after_c:
             sess.set_notice(f"short session ({before_c} msgs)")
         else:
@@ -1497,7 +1498,6 @@ _MODAL_COMMANDS = frozenset({
     "/undo",
     "/checkpoints",
     "/verify",
-    "/tools",
     "/help",
     "/full",
     "/exit",
@@ -1729,7 +1729,7 @@ def _build_inline_app(
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _start_summarize_task() -> None:
+    def _start_summarize_task(focus: str = "") -> None:
         app = app_holder.get("app")
         if app is None or turn_state["busy"]:
             return
@@ -1741,7 +1741,7 @@ def _build_inline_app(
 
         def _worker() -> None:
             try:
-                before_c, after_c, used_llm = sess.summarize_history(completion_fn=completion_fn)
+                before_c, after_c, used_llm = sess.summarize_history(completion_fn=completion_fn, focus=focus)
                 if before_c == after_c:
                     sess.set_notice(f"short session ({before_c} msgs)")
                 else:
@@ -1956,8 +1956,9 @@ def _build_inline_app(
 
         loop.call_soon_threadsafe(lambda: run_in_terminal(_do_clear, in_executor=False))
 
+    @kb.add("c-o")
     @kb.add("escape", "t")
-    def _on_alt_t(event) -> None:
+    def _on_toggle_tools(event) -> None:
         if turn_state["busy"]:
             return
         new_exp = sess.toggle_all_tools()
@@ -1966,12 +1967,6 @@ def _build_inline_app(
             loop = asyncio.get_running_loop()
             loop.call_soon_threadsafe(lambda: run_in_terminal(sess.replay_transcript, in_executor=False))
         event.app.invalidate()
-
-    @kb.add("c-o")
-    def _on_ctrl_o(event) -> None:
-        if turn_state["busy"]:
-            return
-        event.app.exit(result="/tools")
 
     @kb.add("up")
     def _on_up(event) -> None:
@@ -2019,7 +2014,7 @@ def _build_inline_app(
                 if chosen == "/cd":
                     buf.insert_text("/cd ")
                     state["sel"] = 0
-                elif chosen in ("/summarizing", "/summarize"):
+                elif chosen == "/summarize":
                     _start_summarize_task()
                 else:
                     event.app.exit(result=chosen)
@@ -2042,8 +2037,8 @@ def _build_inline_app(
             if cmd_name == "/clear":
                 _on_ctrl_l(event)
                 return
-            if cmd_name in ("/summarizing", "/summarize"):
-                _start_summarize_task()
+            if cmd_name == "/summarize":
+                _start_summarize_task(cmd_arg)
                 return
             if cmd_name == "/verify" and cmd_arg:
                 _start_verify_task(cmd_arg)
@@ -2051,7 +2046,7 @@ def _build_inline_app(
             if cmd_name in _MODAL_COMMANDS and not cmd_arg:
                 event.app.exit(result=text)
                 return
-            if cmd_name in ("/models", "/model", "/diff", "/revert", "/undo", "/checkpoints", "/tools", "/help", "/full", "/exit", "/quit", "/q"):
+            if cmd_name in ("/models", "/model", "/diff", "/revert", "/undo", "/checkpoints", "/help", "/full", "/exit", "/quit", "/q"):
                 event.app.exit(result=text)
                 return
             _handle_slash_command(
@@ -2189,7 +2184,7 @@ def run_tiny_cli(
     model: str = "",
     continue_session: bool = False,
 ) -> int:
-    """Run the interactive inline `cmdai code tiny` REPL with persistent bottom input."""
+    """Run the interactive inline `cmdai code --tiny` REPL with persistent bottom input."""
     console = Console(highlight=False)
     sess = TinySession(
         workdir=workdir,

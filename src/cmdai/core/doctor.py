@@ -124,7 +124,7 @@ def run_doctor() -> int:
     if os.path.exists(sessions_dir):
         sess_count = sum(1 for f in os.listdir(sessions_dir) if f.endswith(".json"))
 
-    # ── Render using the same Rich layout as `cmdai code help` ───────────────
+    # ── Render using the same Rich layout as `cmdai code --help` ───────────────
     logo = get_hero_logo()
     plain_lines = get_plain_logo().splitlines()
     width = max((len(l) for l in plain_lines), default=0)

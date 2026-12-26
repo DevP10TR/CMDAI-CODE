@@ -46,5 +46,5 @@ def test_handle_mcp_uses_cmdai_code_mcp(capsys, tmp_path):
         rc = handle_mcp(["list"])
     assert rc == 0
     captured = capsys.readouterr().out
-    assert "cmdai code mcp" in captured
+    assert "cmdai code --mcp" in captured
     assert "cmdai mcp add" not in captured

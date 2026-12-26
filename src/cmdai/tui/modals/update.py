@@ -1,6 +1,6 @@
 """Progress window for the in-app `/update`.
 
-Draws what `cmdai code update` draws in a terminal, but as widgets. The updater
+Draws what `cmdai code --update` draws in a terminal, but as widgets. The updater
 itself is the same code in both places - `core.updater.run_update` - so the two
 entry points cannot drift apart; only the reporter differs.
 
@@ -125,7 +125,7 @@ class UpdateProgressModal(ModalScreen[bool]):
         glyph = GLYPHS[int(elapsed / FLIP) % 2] if current else "⌬"
 
         if self.done:
-            step_text = f"[b #3fb950]✔  {self.summary or 'Update completed!'}[/]"
+            step_text = f"[#58a6ff]✔[/]  [b #ffffff]{self.summary or 'Update completed!'}[/]"
             percent = 100
             try:
                 ol = self.query_one("#update-actions-list", OptionList)
@@ -181,7 +181,7 @@ class UpdateProgressModal(ModalScreen[bool]):
             if status == "running":
                 continue
             if status == "OK":
-                lines.append(f"[#3fb950]✓[/]  {row['label']}")
+                lines.append(f"[#58a6ff]✓[/]  {row['label']}")
             elif status == "FAIL":
                 lines.append(f"[#f85149]✕[/]  {row['label']}")
             else:
@@ -193,7 +193,7 @@ class UpdateProgressModal(ModalScreen[bool]):
         if self.done and self.summary:
             if lines:
                 lines.append("")
-            lines.append(f"[b #3fb950]{self.summary}[/]")
+            lines.append(f"[b #ffffff]{self.summary}[/]")
             if self.restart_required:
                 lines.append("")
                 lines.append("[dim #8b949e]Select an action below:[/dim]")

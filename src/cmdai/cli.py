@@ -146,7 +146,7 @@ class _CliReporter:
 
     Holds the only animation the update path has ever used. The TUI gets its
     own reporter over the same `core.updater.run_update`, which is what keeps
-    `cmdai code update` and `/update` behaving identically.
+    `cmdai code --update` and `/update` behaving identically.
     """
 
     def step(self, label, work_fn, min_time=1.0, timeout=300.0, header="", gap=0):
@@ -289,7 +289,7 @@ def print_exit_summary(
 
 
 def handle_mcp(argv: List[str]):
-    """`cmdai code mcp <subcommand>` - manage MCP servers from the command line.
+    """`cmdai code --mcp <subcommand>` - manage MCP servers from the command line.
 
     Servers are added here or by editing mcp_config.json directly. The model
     has no way to add one: a model that can register its own tool endpoints
@@ -319,13 +319,13 @@ def handle_mcp(argv: List[str]):
                 tbl = Table(box=box.SIMPLE_HEAD, show_header=False, pad_edge=True, padding=(0, 2), expand=False)
                 tbl.add_column("Cmd", style="bold #e6edf3", no_wrap=True)
                 tbl.add_column("Desc", style="#8b949e")
-                tbl.add_row("cmdai code mcp add <name> <command> [args...]", "Add stdio MCP server")
-                tbl.add_row("cmdai code mcp add <name> --url http://127.0.0.1:8765/mcp", "Add HTTP MCP server")
+                tbl.add_row("cmdai code --mcp add <name> <command> [args...]", "Add stdio MCP server")
+                tbl.add_row("cmdai code --mcp add <name> --url http://127.0.0.1:8765/mcp", "Add HTTP MCP server")
                 console.print(tbl)
             else:
                 print(f"[i] No MCP config yet at {path}")
-                print("    Add one with:  cmdai code mcp add <name> <command> [args...]")
-                print("               or:  cmdai code mcp add <name> --url http://127.0.0.1:8765/mcp")
+                print("    Add one with:  cmdai code --mcp add <name> <command> [args...]")
+                print("               or:  cmdai code --mcp add <name> --url http://127.0.0.1:8765/mcp")
             return 0
         if console is not None:
             console.print(f"\n  [bold #58a6ff]CMDAI CODE · MCP Servers[/]  [dim]{path}[/]\n")
@@ -385,7 +385,7 @@ def handle_mcp(argv: List[str]):
     if sub == "add":
         # Split out only the flags this command owns. Stripping every token
         # starting with "-" would eat the server's own options, so
-        # `cmdai code mcp add s python -c "print(1)"` would silently lose "-c".
+        # `cmdai code --mcp add s python -c "print(1)"` would silently lose "-c".
         raw = list(args)
         url = ""
         env: Dict[str, str] = {}
@@ -423,8 +423,8 @@ def handle_mcp(argv: List[str]):
             index += 1
 
         if not positional:
-            print("[!] Usage: cmdai code mcp add <name> <command> [args...]")
-            print("    or:     cmdai code mcp add <name> --url <url>")
+            print("[!] Usage: cmdai code --mcp add <name> <command> [args...]")
+            print("    or:     cmdai code --mcp add <name> --url <url>")
             return 2
 
         name = sanitize_name(positional[0])
@@ -433,7 +433,7 @@ def handle_mcp(argv: List[str]):
             return 2
         cfg = client.load_config(APP_ROOT)
         if name in cfg:
-            print(f"[!] '{name}' already exists. Remove it first: cmdai code mcp remove {name}")
+            print(f"[!] '{name}' already exists. Remove it first: cmdai code --mcp remove {name}")
             return 2
 
         rest = positional[1:]
@@ -447,8 +447,8 @@ def handle_mcp(argv: List[str]):
             entry = {"command": rest[0], "args": rest[1:]}
         else:
             print("[!] Give either a command to run or --url <url>.")
-            print("    Usage: cmdai code mcp add <name> <command> [args...]")
-            print("           cmdai code mcp add <name> --url <url>")
+            print("    Usage: cmdai code --mcp add <name> <command> [args...]")
+            print("           cmdai code --mcp add <name> --url <url>")
             return 2
 
         if env:
@@ -472,7 +472,7 @@ def handle_mcp(argv: List[str]):
 
     if sub in ("remove", "rm", "delete"):
         if not args:
-            print("[!] Usage: cmdai code mcp remove <name>")
+            print("[!] Usage: cmdai code --mcp remove <name>")
             return 2
         name = sanitize_name(args[0])
         cfg = client.load_config(APP_ROOT)
@@ -489,7 +489,7 @@ def handle_mcp(argv: List[str]):
 
     if sub in ("enable", "disable"):
         if not args:
-            print(f"[!] Usage: cmdai code mcp {sub} <name>")
+            print(f"[!] Usage: cmdai code --mcp {sub} <name>")
             return 2
         name = sanitize_name(args[0])
         cfg = client.load_config(APP_ROOT)
@@ -506,7 +506,7 @@ def handle_mcp(argv: List[str]):
         print(f"[OK] '{name}' is now {sub}d")
         return 0
 
-    print(f"[!] Unknown: cmdai code mcp {sub}")
+    print(f"[!] Unknown: cmdai code --mcp {sub}")
     print("    Subcommands: list, add, remove, enable, disable")
     return 2
 
@@ -578,7 +578,7 @@ def handle_add_local_model():
     from cmdai.core.model_paths import resolve_models_dir
     # Was hardcoded to APP_ROOT/models, ignoring both CMDAI_MODELS_DIR and
     # config["models_dir"] - so a user who configured a different directory
-    # had `cmdai addlocal` drop the model somewhere the loader would not look.
+    # had `cmdai code --addlocal` drop the model somewhere the loader would not look.
     models_dir = resolve_models_dir("")
     os.makedirs(models_dir, exist_ok=True)
     dest_path = os.path.join(models_dir, model_filename)
@@ -622,7 +622,7 @@ def handle_add_local_model():
             print(f"[!] Warning updating config: {e}")
 
     print("\n[OK] Success: Model is ready for use in CMDAI CODE.")
-    print("    Launch the assistant by running: cmdai.bat\n")
+    print("    Launch the assistant by running: cmdai code\n")
     return 0
 
 
@@ -631,15 +631,15 @@ CLI_HELP = """
 
   Commands:
     cmdai code [workdir]             Launch interactive TUI (default)
-    cmdai code run <prompt>          Run non-interactive headless agent
-    cmdai code serve                 Start headless HTTP/SSE server
-    cmdai code attach <url> [prompt] Attach to a running cmdai code server
-    cmdai code ci review             Review current PR/branch diff (CI bot)
-    cmdai code editor [folder]       Launch CMDAI EDITOR
-    cmdai code mcp <subcommand>      Manage MCP servers (list, add, remove)
-    cmdai code tunnel                Open Remote Tunnel (QR + PIN)
-    cmdai code addlocal              Add a local .gguf model
-    cmdai code update                Update from GitHub
+    cmdai code --run <prompt>          Run non-interactive headless agent
+    cmdai code --serve                 Start headless HTTP/SSE server
+    cmdai code --attach <url> [prompt] Attach to a running cmdai code server
+    cmdai code --ci review             Review current PR/branch diff (CI bot)
+    cmdai code --editor [folder]       Launch CMDAI EDITOR
+    cmdai code --mcp <subcommand>      Manage MCP servers (list, add, remove)
+    cmdai code --tunnel                Open Remote Tunnel (QR + PIN)
+    cmdai code --addlocal              Add a local .gguf model
+    cmdai code --update                Update from GitHub
 
   Headless & Automation Flags:
     -p, --print <prompt>             Run headless prompt without TUI
@@ -659,6 +659,7 @@ CLI_HELP = """
     -c, --continue                   Continue most recent workspace session
     -s, --session, --resume <id>     Resume specific session ID
     --worktree [name]                Start inside isolated git worktree
+    --version, -V                    Show the version
     --help, -help, -h                Show this help
 
   {repo}
@@ -679,7 +680,7 @@ def _cmdaieditor_main() -> str:
 
 
 def launch_cmdaieditor(args: list) -> int:
-    """`cmdai editor [folder]` - uruchamia edytor CMDAI.
+    """`cmdai code --editor [folder]` - uruchamia edytor CMDAI.
 
     Zwraca kod wyjścia procesu albo 1, gdy nie da się uruchomić.
     """
@@ -743,19 +744,19 @@ def print_cli_help() -> None:
 
         _section("Commands", [
             ("cmdai code [workdir]", "Launch interactive TUI (default)"),
-            ("cmdai code tiny [dir]", "Launch inline lightweight terminal mode"),
-            ("cmdai code web [--port 8787]", "Launch Rust-hosted Web UI locally"),
-            ("cmdai code run <prompt>", "Run non-interactive headless agent"),
-            ("cmdai code serve", "Start headless HTTP/SSE API server"),
-            ("cmdai code attach <url> [prompt]", "Connect to a running cmdai code server"),
-            ("cmdai code ci review", "Automated PR/branch diff code review"),
-            ("cmdai code doctor", "Run system, GPU, voice & API diagnostics"),
-            ("cmdai code map [dir]", "Interactive AST Mind Map & dependency graph"),
-            ("cmdai code editor [folder]", "Launch CMDAI EDITOR"),
-            ("cmdai code mcp <cmd>", "Manage MCP servers (list, add, remove)"),
-            ("cmdai code tunnel", "Open Remote Tunnel (QR + PIN)"),
-            ("cmdai code addlocal", "Configure a local .gguf model"),
-            ("cmdai code update", "Update CMDAI CODE from GitHub"),
+            ("cmdai code --tiny [dir]", "Launch inline lightweight terminal mode"),
+            ("cmdai code --web [--port 8787]", "Launch Rust-hosted Web UI locally"),
+            ("cmdai code --run <prompt>", "Run non-interactive headless agent"),
+            ("cmdai code --serve", "Start headless HTTP/SSE API server"),
+            ("cmdai code --attach <url> [prompt]", "Connect to a running cmdai code server"),
+            ("cmdai code --ci review", "Automated PR/branch diff code review"),
+            ("cmdai code --doctor", "Run system, GPU, voice & API diagnostics"),
+            ("cmdai code --map [dir]", "Interactive AST Mind Map & dependency graph"),
+            ("cmdai code --editor [folder]", "Launch CMDAI EDITOR"),
+            ("cmdai code --mcp <cmd>", "Manage MCP servers (list, add, remove)"),
+            ("cmdai code --tunnel", "Open Remote Tunnel (QR + PIN)"),
+            ("cmdai code --addlocal", "Configure a local .gguf model"),
+            ("cmdai code --update", "Update CMDAI CODE from GitHub"),
         ])
         _section("Headless & Automation Flags", [
             ("-p, --print <prompt>", "Run headless prompt without launching TUI"),
@@ -775,13 +776,14 @@ def print_cli_help() -> None:
             ("-c, --continue", "Resume most recent workspace session"),
             ("-s, --session, --resume <id>", "Resume specific session by ID"),
             ("--worktree [name]", "Run inside an isolated git worktree"),
+            ("--version, -V", "Show the version"),
             ("--help, -help, -h", "Show this help message"),
         ])
         _section("Examples", [
-            ("cmdai code run \"fix failing tests\"", "Run headless task in current directory"),
-            ("cmdai code run --format stream-json -f src/app.py \"explain\"", "Stream NDJSON events with file"),
-            ("cmdai code serve --port 4096", "Expose headless server on port 4096"),
-            ("cmdai code ci review --base origin/main --post", "Review PR diff & post GitHub comment"),
+            ("cmdai code --run \"fix failing tests\"", "Run headless task in current directory"),
+            ("cmdai code --run --format stream-json -f src/app.py \"explain\"", "Stream NDJSON events with file"),
+            ("cmdai code --serve --port 4096", "Expose headless server on port 4096"),
+            ("cmdai code --ci review --base origin/main --post", "Review PR diff & post GitHub comment"),
         ])
         console.print(f"  [dim]{REPO_URL}[/]\n", markup=True, highlight=False)
     except Exception:
@@ -810,8 +812,8 @@ def _bare_words(argv: List[str]) -> List[str]:
 
     A subcommand is never reliably at position 0. The global launcher
     (`cmdai.cmd`) and the npm wrapper (`bin/cmdai.js`) both inject
-    `--workdir <path>` ahead of whatever the user typed, so `cmdai update`,
-    `cmdai code update` and `npx cmdai-code update` all arrive differently. The
+    `--workdir <path>` ahead of whatever the user typed, so `cmdai code --update`,
+    `cmdai code --update` and `npx cmdai-code update` all arrive differently. The
     old `raw_args[0] == "update"` only ever matched one of those spellings, and
     the npm path fell through to argparse and tried to launch the TUI instead of
     updating.
@@ -832,6 +834,64 @@ def _bare_words(argv: List[str]) -> List[str]:
             continue
         words.append(low)
     return words
+
+
+_COMMANDS = frozenset({
+    "run", "serve", "attach", "ci", "doctor", "map", "editor", "mcp",
+    "tunnel", "addlocal", "update", "web", "tiny",
+})
+
+
+def normalize_command_flags(argv: List[str]) -> List[str]:
+    """Turn `cmdai code --update` into the argument list `update ...`.
+
+    The command goes first and a leading `code`/`launch` is dropped, so both
+    entry points see it at a fixed position even when a launcher put
+    `--workdir <path>` in front. The bare form (`cmdai code update`) still
+    works. Arguments without a command are returned unchanged.
+    """
+    skip_next = False
+    for index, arg in enumerate(argv):
+        low = arg.lower()
+        if skip_next:
+            skip_next = False
+            continue
+        name = low[2:] if low.startswith("--") else low
+        # `--attach <url>` after a prompt flag is the option of a headless run.
+        headless = name == "attach" and any(a in ("-p", "--print", "--prompt") for a in argv)
+        if name in _COMMANDS and not headless:
+            before = list(argv[:index])
+            if before and before[-1].lower() in ("code", "launch"):
+                before.pop()
+            before = [a for a in before if a.lower() not in ("code", "launch")]
+            return [name, *argv[index + 1:], *before]
+        if low in ("code", "launch"):
+            continue
+        if not low.startswith("-"):
+            break
+        skip_next = low in _VALUE_FLAGS
+    return list(argv)
+
+
+def is_version_request(argv: List[str]) -> bool:
+    """`cmdai --version`, `cmdai code -V`, `cmdai version`.
+
+    Launchers inject `--workdir <path>`, so position 0 cannot be relied on.
+    The editor handles its own flags.
+    """
+    words = _bare_words(argv)
+    if "editor" in words[:2]:
+        return False
+    if words in (["version"], ["code", "version"]):
+        return True
+    only_prefix = all(w in ("code", "launch") for w in words)
+    return only_prefix and any(a in ("--version", "-V") for a in argv)
+
+
+def version_line() -> str:
+    from . import __version__
+
+    return f"CMDAI CODE {__version__}"
 
 
 def _editor_target_args(argv: List[str]) -> List[str]:
@@ -858,9 +918,14 @@ def main():
     words = _bare_words(sys.argv[1:])
     first = words[0] if words else ""
 
+    sys.argv[1:] = normalize_command_flags(sys.argv[1:])
+    if is_version_request(sys.argv[1:]):
+        print(version_line())
+        return
+
     # `help` / `-h` / `--help` print the CMDAI CODE help. Handled before
     # argparse so it never falls through to its own "usage: cmdai.py" output.
-    # Both `cmdai editor` and `cmdai code editor` mean the editor, and that
+    # Both `cmdai code --editor` and `cmdai code --editor` mean the editor, and that
     # application handles its own `--help`; the app help must not swallow it.
     # Only the first two words are considered, so a `code`/`launch` prefix in
     # front of `editor` is skipped without letting a later argument disable the
@@ -916,12 +981,12 @@ def main():
     parser.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=0.0, help="Max estimated USD budget")
     parser.add_argument("--json-schema", dest="json_schema", default="", help="JSON schema string or path")
     parser.add_argument("--title", default="", help="Custom session title")
-    parser.add_argument("--attach", default="", help="Attach to running cmdai code serve URL")
-    parser.add_argument("--port", type=int, default=4096, help="Port for cmdai code serve")
-    parser.add_argument("--host", default="127.0.0.1", help="Host for cmdai code serve")
-    parser.add_argument("--base", default="origin/main", help="Base git ref for cmdai code ci review")
+    parser.add_argument("--attach", default="", help="Attach to running cmdai code --serve URL")
+    parser.add_argument("--port", type=int, default=4096, help="Port for cmdai code --serve")
+    parser.add_argument("--host", default="127.0.0.1", help="Host for cmdai code --serve")
+    parser.add_argument("--base", default="origin/main", help="Base git ref for cmdai code --ci review")
     parser.add_argument("--post", action="store_true", help="Post review comment to GitHub PR")
-    parser.add_argument("--pr", default="", help="PR number for cmdai code ci review")
+    parser.add_argument("--pr", default="", help="PR number for cmdai code --ci review")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
     args, unknown = parser.parse_known_args()
 
@@ -934,10 +999,10 @@ def main():
     except Exception:
         pass
 
-    # `cmdai editor` -> EDYTOR CMDAI (osobna aplikacja w `editor/`).
+    # `cmdai code --editor` -> EDYTOR CMDAI (osobna aplikacja w `editor/`).
     #
     # To jest DODATKOWA gałąź, nie zamiana. Gałąź poniżej
-    # (`if "editor" in raw_args`) obsługuje `cmdai code editor` i
+    # (`if "editor" in raw_args`) obsługuje `cmdai code --editor` i
     # celowo zostaje nietknięta - to inna aplikacja, inny kod
     # (`cmdai.editor.editor_app`), inne zachowanie. Użytkownik
     # wyraźnie poprosił, żeby CMDAI CODE było niezależne.
@@ -973,7 +1038,7 @@ def main():
     if subcmd == "attach":
         from .sdk import CMDAIClient
         if not sub_rest:
-            print("Usage: cmdai code attach <url> [prompt]", file=sys.stderr)
+            print("Usage: cmdai code --attach <url> [prompt]", file=sys.stderr)
             sys.exit(1)
         target_url = sub_rest[0]
         if not target_url.startswith(("http://", "https://")):
@@ -1037,7 +1102,7 @@ def main():
             stdin_txt = ""
         prompt = combine_prompt_and_stdin(raw_prompt, stdin_txt)
         if not prompt:
-            print("Usage: cmdai code run <prompt>", file=sys.stderr)
+            print("Usage: cmdai code --run <prompt>", file=sys.stderr)
             sys.exit(1)
 
         workdir = os.path.abspath(normalize_separators(args.workdir))

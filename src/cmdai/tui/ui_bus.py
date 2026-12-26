@@ -24,6 +24,9 @@ class UIUpdateBus:
     """Thread-safe coalescing queue drained on the Textual main loop."""
 
     FRAME_BUDGET_SEC = 0.035
+    # Stop starting new callbacks after this long, so a burst of updates is
+    # spread over frames instead of blocking the keyboard and mouse.
+    DRAIN_SLICE_SEC = 0.020
     MAX_ORDERED_WHILE_PAUSED = 500
 
     def __init__(self) -> None:
@@ -97,7 +100,11 @@ class UIUpdateBus:
 
         t0 = time.perf_counter()
         count = 0
-        for op in ops:
+        for idx, op in enumerate(ops):
+            if count and time.perf_counter() - t0 > self.DRAIN_SLICE_SEC:
+                self._put_back(ops[idx:], scroll_fn)
+                scroll_fn = None
+                break
             try:
                 op.fn()
             except Exception:
@@ -117,6 +124,29 @@ class UIUpdateBus:
                 # Yield at least one frame to pending keyboard/mouse input.
                 self._backoff_ticks = 1
         return count
+
+    def _put_back(self, rest: List[_PendingOp], scroll_fn: Optional[Callable[[], None]]) -> None:
+        """Return unexecuted callbacks to the front of the queue, in order."""
+        with self._lock:
+            newer = {op.key for op in self._ops if op.key}
+            self._ops = [op for op in rest if op.key not in newer] + self._ops
+            if self._scroll_fn is None:
+                self._scroll_fn = scroll_fn
+
+    def flush(self) -> int:
+        """Run every queued callback now, in order. Main thread only.
+
+        Used before a change that must come after everything already posted.
+        A pending scroll stays queued: it belongs after that change.
+        """
+        with self._lock:
+            ops, self._ops = self._ops, []
+        for op in ops:
+            try:
+                op.fn()
+            except Exception:
+                pass
+        return len(ops)
 
 
 @dataclass

@@ -40,10 +40,9 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-try:  # requests is already a project dependency
-    import requests
-except Exception:  # pragma: no cover - only if the dependency is broken
-    requests = None  # type: ignore
+from ..core.lazy_import import lazy_module
+
+requests = lazy_module("requests")
 
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -599,7 +598,7 @@ class MCPServer:
         else:
             extra = "(not started)"
         # ASCII marks only. A bullet or a cross here crashes on a cp1252
-        # console, which is exactly where `cmdai mcp list` prints. The TUI
+        # console, which is exactly where `cmdai code --mcp list` prints. The TUI
         # renders this fine either way, so the portable choice costs nothing.
         mark = {"connected": "+", "error": "x"}.get(self.status, "-")
         return [f"{mark}  {self.name:<18} {self.status:<13} {extra}"]

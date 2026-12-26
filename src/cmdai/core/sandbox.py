@@ -1,9 +1,9 @@
 """Workspace boundary detection and optional OS-level command sandboxing.
 
-In ``auto`` mode, CMDAI CODE allows normal operations inside the active
-workspace without nagging the user, while enforcing granular ``allow`` / ``ask``
-/ ``deny`` permission rules whenever a tool attempts to leave the working
-directory.
+``auto`` mode never prompts, inside or outside the workspace; only explicit
+``deny`` rules stop a tool there. The other modes use the workspace boundary to
+enforce granular ``allow`` / ``ask`` / ``deny`` rules whenever a tool attempts
+to leave the working directory.
 """
 
 from __future__ import annotations

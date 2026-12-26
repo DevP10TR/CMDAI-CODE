@@ -109,7 +109,7 @@ Screen {
 #hero-view {
     width: 100%;
     height: 100%;
-    align: center middle;
+    align: center top;
     background: #000000;
     display: block;
     padding: 0;
@@ -488,11 +488,10 @@ Tooltip.-timeline-tooltip {
     margin: 0;
 }
 
-/* The "more below" row must not add a line of its own: it sits inside the one
-   blank line the transcript already leaves above the input. Pulling the dock
-   up by one row makes the hint replace that gap instead of stacking on it. */
+/* The "more below" row has a line of its own. Pulling the dock up by one row
+   painted it over the last visible line of the chat. */
 #bottom-dock.jump-visible {
-    margin-top: -1;
+    margin-top: 0;
 }
 
 
@@ -816,7 +815,7 @@ HintRow.selected, .cmd-hint.selected {
 .tool-block {
     width: 100%;
     height: auto;
-    margin: 1 0;
+    margin: 0 0 1 0;
 }
 
 .tool-header {
@@ -1298,14 +1297,14 @@ Input .input--cursor {
 
 #update-banner-container {
     width: 100%;
-    height: 5;
+    height: auto;
     margin: 1 0 0 0;
     align: center middle;
 }
 
 #update-banner {
     width: auto;
-    height: 5;
+    height: auto;
 }
 
 #modal-dialog.update-dialog #update-step {
@@ -1705,9 +1704,9 @@ OptionList:focus {
    8. CONTEXT INSPECTOR & WORKSPACE PICKER MODAL
    ═════════════════════════════════════════════════════════════ */
 #modal-dialog.context-modal-dialog {
-    width: 88%;
-    max-width: 102;
-    height: 28;
+    width: 72%;
+    max-width: 68;
+    height: 26;
     max-height: 75%;
     background: #0d1117;
     border: none;
@@ -1721,11 +1720,11 @@ OptionList:focus {
 }
 
 #context-info-sidebar {
-    width: 42;
+    width: 1fr;
     height: 100%;
     background: #0d1117;
-    border-right: solid #21262d;
-    padding: 0 1 0 0;
+    border-right: none;
+    padding: 0 1;
     scrollbar-size-vertical: 1;
     scrollbar-color: #30363d;
 }
@@ -1910,6 +1909,29 @@ Toast.-error .toast--title {
     background: #000000;
     padding: 0;
     margin: 0;
+}
+
+#side-jump-bar {
+    height: 1;
+    background: #000000;
+    padding: 0 1 0 0;
+    margin: 0;
+    display: none;
+}
+
+#side-jump-spacer {
+    width: 1fr;
+    height: 0;
+}
+
+#side-jump-to-new {
+    width: auto;
+    height: auto;
+    color: #8b949e;
+}
+
+#side-jump-to-new:hover {
+    color: #ffffff;
 }
 
 #side-input-card {

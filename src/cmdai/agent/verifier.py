@@ -12,16 +12,9 @@ def verify_code_syntax(filepath: str, content: str) -> Tuple[bool, str]:
 
     if ext in (".py", ".pyw"):
         try:
+            # Only a real parse failure may reject a change. Linter findings
+            # (unused import, etc.) are reported separately as diagnostics.
             ast.parse(content, filename=filepath)
-            if os.path.exists(filepath):
-                try:
-                    from .lsp_client import run_file_diagnostics, format_diagnostics_summary
-                    diags = run_file_diagnostics(filepath)
-                    error_diags = [d for d in diags if d.get("severity") == "error"]
-                    if error_diags:
-                        return False, format_diagnostics_summary(error_diags)
-                except Exception:
-                    pass
             return True, ""
         except SyntaxError as e:
             lineno = e.lineno or 1

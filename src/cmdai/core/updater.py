@@ -1,6 +1,6 @@
 """Update flow for CMDAI CODE, independent of any front end.
 
-The whole point of this module is that `cmdai code update` and the in-app
+The whole point of this module is that `cmdai code --update` and the in-app
 `/update` do exactly the same thing. That used to be impossible: the update
 lived in `cmdai.cli` and drove `tools/install_anim.py`, which writes escape
 codes straight to stdout. Called from a Textual screen that shreds the
@@ -223,7 +223,7 @@ class CliCCReporter:
                 sys.stdout.write("\x1b[5A\r" + banner)
             else:
                 sys.stdout.write("\n" + banner)
-            sys.stdout.write(f"\n  \x1b[32m[✔]\x1b[0m \x1b[1;97m{text}\x1b[0m\n\n")
+            sys.stdout.write(f"\n  \x1b[94m[✔]\x1b[0m \x1b[1;97m{text}\x1b[0m\n\n")
             sys.stdout.flush()
 
 # Noise pip emits on a machine that has seen a few broken dist-info
@@ -453,7 +453,7 @@ def run_update(
 
     # Component-aware mode: each component follows its own channel branch and
     # is skipped when already current. The default stays the whole-checkout
-    # update so `cmdai update` behaves exactly as before.
+    # update so `cmdai code --update` behaves exactly as before.
     if components:
         return run_component_updates(
             app_root,
@@ -621,9 +621,19 @@ def update_component(
         fetch = _run(["git", "fetch", "origin", branch], app_root, timeout=120)
         if fetch.returncode != 0:
             return "FAIL", f"{fetch.stdout or ''}\n{fetch.stderr or ''}"
+        if not comp.git_branch:
+            # The branch may be older than what is being worked on here: edits
+            # made since the last install stay, and get built instead.
+            installed = comps.install_stamp(comp, app_root).get("note", "")
+            edited = _run(["git", "diff", "--quiet", "--ignore-cr-at-eol", installed, "--"]
+                          + list(comp.paths), app_root).returncode if installed else 0
+            if edited == 1:
+                return "OK", "kept the local version"
         dirty = _run(["git", "status", "--porcelain"], app_root)
         stashed = False
-        if dirty.returncode == 0 and (dirty.stdout or "").strip():
+        # Only a branch switch touches the whole tree; an artifact component
+        # replaces its own paths, so other work can stay where it is.
+        if comp.git_branch and dirty.returncode == 0 and (dirty.stdout or "").strip():
             st = _run(["git", "stash", "push", "--include-untracked",
                        "-m", "cmdai-component-update"], app_root)
             stashed = st.returncode == 0
@@ -761,7 +771,7 @@ def run_cli_update(
     components: Optional[List[str]] = None,
     channels: Optional[Dict[str, str]] = None,
 ) -> int:
-    """CLI entry point for cmdai update / cmdai code update.
+    """CLI entry point for cmdai code --update / cmdai code --update.
 
     Without `components` this updates the whole checkout, exactly as before.
     With component names (`cli`, `web_ui`, `web`) each one follows its own

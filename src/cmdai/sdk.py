@@ -1,4 +1,4 @@
-"""Public Python SDK for CMDAI CODE (local headless or remote `cmdai code serve`)."""
+"""Public Python SDK for CMDAI CODE (local headless or remote `cmdai code --serve`)."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def _dict_to_event(ev: Dict[str, Any]) -> Optional[SDKEvent]:
 
 
 class CMDAIClient:
-    """Programmatic client for CMDAI CODE (local or attached to `cmdai code serve`)."""
+    """Programmatic client for CMDAI CODE (local or attached to `cmdai code --serve`)."""
 
     def __init__(
         self,

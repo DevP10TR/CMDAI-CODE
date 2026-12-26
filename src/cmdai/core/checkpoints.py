@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Dict, List, Optional, Tuple
 
 from .project_scope import GLOBAL_DOT_EXCLUSIONS, is_unsafe_global_dir
@@ -59,7 +59,10 @@ class Checkpoint:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Checkpoint":
-        return cls(**data)
+        known = {f.name for f in fields(cls)}
+        values = {k: v for k, v in data.items() if k in known}
+        values.setdefault("diff", "")
+        return cls(**values)
 
 
 class CheckpointManager:
@@ -71,11 +74,13 @@ class CheckpointManager:
         self.checkpoints_dir = os.path.join(self.workdir, ".cmdai_code_project", "checkpoints")
         self.blobs_dir = os.path.join(self.checkpoints_dir, "blobs")
         self.snapshots_dir = os.path.join(self.checkpoints_dir, "snapshots")
+        self.diffs_dir = os.path.join(self.checkpoints_dir, "diffs")
         self.active_checkpoint_id: Optional[str] = None
         if not self._disabled:
             os.makedirs(self.checkpoints_dir, exist_ok=True)
             os.makedirs(self.blobs_dir, exist_ok=True)
             os.makedirs(self.snapshots_dir, exist_ok=True)
+            os.makedirs(self.diffs_dir, exist_ok=True)
             self._load_active()
 
     def _meta_file(self) -> str:
@@ -87,6 +92,9 @@ class CheckpointManager:
     def _blob_path(self, digest: str) -> str:
         return os.path.join(self.blobs_dir, digest)
 
+    def _diff_file(self, checkpoint_id: str) -> str:
+        return os.path.join(self.diffs_dir, f"{checkpoint_id}.diff")
+
     def _load_active(self) -> None:
         mf = self._meta_file()
         if os.path.exists(mf):
@@ -97,16 +105,65 @@ class CheckpointManager:
             except Exception:
                 pass
 
-    def _save_checkpoints(self, checkpoints: List[Checkpoint]) -> None:
+    @staticmethod
+    def _write_atomic(path: str, text: str) -> None:
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8", errors="surrogatepass", newline="") as f:
+                f.write(text)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    def load_diff(self, checkpoint: Checkpoint) -> str:
+        """Diff of one checkpoint. `list_checkpoints` leaves it out to stay fast."""
+        if checkpoint.diff or self._disabled or not checkpoint.id:
+            return checkpoint.diff
+        try:
+            with open(self._diff_file(checkpoint.id), "r", encoding="utf-8",
+                      errors="surrogatepass", newline="") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _save_checkpoints(self, checkpoints: List[Checkpoint], new_id: str = "") -> None:
+        """Store the list, and every diff in a file of its own.
+
+        All diffs used to live in checkpoints.json; it reached 60 MB and was read
+        and written in full on every turn. Entries in the old format still carry
+        their diff and are moved out here. The list is replaced only after all
+        diffs are on disk, so a failure cannot lose one.
+        """
         mf = self._meta_file()
         try:
-            data = {
-                "active_id": self.active_checkpoint_id,
-                "checkpoints": [c.to_dict() for c in checkpoints],
-            }
-            with open(mf, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            entries = []
+            legacy = False
+            for c in checkpoints:
+                entry = c.to_dict()
+                diff = entry.pop("diff") or ""
+                if diff:
+                    if not os.path.exists(self._diff_file(c.id)):
+                        self._write_atomic(self._diff_file(c.id), diff)
+                        legacy = legacy or c.id != new_id
+                entries.append(entry)
+            if legacy and os.path.exists(mf) and not os.path.exists(mf + ".old-format.bak"):
+                shutil.copyfile(mf, mf + ".old-format.bak")
+            self._write_atomic(mf, json.dumps(
+                {"active_id": self.active_checkpoint_id, "checkpoints": entries},
+                indent=2, ensure_ascii=False,
+            ))
         except Exception:
+            return
+        self._remove_unlisted_diffs({c.id for c in checkpoints})
+
+    def _remove_unlisted_diffs(self, listed: set) -> None:
+        """Delete diffs of checkpoints that dropped off the list (50 are kept)."""
+        try:
+            for name in os.listdir(self.diffs_dir):
+                if name.startswith("cp_") and name.endswith(".diff") and name[:-5] not in listed:
+                    os.remove(os.path.join(self.diffs_dir, name))
+        except OSError:
             pass
 
     def list_checkpoints(self) -> List[Checkpoint]:
@@ -338,7 +395,7 @@ class CheckpointManager:
             old_c.is_active = False
         prev_cps.insert(0, cp)
         prev_cps = prev_cps[:50]
-        self._save_checkpoints(prev_cps)
+        self._save_checkpoints(prev_cps, new_id=cid)
         return cp
 
     def revert_checkpoint(self, checkpoint_id: str) -> bool:
