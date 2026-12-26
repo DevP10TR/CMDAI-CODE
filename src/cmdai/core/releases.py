@@ -454,7 +454,7 @@ def _generated_changelog_path() -> str:
     Under cache/, never at the repo root. It used to overwrite the tracked
     CHANGELOG.md on every successful fetch, so merely starting the app with a
     network connection left the working tree dirty and the next
-    `cmdai code update` had local changes to reconcile.
+    `cmdai code --update` had local changes to reconcile.
     """
     return os.path.join(_app_root(), "cache", "CHANGELOG.md")
 

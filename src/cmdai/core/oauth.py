@@ -25,10 +25,9 @@ import webbrowser
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import requests
-except ImportError:
-    requests = None
+from .lazy_import import lazy_module
+
+requests = lazy_module("requests")
 
 from .platform_compat import default_config_dir
 

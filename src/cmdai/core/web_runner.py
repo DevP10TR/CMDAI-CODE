@@ -1,4 +1,4 @@
-"""Standalone `cmdai code web` runner combining CMDAI CODE's `desktop_bridge` FastAPI backend
+"""Standalone `cmdai code --web` runner combining CMDAI CODE's `desktop_bridge` FastAPI backend
 with the lightweight Rust `cmdai-web` host serving the authentic CMDAI CODE DESKTOP UI."""
 
 import os
@@ -126,7 +126,7 @@ def print_web_start_screen(web_url: str, backend_port: int, workdir: str,
         ])
         _section("Controls", [
             ("Ctrl+C", "stop the web UI and its backend"),
-            ("cmdai code web", "open another window on a different port"),
+            ("cmdai code --web", "open another window on a different port"),
             ("/tunnel", "expose this session through a Cloudflare tunnel"),
         ])
     except Exception:
@@ -139,7 +139,7 @@ def print_web_start_screen(web_url: str, backend_port: int, workdir: str,
 def install_web_ui(app_root: str = "") -> int:
     """Explicitly install (or update) the Rust web UI on its `web` branch.
 
-    `cmdai code web` only STARTS the web UI, so installing has its own command.
+    `cmdai code --web` only STARTS the web UI, so installing has its own command.
     Installs only when the binary is missing, otherwise fast-forwards the web
     branch - the same rule the rest of the component system follows.
     """
@@ -167,7 +167,7 @@ def install_web_ui(app_root: str = "") -> int:
     if not ok:
         print(f"  [!] install failed: {detail}")
         return 1
-    print("  ✔ Web UI installed. Start it with: cmdai code web")
+    print("  ✔ Web UI installed. Start it with: cmdai code --web")
     return 0
 
 
@@ -181,7 +181,7 @@ def run_web_ui(
 ) -> int:
     app_root = get_app_root()
 
-    # `cmdai code web install` is the ONLY path that builds the Rust host.
+    # `cmdai code --web install` is the ONLY path that builds the Rust host.
     if install:
         return install_web_ui(app_root)
 
@@ -192,14 +192,14 @@ def run_web_ui(
     # This command only STARTS the web UI. If it is missing, print the install
     # panel and stop: building Rust is a multi-minute job and nobody expects a
     # launch command to start compiling. Installation is a separate, explicit
-    # step - `cmdai update --component web` or the Settings row.
+    # step - `cmdai code --update --component web` or the Settings row.
     if not rust_bin:
         try:
             from .components import get_component, print_web_install_screen
             print_web_install_screen(get_component("web_ui"), app_root, channel="stable")
         except Exception:
             print("\n  CMDAI CODE Web UI is not installed.")
-            print("  Install it with: cmdai update --component web")
+            print("  Install it with: cmdai code --update --component web")
         return 1
 
     workdir = _resolve_initial_web_workdir(workdir)
@@ -208,13 +208,19 @@ def run_web_ui(
     web_port = _pick_free_port(port)
     web_url = f"http://127.0.0.1:{web_port}"
 
-    print(f"\n  · Starting CMDAI CODE backend (127.0.0.1:{backend_port})...")
+    # Shown only while the backend boots, then wiped so the logo comes first.
+    live = sys.stdout.isatty()
+    if live:
+        print("  Starting...", end="", flush=True)
 
     bridge_proc = start_desktop_bridge_process(workdir, backend_port)
     # A cold start imports gguf/whisper and friends, which can take well over
     # 15 s on a first run; the old fixed limit reported a failure for a backend
     # that was still booting.
-    if not _wait_for_http(f"http://127.0.0.1:{backend_port}/api/bootstrap", timeout=60.0):
+    ready = _wait_for_http(f"http://127.0.0.1:{backend_port}/api/bootstrap", timeout=60.0)
+    if live:
+        print("\r             \r", end="", flush=True)
+    if not ready:
         print("  [!] Backend failed to start in time.")
         try:
             bridge_proc.terminate()

@@ -103,7 +103,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ui": {
         "surface": "pure-black",
         "accent": "blue",
-        "hero_logo": "full",
+        "start_logo": "classic",
         "show_hero_version": True,
         "session_tabs": "auto",
         "timeline_rail": True,
@@ -112,6 +112,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "show_timestamps": True,
         "show_token_speed": True,
         "expand_thinking": False,
+        "fold_steps": True,
         "scroll_on_send": "jump to latest",
         "auto_name_sessions": True,
         "desktop_notifications": True,
@@ -181,6 +182,11 @@ class SettingsManager:
                             merged[k].update(v)
                         else:
                             merged[k] = v
+                # `hero_logo` is the old name; other values are logos that are gone.
+                ui = merged["ui"]
+                was_hidden = ui.pop("hero_logo", "") == "hidden" and "start_logo" not in (data.get("ui") or {})
+                if was_hidden or ui.get("start_logo") != "hidden":
+                    ui["start_logo"] = "hidden" if was_hidden else "classic"
                 self._merge_shared_providers(merged)
                 return merged
             except Exception:
@@ -435,8 +441,33 @@ class SettingsManager:
     def get_mode_permission_preset(self, mode: str) -> str:
         m = str(mode or "auto").lower()
         presets = self.config.get("mode_permission_presets") or {}
-        if isinstance(presets, dict) and str(presets.get(m, "") or "").lower() == "custom":
-            return "custom"
+        if m == "plan":
+            if isinstance(presets, dict):
+                preset_val = str(presets.get("plan", "") or "").lower().strip()
+                if preset_val == "ask all":
+                    return "ask all"
+                if preset_val == "bypass":
+                    return "bypass"
+                if preset_val in ("read only", "partial", "bypass off", "custom"):
+                    return "read only"
+            by_mode = self.config.get("permissions_by_mode") or {}
+            m_dict = by_mode.get("plan") if isinstance(by_mode, dict) else None
+            if isinstance(m_dict, dict) and m_dict:
+                r_tools = ("read", "ls", "glob", "search")
+                if all(str(m_dict.get(t, "allow")).lower() == "ask" for t in r_tools):
+                    return "ask all"
+            return "read only"
+
+        if isinstance(presets, dict):
+            preset_val = str(presets.get(m, "") or "").lower().strip()
+            if preset_val == "custom":
+                return "custom"
+            if preset_val == "bypass":
+                return "bypass"
+            if preset_val in ("bypass off", "partial"):
+                return "partial"
+            if preset_val == "ask all":
+                return "ask all"
         by_mode = self.config.get("permissions_by_mode") or {}
         m_dict = by_mode.get(m) if isinstance(by_mode, dict) else None
         if not isinstance(m_dict, dict) or not m_dict:
@@ -454,9 +485,36 @@ class SettingsManager:
             return "partial"
         return "custom"
 
+    def is_mode_bypass(self, mode: str) -> bool:
+        """Return True when the given mode has bypass enabled."""
+        return self.get_mode_permission_preset(mode) == "bypass"
+
     def set_mode_permission_preset(self, mode: str, preset: str) -> None:
         m = str(mode or "auto").lower()
-        p = str(preset or "partial").lower()
+        p = str(preset or ("read only" if m == "plan" else "partial")).lower().strip()
+        if m == "plan":
+            if p not in ("read only", "ask all", "bypass"):
+                p = "read only"
+            self.config.setdefault("mode_permission_presets", {})["plan"] = p
+            by_mode = self.config.setdefault("permissions_by_mode", {})
+            m_dict = by_mode.setdefault("plan", {})
+            for t in ("read", "ls", "glob", "search", "write", "edit", "command"):
+                if p == "ask all":
+                    m_dict[t] = "ask"
+                elif t in ("read", "ls", "glob", "search"):
+                    m_dict[t] = "allow"
+                else:
+                    m_dict[t] = "deny"
+            active_mode = str((self.config.get("agent") or {}).get("mode") or "auto").lower()
+            if active_mode == "plan":
+                perms = self.config.setdefault("permissions", {})
+                for t, val in m_dict.items():
+                    perms[t] = val
+            self.save_config()
+            return
+
+        if p == "bypass off":
+            p = "partial"
         if p not in ("partial", "bypass", "ask all", "custom"):
             p = "partial"
         self.config.setdefault("mode_permission_presets", {})[m] = p

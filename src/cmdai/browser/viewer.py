@@ -1,6 +1,6 @@
 """Standalone Live Browser Viewer HTTP server for CMDAI CODE CLI & TUI.
 
-Styled 1:1 like `cmdai code web` & `/share`:
+Styled 1:1 like `cmdai code --web` & `/share`:
 - Authentic CMDAI CODE block-letter SVG logo in top-left
 - Clear Light default + Obsidian Dark toggle (persisted in localStorage)
 - Rounded `.app-shell` canvas with full-height crisp browser viewport

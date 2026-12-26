@@ -63,11 +63,19 @@ KEYBIND_SPECS: List[Dict[str, Any]] = [
         "show": False,
     },
     {
+        "id": "toggle_steps",
+        "default": "ctrl+o",
+        "action": "toggle_steps",
+        "label": "Fold Steps",
+        "desc": "Fold or open all finished tool steps in chat",
+        "show": False,
+    },
+    {
         "id": "toggle_tools",
         "default": "alt+t",
         "action": "toggle_tools",
-        "label": "Toggle Tools",
-        "desc": "Expand or collapse tool blocks in chat",
+        "label": "Toggle Tool Details",
+        "desc": "Show or hide the full output of tool blocks in chat",
         "show": False,
     },
     {

@@ -159,7 +159,7 @@ def handle_add_local_model():
             print(f"[!] Warning updating config: {e}")
 
     print("\n[✔] Success: Model is ready for use in CMDAI CODE.")
-    print("    Launch the assistant by running: cmdai.bat\n")
+    print("    Launch the assistant by running: cmdai code\n")
     return 0
 
 def handle_mcp(mcp_args: list) -> int:
@@ -176,13 +176,13 @@ def handle_mcp(mcp_args: list) -> int:
         print("=" * 65 + "\n")
         print(f"  Plik konfiguracyjny / Config: {cfg_path}\n")
         print("Użycie / Usage:")
-        print("  cmdai code mcp list                  Lista skonfigurowanych serwerów MCP")
-        print("  cmdai code mcp add <nazwa> --url <url>   Dodanie serwera HTTP (np. xph-docs)")
-        print("  cmdai code mcp add <nazwa> <komenda> [arg...]  Dodanie serwera stdio")
-        print("  cmdai code mcp remove <nazwa>        Usunięcie serwera")
-        print("  cmdai code mcp enable <nazwa>        Włączenie serwera")
-        print("  cmdai code mcp disable <nazwa>       Wyłączenie serwera")
-        print("  cmdai code mcp test <nazwa>          Test połączenia i lista narzędzi")
+        print("  cmdai code --mcp list                  Lista skonfigurowanych serwerów MCP")
+        print("  cmdai code --mcp add <nazwa> --url <url>   Dodanie serwera HTTP (np. xph-docs)")
+        print("  cmdai code --mcp add <nazwa> <komenda> [arg...]  Dodanie serwera stdio")
+        print("  cmdai code --mcp remove <nazwa>        Usunięcie serwera")
+        print("  cmdai code --mcp enable <nazwa>        Włączenie serwera")
+        print("  cmdai code --mcp disable <nazwa>       Wyłączenie serwera")
+        print("  cmdai code --mcp test <nazwa>          Test połączenia i lista narzędzi")
         print()
         return 0
 
@@ -195,7 +195,7 @@ def handle_mcp(mcp_args: list) -> int:
         print(f"  Konfiguracja / Config: {cfg_path}\n")
         if not servers:
             print("  [i] Brak skonfigurowanych serwerów MCP.")
-            print("      Dodaj serwer np.: cmdai code mcp add xph-docs --url http://127.0.0.1:8765/mcp\n")
+            print("      Dodaj serwer np.: cmdai code --mcp add xph-docs --url http://127.0.0.1:8765/mcp\n")
             return 0
 
         print(f"  {'Nazwa / Name':<18} {'Typ':<8} {'Status/URL/Komenda':<32} {'Autostart':<10}")
@@ -214,7 +214,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub == "add":
         if len(mcp_args) < 2:
-            print("[!] Użycie: cmdai code mcp add <nazwa> [--url <url> | <komenda> [args]]")
+            print("[!] Użycie: cmdai code --mcp add <nazwa> [--url <url> | <komenda> [args]]")
             return 1
         name = sanitize_name(mcp_args[1])
         rest = mcp_args[2:]
@@ -252,7 +252,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub in ("remove", "rm", "delete"):
         if len(mcp_args) < 2:
-            print("[!] Użycie: cmdai code mcp remove <nazwa>")
+            print("[!] Użycie: cmdai code --mcp remove <nazwa>")
             return 1
         name = sanitize_name(mcp_args[1])
         if name not in servers:
@@ -268,7 +268,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub in ("enable", "disable"):
         if len(mcp_args) < 2:
-            print(f"[!] Użycie: cmdai code mcp {sub} <nazwa>")
+            print(f"[!] Użycie: cmdai code --mcp {sub} <nazwa>")
             return 1
         name = sanitize_name(mcp_args[1])
         if name not in servers:
@@ -285,7 +285,7 @@ def handle_mcp(mcp_args: list) -> int:
 
     if sub in ("test", "check"):
         if len(mcp_args) < 2:
-            print("[!] Użycie: cmdai code mcp test <nazwa>")
+            print("[!] Użycie: cmdai code --mcp test <nazwa>")
             return 1
         name = sanitize_name(mcp_args[1])
         if name not in servers:
@@ -311,7 +311,7 @@ def handle_mcp(mcp_args: list) -> int:
             print(f"[!] Błąd połączenia z '{name}': {server.error}\n")
             return 1
 
-    print(f"[!] Nieznane polecenie mcp: '{sub}'. Wpisz: cmdai code mcp help")
+    print(f"[!] Nieznane polecenie mcp: '{sub}'. Wpisz: cmdai code --mcp help")
     return 1
 
 
@@ -328,6 +328,12 @@ def main():
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+    from cmdai.cli import is_version_request, normalize_command_flags, version_line
+    sys.argv[1:] = normalize_command_flags(sys.argv[1:])
+    if is_version_request(sys.argv[1:]):
+        print(version_line())
+        return
 
     raw_args = [a.lower() for a in sys.argv[1:]]
     args_joined = " ".join(raw_args)
@@ -368,8 +374,8 @@ def main():
     parser.add_argument("--workdir", default="", help="Target project working directory")
     parser.add_argument("--provider", default="", help="LLM Provider ID")
     parser.add_argument("--model", default="", help="Model ID")
-    parser.add_argument("--port", type=int, default=8787, help="Port for `cmdai code web` (default: 8787)")
-    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in `cmdai code web`")
+    parser.add_argument("--port", type=int, default=8787, help="Port for `cmdai code --web` (default: 8787)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in `cmdai code --web`")
     parser.add_argument("-p", "--prompt", default="", help="Run a single headless prompt and exit")
     parser.add_argument("--resume", "-r", default="", help="Resume a saved session by title or ID")
     parser.add_argument("--continue", dest="continue_session", action="store_true", help="Continue the latest session")
@@ -425,10 +431,10 @@ def main():
     web_target = args.command == "web" or (
         args.command == "code" and str(args.path or "").lower() in ("web", "webui")
     )
-    wants_install = "install" in [str(u).lower() for u in unknown]
+    wants_install = "install" in [str(u).lower() for u in (args.path, *unknown)]
 
     if web_target and wants_install:
-        # `cmdai code web install` - an explicit install, never triggered by
+        # `cmdai code --web install` - an explicit install, never triggered by
         # merely starting the web UI.
         from cmdai.core.web_runner import install_web_ui
         sys.exit(install_web_ui())
@@ -513,16 +519,16 @@ def main():
   \x1b[1;97mUsage\x1b[0m
   \x1b[90m────────────────────────────────────────────────────────────────\x1b[0m
     \x1b[36mcmdai code [dir]\x1b[0m               Launch CMDAI CODE in the workspace
-    \x1b[36mcmdai code tiny [dir]\x1b[0m          Launch inline lightweight terminal mode (no alt-screen)
-    \x1b[36mcmdai code web [--port 8787]\x1b[0m   Launch Rust-hosted CMDAI CODE Web UI locally
-    \x1b[36mcmdai code tunnel\x1b[0m              Open Remote Tunnel (QR + PIN) in a new terminal
-    \x1b[36mcmdai code help\x1b[0m                Show this CLI help without starting TUI
-    \x1b[36mcmdai code doctor\x1b[0m              Run system, GPU, voice & API provider diagnostics
-    \x1b[36mcmdai code editor [file]\x1b[0m       Open the built-in terminal code editor
-    \x1b[36mcmdai code map [dir]\x1b[0m           Interactive AST Mind Map & dependency graph
-    \x1b[36mcmdai code mcp <cmd>\x1b[0m           Manage MCP servers (list, add, remove, test)
-    \x1b[36mcmdai code addlocal\x1b[0m            Import a local .gguf model
-    \x1b[36mcmdai code update\x1b[0m              Pull latest updates & sync dependencies
+    \x1b[36mcmdai code --tiny [dir]\x1b[0m        Launch inline lightweight terminal mode (no alt-screen)
+    \x1b[36mcmdai code --web [--port 8787]\x1b[0m Launch Rust-hosted CMDAI CODE Web UI locally
+    \x1b[36mcmdai code --tunnel\x1b[0m            Open Remote Tunnel (QR + PIN) in a new terminal
+    \x1b[36mcmdai code --help\x1b[0m              Show this CLI help without starting TUI
+    \x1b[36mcmdai code --doctor\x1b[0m            Run system, GPU, voice & API provider diagnostics
+    \x1b[36mcmdai code --editor [file]\x1b[0m     Open the built-in terminal code editor
+    \x1b[36mcmdai code --map [dir]\x1b[0m         Interactive AST Mind Map & dependency graph
+    \x1b[36mcmdai code --mcp <cmd>\x1b[0m         Manage MCP servers (list, add, remove, test)
+    \x1b[36mcmdai code --addlocal\x1b[0m          Import a local .gguf model
+    \x1b[36mcmdai code --update\x1b[0m            Pull latest updates & sync dependencies
     \x1b[36mcmdai --install-launcher\x1b[0m       Install global Windows PATH launcher
 
   \x1b[1;97mHeadless CLI Mode (no TUI)\x1b[0m

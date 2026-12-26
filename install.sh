@@ -45,7 +45,7 @@ install_web_component() {
   fi
   if ! command -v cargo >/dev/null 2>&1; then
     echo "==> Rust/cargo not found - skipping Web UI build." >&2
-    echo "    Install Rust, or run 'cmdai code web' for the exact command." >&2
+    echo "    Install Rust, or run 'cmdai code --web' for the exact command." >&2
     return 1
   fi
   echo "==> Building Web UI ($BRANCH_WEB)..."

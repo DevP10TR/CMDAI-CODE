@@ -37,8 +37,8 @@ COMMANDS_DOC: Dict[str, str] = {
     "/worktree": "Manage isolated git worktrees (list | create [name] | merge <name> | remove <name>)",
     "/git": "Open the git window in a new terminal",
     "/commit": "Write a commit message and commit staged changes in a modal",
-    "/summarizing": "Summarize conversation history into a compact context handoff",
-    "/summarize": "Alias for /summarizing",
+    "/summarize": "Summarize conversation history to free context (/summarize [what to focus on])",
+    "/system": "Choose or write your own system prompt (/system | /system <name> | /system reset)",
     "/ctx": "Inspect context token usage and manage pinned files",
     "/map": "Preview the AST Repo Map sent to the model",
     "/stats": "Session statistics: tokens, response speeds, tool counts",
@@ -251,9 +251,9 @@ def visible_help_categories() -> List[Tuple[str, List[str]]]:
     return out
 
 HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
-    ("Chat & Sessions", ["/new", "/side", "/help", "/sessions", "/summarizing", "/stats", "/usage", "/live", "/share", "/tunnel"]),
+    ("Chat & Sessions", ["/new", "/side", "/help", "/sessions", "/summarize", "/stats", "/usage", "/live", "/share", "/tunnel"]),
     ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
-    ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules"]),
+    ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules", "/system"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),
     ("Configuration & Engine", ["/settings", "/sleep", "/loader", "/update", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),
     ("Keyboard Shortcuts", list(SHORTCUTS_DOC.keys())),

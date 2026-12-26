@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import difflib
 import json
 import os
@@ -18,6 +19,7 @@ import platform
 import queue as std_queue
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -38,6 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
+from cmdai.desktop_bridge.cli_parity import register_cli_parity
 from cmdai.core.capabilities import (
     clean_model_name,
     cycle_order,
@@ -729,8 +732,13 @@ class CliTransferReq(BaseModel):
     paths: Optional[List[str]] = None
 
 
+class WorkspaceRemoveReq(BaseModel):
+    path: str
+
+
 class RulesSaveReq(BaseModel):
     content: str = ""
+    path: Optional[str] = None
 
 
 DEFAULT_VISIBLE_MODELS = [
@@ -937,6 +945,44 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             or (name_low.startswith("tmp") and "/temp/" in low)
         )
 
+    # Projects the user added or took off the list in the web UI, kept between restarts.
+    # In its own folder: every JSON file directly in ~/.cmdai is read as a conversation.
+    projects_file = Path.home() / ".cmdai" / "web" / "projects.json"
+
+    def _load_project_list() -> Dict[str, List[str]]:
+        try:
+            data = json.loads(projects_file.read_text(encoding="utf-8"))
+            return {k: [str(p) for p in data.get(k) or []] for k in ("added", "hidden")}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {"added": [], "hidden": []}
+
+    def _mark_project(path: Path, key: str) -> None:
+        """Move a project to the "added" or "hidden" list."""
+        norm = _norm_ws_path(path)
+        if _is_temp_ws_path(norm) or path.name == "withoutprojectweb" or "/worktrees/" in norm:
+            return
+        data = _load_project_list()
+        updated = {k: [p for p in v if p.lower() != norm.lower()] for k, v in data.items()}
+        updated[key].append(norm)
+        if updated == data:
+            return
+        projects_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = projects_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+        tmp.replace(projects_file)
+
+    def _known_project(path: Optional[str]) -> Path:
+        """The active project, or another one from the project list."""
+        wd: Path = state["workdir"]
+        if not path:
+            return wd
+        target = Path(path).expanduser().resolve()
+        raw_sessions = SessionManager(project_dir=str(wd)).list_sessions(str(wd))
+        known = {w["path"].lower() for w in _discover_workspaces(wd, raw_sessions)}
+        if _norm_ws_path(target).lower() not in known:
+            raise HTTPException(status_code=404, detail="Unknown project")
+        return target
+
     def _format_sessions_summary(raw_sessions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for s in raw_sessions:
@@ -963,7 +1009,10 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         return out
 
     def _discover_workspaces(wd: Path, raw_sessions: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        saved = _load_project_list()
+        hidden = {p.lower() for p in saved["hidden"]}
         candidates_raw: List[Path] = list(state.get("known_workspaces") or [])
+        candidates_raw.extend(Path(p) for p in saved["added"])
         candidates_raw.extend([wd, resolved_root, resolved_root.parent / "CMDAI CODE"])
         if raw_sessions:
             for s in raw_sessions:
@@ -994,6 +1043,8 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                 if not rp_norm or _is_temp_ws_path(rp_norm):
                     continue
                 key = rp_norm.lower()
+                if key in hidden and key != wd_norm.lower():
+                    continue
                 if rp.is_dir() and key not in seen:
                     seen.add(key)
                     out.append(
@@ -1071,6 +1122,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "models_state": providers_payload,
             "sessions": sessions,
             "workspaces": workspaces,
+            "hidden_workspaces": _load_project_list()["hidden"],
             "mcp_servers": mcp_servers,
             "checkpoints": checkpoints,
             "subagents": state["subagents"],
@@ -1123,7 +1175,16 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                 seen.add(cm)
                 raw_ids.append(cm)
 
-        for mid in raw_ids[:160]:
+        if provider_id == "openrouter":
+            # One download up front; the per-model lookups below then read it from memory.
+            from cmdai.core.capabilities import openrouter_catalog
+
+            try:
+                openrouter_catalog(api_key, timeout=8.0)
+            except Exception:
+                pass  # Offline: names alone decide, as before.
+
+        for mid in raw_ids[:1000]:
             try:
                 cap = get_model_capability(mid, provider_id, api_key=api_key, timeout=0.35)
                 has_t = bool(cap.thinking)
@@ -1251,7 +1312,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             state["turn_change_preimages"].pop(p, None)
         return {"ok": not failed, "reverted": reverted, "failed": failed, "remaining": len(state["turn_changes"])}
 
-    @app.get("/api/checkpoints/list")
+    @app.post("/api/agent/respond")
     def agent_respond_approval(payload: Dict[str, Any]) -> Dict[str, Any]:
         req_id = str(payload.get("id") or "").strip()
         decision = payload.get("decision")
@@ -1362,6 +1423,82 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         if not deleted:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"ok": True, "deleted": session_id}
+
+    @app.post("/api/sessions/{session_id}/summarize")
+    def summarize_session(session_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Replace the history the model sees with a summary, like /summarize in the CLI.
+
+        The visible transcript stays. When the model fails, nothing is changed.
+        """
+        from cmdai.agent.runner import refresh_session_repo_map
+        from cmdai.core.custom_extensions import run_pre_compact_hooks
+        from cmdai.core.providers import stream_chat_completion
+        from cmdai.core.resource_limits import (
+            build_summarization_payload,
+            detect_conversation_language,
+            format_compacted_handoff,
+            get_dynamic_context_limit,
+            is_summarization_error_text,
+        )
+
+        wd: Path = state["workdir"]
+        sm = SessionManager(project_dir=str(wd))
+        loaded = sm.load_session(session_id)
+        if not loaded:
+            raise HTTPException(status_code=404, detail="Session not found")
+        messages = list(loaded.get("messages") or [])
+        if len(messages) < 3:
+            raise HTTPException(status_code=400, detail="This conversation is still too short to summarize")
+        mgr = _load_merged_settings(wd, resolved_root)
+        cfg = mgr.config or {}
+        provider = str(body.get("provider") or loaded.get("provider_id") or cfg.get("default_provider") or "")
+        model = str(body.get("model") or loaded.get("model_id") or cfg.get("default_model") or "")
+        if provider in ("local_gguf", "orchestrator"):
+            raise HTTPException(status_code=400, detail="Pick a single API model to summarize, or run /summarize in the CLI")
+        hook_note = run_pre_compact_hooks(str(wd), message_count=len(messages))
+        source = messages + ([{"role": "system", "content": f"[PRE-COMPACT HOOK]\n{hook_note}"}] if hook_note else [])
+        todos = list(loaded.get("todo_list") or [])
+        try:
+            limit = int(get_dynamic_context_limit(model_id=model, provider_id=provider, workdir=str(wd)) or 0)
+        except Exception:
+            limit = 0
+        payload = build_summarization_payload(
+            source,
+            max_budget_tokens=min(12000, max(2500, (limit or 32768) // 6)),
+            todo_list=todos,
+            focus=str(body.get("focus") or ""),
+        )
+        try:
+            text, _ = stream_chat_completion(
+                provider_id=provider,
+                model_id=model,
+                messages=payload,
+                api_key=mgr.get_api_key(provider),
+                generation_params={"temperature": 0.3, "max_tokens": 1024, "reasoning_level": "off"},
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"The model couldn't summarize: {exc}")
+        if is_summarization_error_text(text):
+            raise HTTPException(status_code=502, detail=f"The model couldn't summarize: {str(text or 'empty answer').strip()[:160]}")
+        lang = detect_conversation_language(messages)
+        summary = format_compacted_handoff(text, lang=lang, todo_list=todos).strip()
+        goal = messages[0].get("content") or ""
+        if isinstance(goal, list):
+            goal = " ".join(str(p.get("text") or "") for p in goal if isinstance(p, dict))
+        intro = "Poprzednie ustalenia i cel projektu:" if lang == "pl" else "Earlier decisions and the project goal:"
+        transcript = list(loaded.get("transcript") or [])
+        transcript.append({"kind": "tool", "tool": "summarizing", "target": "", "result": {"success": True, "summary": summary, "content": summary}})
+        sm.save_session(
+            session_id=session_id,
+            messages=[{"role": "user", "content": f"{intro}\n{str(goal)[:300]}"}, {"role": "assistant", "content": summary}],
+            model_id=str(loaded.get("model_id") or model),
+            provider_id=str(loaded.get("provider_id") or provider),
+            title=str(loaded.get("title") or "Conversation"),
+            agent_mode=str(loaded.get("agent_mode") or "code"),
+            transcript=transcript,
+        )
+        refresh_session_repo_map(session_id)
+        return {"ok": True, "summary": summary}
 
     @app.post("/api/sessions/{session_id}/truncate")
     def truncate_session_turn(session_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1606,6 +1743,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         if not target.is_dir():
             raise HTTPException(status_code=400, detail=f"Directory not found: {req.workdir}")
         state["workdir"] = target
+        _mark_project(target, "added")
         known = list(state.get("known_workspaces") or [])
         if target not in known:
             known.append(target)
@@ -1617,6 +1755,59 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "git": _git_status_summary(target, resolved_root),
             "workspaces": _discover_workspaces(target),
         }
+
+    @app.post("/api/workspace/remove")
+    def workspace_remove(req: WorkspaceRemoveReq) -> Dict[str, Any]:
+        """Take a project off the list. Its files and conversations stay."""
+        target = _known_project(req.path)
+        if target == Path(state["workdir"]).resolve():
+            raise HTTPException(status_code=400, detail="This project is open. Open another one first.")
+        _mark_project(target, "hidden")
+        return {"ok": True}
+
+    @app.get("/api/projects")
+    def list_projects() -> Dict[str, Any]:
+        wd: Path = state["workdir"]
+        raw_sessions = SessionManager(project_dir=str(wd)).list_sessions(str(wd))
+        stats: Dict[str, Dict[str, Any]] = {}
+        for s in raw_sessions:
+            entry = stats.setdefault(_norm_ws_path(s.get("directory")).lower(), {"count": 0, "ts": 0.0, "last": ""})
+            entry["count"] += 1
+            ts = float(s.get("last_written_ts") or s.get("updated_ts") or 0)
+            if ts > entry["ts"]:
+                entry.update(ts=ts, last=str(s.get("relative_time") or ""))
+        projects = [
+            {**w, **stats.get(w["path"].lower(), {"count": 0, "ts": 0.0, "last": ""})}
+            for w in _discover_workspaces(wd, raw_sessions)
+        ]
+        projects.sort(key=lambda w: (not w["active"], -w["ts"], w["name"].lower()))
+        return {"ok": True, "projects": projects}
+
+    @app.get("/api/fs/dirs")
+    def list_folders(path: str = "") -> Dict[str, Any]:
+        """Folder names for the project picker. Never lists files."""
+        if path == "/" and os.name == "nt":
+            drives = [f"{d}:/" for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{d}:/")]
+            return {"ok": True, "path": "/", "parent": None, "dirs": [{"name": d, "path": d} for d in drives]}
+        target = Path(path).expanduser() if path else Path(state["workdir"]).parent
+        if not target.is_absolute() or not target.is_dir():
+            raise HTTPException(status_code=404, detail="Folder not found")
+        target = target.resolve()
+        dirs = []
+        try:
+            with os.scandir(target) as it:
+                for e in it:
+                    try:
+                        if e.is_dir() and not e.name.startswith((".", "$")):
+                            dirs.append({"name": e.name, "path": _norm_ws_path(e.path)})
+                    except OSError:
+                        continue
+        except OSError:
+            raise HTTPException(status_code=403, detail="This folder can't be opened")
+        dirs.sort(key=lambda d: d["name"].lower())
+        at_root = target.parent == target
+        parent = ("/" if os.name == "nt" else None) if at_root else _norm_ws_path(target.parent)
+        return {"ok": True, "path": _norm_ws_path(target), "parent": parent, "dirs": dirs}
 
     @app.get("/api/project/details")
     def project_details(path: Optional[str] = None) -> Dict[str, Any]:
@@ -1694,10 +1885,16 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                     "desc": _first_desc(rf, "Project instruction file"),
                 })
 
+        key = _norm_ws_path(target).lower()
+        raw_sessions = [
+            s for s in SessionManager(project_dir=str(wd)).list_sessions(str(wd))
+            if _norm_ws_path(s.get("directory")).lower() == key
+        ]
         return {
             "ok": True,
             "path": _norm_ws_path(target),
             "name": target.name or str(target),
+            "sessions": _format_sessions_summary(raw_sessions[:100]),
             "folders": [{"name": target.name or str(target), "path": _norm_ws_path(target)}],
             "customizations": customizations,
             "skills": skills,
@@ -1767,7 +1964,10 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             mgr.config.setdefault("editor", {})["format_on_save"] = bool(req.format_on_save)
         if req.shell is not None and req.shell.strip():
             mgr.config.setdefault("terminal", {})["shell"] = req.shell.strip()
-        if req.provider:
+        # Saving a key or URL names the provider it belongs to; that must not
+        # also make it the active one.
+        editing_credentials = req.api_key is not None or req.base_url is not None
+        if req.provider and (req.model or not editing_credentials):
             mgr.config["default_provider"] = req.provider
             mgr.config.setdefault("settings", {})["default_provider"] = req.provider
         if req.model:
@@ -1825,24 +2025,28 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             mgr.config.setdefault("agent", {})["mode"] = req.mode
         if req.reasoning_level:
             mgr.config.setdefault("generation", {})["reasoning_level"] = req.reasoning_level
-        if req.api_key is not None and req.api_key.strip():
-            mgr.config.setdefault("api_keys", {})[req.provider] = req.api_key.strip()
+        new_key = (req.api_key or "").strip()
+        if new_key:
+            mgr.config.setdefault("api_keys", {})[req.provider] = new_key
         mgr.save_config()
+        if not new_key:
+            # Picking a model changes no list. Asking every provider again took seconds.
+            return {"ok": True}
         _invalidate_providers_cache()
         return {"ok": True, "models_state": _build_providers_payload(mgr, force_refresh=True)}
 
     @app.get("/api/rules")
-    def get_rules_studio() -> Dict[str, Any]:
+    def get_rules_studio(path: Optional[str] = None) -> Dict[str, Any]:
         from cmdai.agent.runner import inspect_project_rules
 
-        wd: Path = state["workdir"]
+        wd = _known_project(path)
         return {"ok": True, **inspect_project_rules(str(wd))}
 
     @app.post("/api/rules")
     def save_rules_studio(req: RulesSaveReq) -> Dict[str, Any]:
         from cmdai.agent.runner import inspect_project_rules
 
-        wd: Path = state["workdir"]
+        wd = _known_project(req.path)
         target = wd / "AGENTS.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         normalized = str(req.content or "").replace("\r\n", "\n")
@@ -1859,6 +2063,32 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         if data is None:
             data = _python_tree_fallback(wd, limit=limit)
         return _filter_tree_payload(data)
+
+    @app.get("/api/image")
+    def chat_image(path: str = Query(...)) -> FileResponse:
+        """A picture for the chat: from the project or a screenshot the agent took."""
+        types = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+            ".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml",
+        }
+        wd: Path = state["workdir"]
+        target = (wd / path).resolve()  # an absolute path stays as it is
+        temp = Path(tempfile.gettempdir())
+        roots = (wd, Path.home() / ".cmdai" / "screenshots", temp / "cmdai_browser_shots", temp / "cmdai_screenshots")
+        if not any(is_within(str(root.resolve()), str(target)) for root in roots):
+            raise HTTPException(status_code=403, detail="Only images from the project can be shown")
+        if target.suffix.lower() not in types or not target.is_file():
+            raise HTTPException(status_code=404, detail="Image not found")
+        return FileResponse(
+            str(target),
+            media_type=types[target.suffix.lower()],
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+                # An SVG opened on its own must not run scripts.
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            },
+        )
 
     @app.get("/api/editor/file")
     def editor_read_file(path: str = Query(...)) -> Dict[str, Any]:
@@ -2597,6 +2827,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                             ask_handler=_ask_handler,
                         )
                         runtime_ref["obj"] = runtime
+                        runtime.shows_images = True
                         if req.session_id:
                             try:
                                 existing_sess = SessionManager(project_dir=str(wd)).load_session(req.session_id)
@@ -2930,6 +3161,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                                 on_tool_stream=_on_tool_stream,
                                 on_subagent_event=_on_subagent_event,
                                 on_shot_captured=_on_shot_captured,
+                                on_context=lambda n: loop.call_soon_threadsafe(q.put_nowait, ("context", {"messages": n})),
                                 max_steps=max(15, max_steps_cfg),
                                 images=saved_image_paths,
                             )
@@ -3149,6 +3381,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "provider": cfg_data.get("voice_provider", "local"),
             "model": cfg_data.get("voice_model", "large-v3-turbo"),
             "language": cfg_data.get("voice_language", "auto"),
+            "mode": cfg_data.get("voice_mode", "live"),
         }
 
     @app.post("/api/voice/config")
@@ -3271,24 +3504,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
 
     # ---------------- FULL CLI PARITY ENDPOINTS ----------------
 
-    _DEFAULT_SYSTEM_PROMPTS = [
-        {
-            "name": "Code Agent (Standard)",
-            "text": "You are CMDAI CODE, an autonomous terminal AI programming agent running on Windows. Help the user analyze, write, debug, and test code accurately.",
-        },
-        {
-            "name": "Senior Software Architect",
-            "text": "You are a Senior Principal Software Engineer. Focus on modular system design, clean architecture, performance, security, and enterprise engineering best practices.",
-        },
-        {
-            "name": "Code Reviewer & Security Analyst",
-            "text": "You are an expert security and code reviewer. Analyze code for bugs, logic errors, edge cases, vulnerabilities, and optimization opportunities.",
-        },
-        {
-            "name": "Concise Minimalist",
-            "text": "Answer with extreme brevity and precision. Output code directly with minimal prose and zero unnecessary filler.",
-        },
-    ]
+    from cmdai.core.system_prompts import DEFAULT_SYSTEM_PROMPTS as _DEFAULT_SYSTEM_PROMPTS
 
     @app.post("/api/providers/{provider_id}/models/add")
     def api_add_custom_model(provider_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3415,6 +3631,12 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         from cmdai.core.custom_extensions import list_custom_commands, load_hooks
         wd = str(state["workdir"])
         return {"ok": True, "commands": list_custom_commands(wd), "hooks": load_hooks(wd)}
+
+    @app.post("/api/extensions/custom/expand")
+    def api_custom_command_expand(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from cmdai.core.custom_extensions import get_custom_command_body
+        body = get_custom_command_body(str(state["workdir"]), str(payload.get("name") or "").lstrip("/"), str(payload.get("arg") or ""))
+        return {"ok": body is not None, "prompt": body or ""}
 
     @app.post("/api/extensions/custom/command")
     def api_custom_command_save(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3579,7 +3801,11 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         cfg = mgr.config or {}
         provider = str(cfg.get("default_provider") or "openrouter")
         model = str(cfg.get("default_model") or "")
-        sys_p = get_agent_system_prompt(str(wd), mode=_normalize_mode((cfg.get("agent") or {}).get("mode")))
+        from cmdai.core.system_prompts import with_active_prompt
+        sys_p = with_active_prompt(cfg, get_agent_system_prompt(
+            str(wd), mode=_normalize_mode((cfg.get("agent") or {}).get("mode")),
+            native_tools=provider not in ("local_gguf", "localllmapi"),
+        ))
         rules_info = inspect_project_rules(wd)
         mem_txt = format_memory_for_prompt(str(wd)) or ""
 
@@ -3610,6 +3836,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "limit": limit,
             "total_tokens": total,
             "pct": round(min(100.0, (total / max(1, limit)) * 100.0), 1),
+            "compact_at": max(50, min(95, int((cfg.get("session") or {}).get("auto_compact_threshold", 85) or 85))),
             "breakdown": [
                 {"label": "System Prompt & Tools", "tokens": sys_toks},
                 {"label": "Conversation Messages", "tokens": msg_toks},
@@ -3661,6 +3888,16 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                 cur["tokens"] += mtok
                 cur["sessions"] += int(mv.get("sessions") or 0)
         models_list = sorted(models_agg.values(), key=lambda x: x["tokens"], reverse=True)
+        best_streak = run = 0
+        prev = None
+        for key in sorted(day_totals):
+            try:
+                day = datetime.date.fromisoformat(key)
+            except ValueError:
+                continue
+            run = run + 1 if prev is not None and (day - prev).days == 1 else 1
+            best_streak = max(best_streak, run)
+            prev = day
         return {
             "ok": True,
             "total_tokens": in_tok + out_tok,
@@ -3670,7 +3907,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "tool_calls": tool_calls,
             "messages": messages,
             "active_days": len(days),
-            "best_streak": min(len(days), 11) if days else 0,
+            "best_streak": best_streak,
             "avg_speed": round(speed_sum / speed_cnt, 1) if speed_cnt else 0.0,
             "favorite_model": models_list[0]["name"] if models_list else "active",
             "models": models_list[:15],
@@ -3805,6 +4042,8 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                     pass
         state["share_procs"] = []
         return {"ok": True, "stopped": stopped}
+
+    register_cli_parity(app, state, resolved_root, _load_merged_settings)
 
     ui_dir = resolved_root / "web" / "ui"
     if not ui_dir.is_dir():

@@ -7,10 +7,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
-try:
-    import requests
-except ImportError:
-    requests = None
+from .lazy_import import lazy_module
+
+requests = lazy_module("requests")
 from .capabilities import (
     THINKING_OFF,
     budget_for,
@@ -616,7 +615,16 @@ def _merge_catalog_facts(provider_id: str, models: List[Dict[str, Any]]) -> List
     return out
 
 
-def fetch_remote_models(provider_id: str, api_key: str = "") -> List[Dict[str, Any]]:
+def fetch_remote_models(*args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+    """`_fetch_remote_models`, with what it learns about the models saved once at the end."""
+    from .capabilities import _CACHE
+    from .resource_limits import _METADATA_CACHE
+
+    with _CACHE.batch(), _METADATA_CACHE.batch():
+        return _fetch_remote_models(*args, **kwargs)
+
+
+def _fetch_remote_models(provider_id: str, api_key: str = "") -> List[Dict[str, Any]]:
     if provider_id == "opencode_zen":
         provider_id = "opencode"
     if provider_id in ("opencode_local", "local_opencode"):
@@ -1054,6 +1062,48 @@ def is_retryable_api_error_text(text: str) -> bool:
             if f"[{code}]" in s[:28]:
                 return True
     return False
+
+
+def _with_text_tools(
+    messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]
+) -> List[Dict[str, Any]]:
+    """Add the tool list as text for a request that goes out without `tools`."""
+    from ..agent.tool_specs import text_tool_instructions
+
+    if not tools:
+        return messages
+    note = text_tool_instructions(tools)
+    out = list(messages or [])
+    if out and isinstance(out[0], dict) and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+        out[0] = {**out[0], "content": f"{out[0]['content']}\n\n{note}"}
+    else:
+        out.insert(0, {"role": "system", "content": note})
+    return out
+
+
+# Tools whose results the agent still relies on later in the task.
+_ANTHROPIC_KEPT_TOOLS = ("todo", "memory", "exit_plan_mode", "enter_plan_mode")
+
+
+def _add_anthropic_context_editing(payload: Dict[str, Any], headers: Dict[str, str]) -> None:
+    """Ask the API to clear old tool results, the same way `trim_history` does for others."""
+    from .history_trim import trimming_enabled
+
+    if not payload.get("tools") or not trimming_enabled():
+        return
+    names = {t.get("name") for t in payload["tools"]}
+    edit: Dict[str, Any] = {
+        "type": "clear_tool_uses_20250919",
+        "trigger": {"type": "input_tokens", "value": 60000},
+        "keep": {"type": "tool_uses", "value": 3},
+        # Every clearing breaks the prompt cache, so clear a lot at once.
+        "clear_at_least": {"type": "input_tokens", "value": 15000},
+    }
+    kept = [n for n in _ANTHROPIC_KEPT_TOOLS if n in names]
+    if kept:
+        edit["exclude_tools"] = kept
+    payload["context_management"] = {"edits": [edit]}
+    headers["anthropic-beta"] = "context-management-2025-06-27"
 
 
 def _prepare_openai_messages(
@@ -1516,6 +1566,13 @@ def _build_anthropic_payload(
 
     mt = int(params.get("max_tokens") or 0)
     max_tokens = mt if mt > 0 else 8192
+    # Cache the conversation too, not only the system prompt: the next step
+    # re-sends all of it.
+    last_block = anth_messages[-1]["content"][-1]
+    if last_block.get("type") in ("text", "tool_result", "tool_use", "image") and (
+        last_block.get("type") != "text" or str(last_block.get("text") or "").strip()
+    ):
+        anth_messages[-1]["content"][-1] = {**last_block, "cache_control": {"type": "ephemeral"}}
     payload: Dict[str, Any] = {
         "model": model_id,
         "messages": anth_messages,
@@ -1614,12 +1671,22 @@ def _stream_anthropic_messages(
         reasoning_level=reasoning_level,
         tools=tools,
     )
+    _add_anthropic_context_editing(payload, headers)
 
     try:
         req_timeout = params.get("stream_timeout") or (15.0, 300.0)
         resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
         if resp is None:
             return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
+        if resp.status_code in (400, 422) and "context_management" in payload and any(
+            k in (resp.text or "").lower() for k in ("context_management", "context-management", "clear_tool", "anthropic-beta", "extra inputs")
+        ):
+            # A proxy or an older model without this beta: send the plain request.
+            payload.pop("context_management", None)
+            headers.pop("anthropic-beta", None)
+            resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
+            if resp is None:
+                return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
 
         _vision_err_keys = ("image", "vision", "multimodal", "attachment", "media", "content type", "unsupported content")
         _a_err_l = (resp.text or "").lower()
@@ -1648,14 +1715,18 @@ def _stream_anthropic_messages(
                 changed = True
             if "tools" in payload and "tool" in err_l:
                 payload.pop("tools", None)
-                payload["messages"] = _build_anthropic_payload(
+                payload.pop("context_management", None)
+                headers.pop("anthropic-beta", None)
+                plain = _build_anthropic_payload(
                     model_id=model_id,
-                    messages=messages,
+                    messages=_with_text_tools(messages, tools),
                     params=params,
                     cap=cap,
                     reasoning_level=reasoning_level,
                     tools=None,
-                )["messages"]
+                )
+                payload["messages"] = plain["messages"]
+                payload["system"] = plain["system"]
                 changed = True
             if changed:
                 req_timeout = params.get("stream_timeout") or (15.0, 300.0)
@@ -1957,6 +2028,8 @@ def stream_chat_completion(
         headers["x-api-key"] = api_key
 
     use_native_tools = bool(tools and provider_id not in ("local_gguf", "localllmapi"))
+    if tools and not use_native_tools:
+        messages = _with_text_tools(messages, tools)
     clean_messages = _prepare_openai_messages(messages, use_native_tools=use_native_tools)
 
     payload: Dict[str, Any] = {
@@ -2089,6 +2162,8 @@ def stream_chat_completion(
             if provider_id == "localllmapi" or (resp.status_code in (400, 422) and "tool" in raw_err_low):
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
+                if use_native_tools:
+                    messages = _with_text_tools(messages, tools)
                 payload["messages"] = _prepare_openai_messages(messages, use_native_tools=False)
             resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
             if resp is None:

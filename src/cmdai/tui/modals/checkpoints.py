@@ -370,7 +370,7 @@ class CheckpointsModal(ModalScreen[None]):
         self.query_one("#checkpoints-list").styles.display = "none"
         self.query_one("#diff-view-pane").styles.display = "block"
 
-        entries = _split_diff_by_file(cp.diff or "")
+        entries = _split_diff_by_file(self.manager.load_diff(cp))
         if not entries:
             entries = [
                 {"path": p, "added": 0, "removed": 0, "hunks": 0, "text": []}

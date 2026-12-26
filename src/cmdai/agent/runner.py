@@ -6,7 +6,9 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..core.history_trim import is_cleared_text
 from ..core.path_utils import normalize_separators
+from ..core.tool_output import FAILED_OUTPUT_CHARS, cap_tool_text, head_tail, page_file_content
 from ..mcp.client import (
     PERM_DESTRUCTIVE,
     PERM_READ,
@@ -38,6 +40,34 @@ from .tools import (
     tool_git_status,
     tool_git_diff,
 )
+
+
+_COMMAND_NAMES = frozenset({"command", "shell", "bash", "terminal", "sh", "cmd", "run_command"})
+
+# Text-mode models tend to stop or repeat themselves after a tool result. Native
+# tool calling does not need the reminder; `strip_tool_result_hint` removes it.
+TOOL_RESULT_HINT = (
+    "[Proceed with the next step or final answer based on the tool result. "
+    "Do NOT repeat previous messages.]"
+)
+
+
+def strip_tool_result_hint(text: str) -> str:
+    """Drop the trailing reminder from a result sent as a native tool message."""
+    return text.removesuffix(TOOL_RESULT_HINT).rstrip("\n")
+
+
+def _has_cleared_text(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_has_cleared_text(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_cleared_text(v) for v in value)
+    if isinstance(value, str) and value.lstrip().startswith("[{"):
+        try:
+            return _has_cleared_text(json.loads(value))
+        except ValueError:
+            return False
+    return is_cleared_text(value)
 
 
 _HALLUCINATED_TURN_RE = re.compile(
@@ -371,7 +401,7 @@ class AgentRunner:
     def _mcp_list_servers(self) -> Dict[str, Any]:
         """`<tool:mcp />` - always visible to the model, lists what exists.
 
-        Sent as fields, not as the ASCII table `cmdai mcp list` prints. The
+        Sent as fields, not as the ASCII table `cmdai code --mcp list` prints. The
         table is for a person; a model handed it spends a turn working out
         that "-  xph  connected  10 tools" means a server with ten tools,
         and a model that gets this wrong tends to invent tool names.
@@ -379,7 +409,7 @@ class AgentRunner:
         if not self.mcp:
             return {"success": False, "servers": [],
                     "error": ("MCP is not configured, so there is nothing to list. "
-                              "The user can add a server with `cmdai mcp add`. "
+                              "The user can add a server with `cmdai code --mcp add`. "
                               "Do not retry this tool and do not invent a server "
                               "name."),
                     "kind": "mcp_not_configured"}
@@ -392,7 +422,7 @@ class AgentRunner:
             return {"success": False, "servers": [],
                     "error": ("No MCP servers are configured, so no MCP tool can "
                               "be called. The user can add one with "
-                              "`cmdai mcp add`. Do not retry and do not invent a "
+                              "`cmdai code --mcp add`. Do not retry and do not invent a "
                               "server or tool name."),
                     "kind": "mcp_no_servers"}
         usable = [s["name"] for s in servers if s.get("usable")]
@@ -537,7 +567,8 @@ class AgentRunner:
         if permission == PERM_READ:
             return True, ""
 
-        if str(getattr(self.ctx, "mode", "auto") or "auto").lower().strip() == "auto":
+        mode_low = str(getattr(self.ctx, "mode", "auto") or "auto").lower().strip()
+        if mode_low == "auto" or self._is_mode_bypass(mode_low):
             return True, ""
 
         if permission == PERM_DESTRUCTIVE:
@@ -1198,6 +1229,29 @@ class AgentRunner:
 
     _CMD_ALIASES = ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command")
 
+    def _is_mode_bypass(self, mode: str) -> bool:
+        """Return True when bypass is enabled for the given mode."""
+        mode_low = str(mode or "auto").lower().strip()
+        ctx = getattr(self, "ctx", None)
+        ctx_perms = getattr(ctx, "permissions", None) if ctx is not None else None
+        if isinstance(ctx_perms, dict) and ctx_perms:
+            tools = ("read", "ls", "glob", "search", "write", "edit", "command")
+            return all(str(ctx_perms.get(t, "")).lower().strip() == "allow" for t in tools)
+        try:
+            from ..core.settings import get_settings
+            if get_settings().is_mode_bypass(mode_low):
+                return True
+        except Exception:
+            pass
+        workdir = getattr(ctx, "workdir", self.workdir) if ctx is not None else self.workdir
+        try:
+            from ..core.settings import SettingsManager
+            if SettingsManager(workdir).is_mode_bypass(mode_low):
+                return True
+        except Exception:
+            pass
+        return False
+
     def check_tool_permission(self, tool_name: str, args: Dict[str, Any], mode: str) -> str:
         """Evaluate granular permission: returns 'allow', 'ask', or 'deny'."""
         import fnmatch
@@ -1210,23 +1264,27 @@ class AgentRunner:
             if mode_low == "plan" and act in ("add", "remove", "clear"):
                 return "deny"
             return "allow"
+        if self._is_mode_bypass(mode_low):
+            return "allow"
 
         ctx = getattr(self, "ctx", None)
         workdir = getattr(ctx, "workdir", self.workdir) if ctx is not None else self.workdir
         out_of_workspace = False
-        try:
-            from ..core.sandbox import is_out_of_workspace_tool
-            out_of_workspace, _ = is_out_of_workspace_tool(name, args or {}, workdir)
-        except Exception:
-            out_of_workspace = False
+        # Auto mode never prompts, inside or outside the workspace, so the
+        # boundary only matters for the other modes. Explicit 'deny' still applies.
+        if mode_low != "auto":
+            try:
+                from ..core.sandbox import is_out_of_workspace_tool
+                out_of_workspace, _ = is_out_of_workspace_tool(name, args or {}, workdir)
+            except Exception:
+                out_of_workspace = False
 
         def _resolve_decision(dec: str) -> str:
             d = str(dec or "").lower().strip()
             if d not in ("allow", "ask", "deny"):
                 d = "ask"
-            # In auto mode, only allow silently when staying inside the working directory.
-            # Leaving the workspace enforces allow / ask / deny rules.
-            if mode_low == "auto" and d == "ask" and not out_of_workspace:
+            # Auto mode never asks: 'ask' means go ahead, only 'deny' stops a tool.
+            if mode_low == "auto" and d == "ask":
                 return "allow"
             # In code mode, file edits inside the workspace flow to the live
             # ApprovalBar + post-turn Approve/Remove rollback instead of blocking
@@ -1241,8 +1299,10 @@ class AgentRunner:
             perms = dict(ctx_perms)
         else:
             try:
-                from ..core.settings import SettingsManager
-                cfg = SettingsManager(getattr(ctx, "workdir", self.workdir) if ctx is not None else self.workdir).config
+                from ..core.settings import get_settings, SettingsManager
+                cfg = get_settings().config or {}
+                if not isinstance(cfg.get("permissions"), dict) and not isinstance(cfg.get("permissions_by_mode"), dict):
+                    cfg = SettingsManager(getattr(ctx, "workdir", self.workdir) if ctx is not None else self.workdir).config
                 base_perms = cfg.get("permissions")
                 mode_perms = (cfg.get("permissions_by_mode") or {}).get(mode_low)
                 if isinstance(base_perms, dict) or isinstance(mode_perms, dict):
@@ -1344,6 +1404,17 @@ class AgentRunner:
                     "call, 4-8 steps, each step naming the file it touches) and then write "
                     "the plan out for the user: Goal / Files to create / Files to change / "
                     "Steps / How to verify. The plan is executed later, in Code mode."
+                ),
+            }
+
+        # Old arguments are cleared from the copy of the history the model sees.
+        # A model that copies the clearing note back would destroy the file.
+        if name in ("write", "edit", "multi_edit", "multiedit") and _has_cleared_text(args):
+            return {
+                "success": False,
+                "error": (
+                    "the content is only a note about cleared history, not real text. "
+                    "Read the file again and send the full content."
                 ),
             }
 
@@ -1889,7 +1960,11 @@ class AgentRunner:
                     self.on_tool_start("ask", question)
 
                 answer = ""
-                if self.ask_handler:
+                if str(mode or "auto").lower().strip() == "auto":
+                    # Auto mode never waits for the user.
+                    answer = ("AUTO MODE: the user is not asked. Choose the most sensible "
+                              "option yourself, state the assumption briefly and continue.")
+                elif self.ask_handler:
                     answer = self.ask_handler(question, options)
                 else:
                     answer = "Interactive confirmation modal unavailable"
@@ -2550,7 +2625,8 @@ class AgentRunner:
                 dumped = json.dumps(res, default=str, ensure_ascii=False)
             except Exception:
                 dumped = str(res)
-            return f'<tool_response name="{name}">\n{dumped}\n</tool_response>\n[Proceed with the next step or final answer based on the tool result. Do NOT repeat previous messages.]'
+            dumped = cap_tool_text(dumped, name, self.workdir)
+            return f'<tool_response name="{name}">\n{dumped}\n</tool_response>\n{TOOL_RESULT_HINT}'
 
     def _format_tool_result_impl(self, tool_name: str, res: Dict[str, Any]) -> str:
         name = tool_name.lower().strip()
@@ -2572,6 +2648,17 @@ class AgentRunner:
         # agent nothing it could act on.
         if name == "subagent":
             pass
+        elif name in _COMMAND_NAMES and not res.get("success", True) and (
+            res.get("returncode") is not None or res.get("stdout")
+        ):
+            # Without the output the model only knew that something failed and
+            # had to spend more calls to find out what.
+            reason = res.get("error") or f"command exited with code {res.get('returncode')}"
+            output = "\n".join(str(res[k]) for k in ("stdout", "stderr") if res.get(k)).strip()
+            return (
+                f'<tool_response name="{name}">ERROR: {reason}\n'
+                f"Output:\n{head_tail(output, FAILED_OUTPUT_CHARS) or '(no output)'}</tool_response>"
+            )
         elif not res.get("success", True) or "error" in res:
             err = res.get("error") or res.get("stderr") or "Execution failed"
             missing = res.get("missing")
@@ -2591,7 +2678,15 @@ class AgentRunner:
         if name == "read":
             lines.append(f"File: {res.get('path')}")
             lines.append(f"Total lines: {res.get('total_lines')}")
-            lines.append(f"```\n{res.get('content', '')}\n```")
+            start_s = str(res.get("line_range") or "1").split("-")[0]
+            page, notice = page_file_content(
+                str(res.get("content") or ""),
+                int(start_s) if start_s.isdigit() else 1,
+                int(res.get("total_lines") or 0),
+            )
+            if notice:
+                lines.append(notice)
+            lines.append(f"```\n{page}\n```")
         elif name in ("edit", "multi_edit", "write"):
             lines.append(f"Successfully modified: {res.get('path')}")
             if "lines" in res:
@@ -2602,7 +2697,7 @@ class AgentRunner:
                 lines.append(f"\n{res['diagnostics']}\nACTION REQUIRED: Review and fix the diagnostic issues above using <tool:edit> before concluding.")
             if res.get("test_status"):
                 lines.append(f"\n{res['test_status']}")
-        elif name in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command"):
+        elif name in _COMMAND_NAMES:
             if res.get("background"):
                 lines.append(
                     f"Command '{res.get('cmd', '')}' is running in the background "
@@ -2803,9 +2898,10 @@ class AgentRunner:
             clean_res = {k: v for k, v in res.items() if k not in ("diff_entries",)}
             lines.append(json.dumps(clean_res, indent=2, ensure_ascii=False))
 
-        lines.append('</tool_response>')
-        lines.append('[Proceed with the next step or final answer based on the tool result. Do NOT repeat previous messages.]')
-        return "\n".join(str(l) if not isinstance(l, str) else l for l in lines)
+        body = "\n".join(str(l) for l in lines[1:])
+        if name != "read":
+            body = cap_tool_text(body, name, self.workdir)
+        return f"{lines[0]}\n{body}\n</tool_response>\n{TOOL_RESULT_HINT}"
 
 
 # The checklist rule is the same in both writing modes, so it is written once.
@@ -2813,7 +2909,7 @@ class AgentRunner:
 # the context and the agent starts the next task from scratch.
 _CHECKLIST_RULE = (
     "- If a checklist exists (from PLAN mode), it is your work order: execute it step "
-    "by step, mark each finished step with <tool:todo action=\"done\" index=\"N\" />, "
+    "by step, mark each finished step with <tool:todo action=\"done\" index=\"N\" /> (the first step is 0), "
     "and do not end the turn while steps remain.\n"
 )
 
@@ -2856,73 +2952,137 @@ _PLAN_TOOLS_BLOCK = (
     "8. Plan/Todo Tracker: <tool:todo action=\"set\" todos=\"step one|step two|step three\" /> - "
     "that is how you record the plan. 'set' replaces the checklist, 'add' appends one "
     "step, 'done' marks a finished step.\n"
-    "9. Spawn Subagent: <tool:subagent name=\"Role\" system=\"instructions for the subagent\">the task it must do</tool:subagent>\n"
     "\n"
     "NOT AVAILABLE IN PLAN MODE: Write File, Edit File and Run Command. Calling them does "
     "not work - the app answers with an error and the step is wasted. Never call "
     "<tool:write>, <tool:edit> or <tool:command> in this mode.\n"
 )
 
+# Every response re-sends the whole conversation, so two reads in one response
+# cost half as much as two reads in two responses.
+_BATCHING_RULES = (
+    "- BATCH INDEPENDENT CALLS: when you need several files, listings or searches, request all of them in ONE response. Wait for a result only when the next call depends on it.\n"
+    "- READ ONLY WHAT YOU NEED: find the place with search first, then read that range with `lines`. Do not re-read content you already have.\n"
+    "- COMMENT AS YOU GO: before each new group of tool calls write one short sentence to the user, in their language, saying what you just found or what you will do next, then make the calls in the same response. Comment on the group, not on every single call.\n"
+)
+
 _PLAN_DIRECTIVES_BLOCK = (
     "\nEXECUTION DIRECTIVES:\n"
     "- CRITICAL (ANTI-STALLING): You are an autonomous agent, NOT a chatbot. Never output only a statement of intent without immediately invoking the required tool in the same response.\n"
-    "- INTERLEAVED EXPLANATIONS & ACTIONS: say in one sentence what you are looking at "
-    "before each tool call, so the user can follow the investigation.\n"
-    "- STRUCTURE: Explain briefly what you are checking before each <tool:...>, then summarize what you found and present the plan. Do NOT dump a wall of tools without explanations, and never output literal bracket placeholders.\n"
+    + _BATCHING_RULES +
+    "- Summarize what you found and present the plan. Never output literal bracket placeholders.\n"
     "- ONE CHECKLIST CALL: record the plan with a single <tool:todo action=\"set\" ... /> "
     "call, after the investigation and before your summary.\n"
     "- STOP AFTER THE PLAN: no tool call after the checklist, and no second checklist.\n"
 )
 
 
-def _full_tools_block(vision: bool) -> str:
-    """The complete tool list, for the modes where nothing is blocked."""
+def _full_tools_block(vision: bool, allow_ask: bool = False) -> str:
+    """The complete text-tag tool list, for the modes where nothing is blocked."""
     return (
         "AVAILABLE TOOLS:\n"
-        "1. Write File: <tool:write path=\"relative/path.ext\">file content here</tool:write>\n"
-        "2. Read File: <tool:read path=\"relative/path.ext\" lines=\"1-100\" />\n"
-        "3. Edit File: <tool:edit path=\"file.ext\" old=\"exact old snippet\">new replacement snippet</tool:edit> (or <tool:multi_edit path=\"file.ext\">[{\"old\":\"...\",\"new\":\"...\"}]</tool:multi_edit> for multiple edits)\n"
-        "4. List Directory: <tool:ls path=\".\" />\n"
-        "5. Find Files: <tool:glob pattern=\"*.*\" dir=\".\" />\n"
-        "6. Text Search: <tool:search query=\"search_term\" path=\".\" />\n"
-        "7. Symbol Search (AST/FTS5): <tool:code_search query=\"symbol_or_function\" />\n"
-        "8. Run Command: <tool:command cmd=\"shell command\" /> (or <tool:command cmd=\"shell command\" background=\"true\" /> to run in background without blocking)\n"
-        "9. Web Search: <tool:web query=\"docs or query or https://url\" />\n"
-        "10. Syntax Bug Check: <tool:bugs />\n"
-        "11. Plan/Todo Tracker: <tool:todo action=\"add\" note=\"step description\" /> - "
-        "'set' replaces the checklist, 'add' appends one step, 'done' marks a finished "
-        "step.\n"
-        "12. MCP Servers: <tool:mcp /> lists the configured servers. Then "
-        "<tool:mcp open server=\"NAME\" /> returns that server's tools, their arguments "
-        "and their exact call names. Call those tools as "
-        "<tool:mcp__NAME__TOOL>{\"arg\": \"value\"}</tool:mcp__NAME__TOOL> with a JSON "
-        "object between the tags. Only the two `mcp` tools are listed here on purpose: "
-        "server tools appear in context only after you open a server, so you never have to "
-        "guess a name. In Code mode, file edits are reviewed in the live diff bar at the end of the turn.\n"
-        "13. Spawn Subagent: <tool:subagent name=\"Role\" system=\"instructions for the subagent\">the task it must do</tool:subagent> (optional attribute background=\"true\" to run in background)\n"
-        "14. Persistent Memory: <tool:memory action=\"add|list|remove|clear\" scope=\"project|global\" content=\"concise fact\" /> (saves cross-session facts/preferences)\n"
-        "15. Git Status / Diff (read-only): <tool:git_status /> and <tool:git_diff path=\"optional_file\" staged=\"false\" />\n"
-        "16. Screenshot (1 image): <tool:screenshot target=\"https://...\" /> (loads any https:// URL, local HTML, selector/click crop, or OS window like 'VS Code'/'screen')\n"
-        "17. Shots (autonomous Screenshot Subagent — like browser, but captures & saves PNGs): <tool:shots url=\"https://...\" task=\"which pages/views/states to visit and capture\" />\n"
+        "- Write File: <tool:write path=\"relative/path.ext\">file content here</tool:write>\n"
+        "- Read File: <tool:read path=\"relative/path.ext\" lines=\"1-100\" />\n"
+        "- Edit File: <tool:edit path=\"file.ext\" old=\"exact old snippet\">new replacement snippet</tool:edit> (or <tool:multi_edit path=\"file.ext\">[{\"old\":\"...\",\"new\":\"...\"}]</tool:multi_edit> for multiple edits)\n"
+        "- List Directory: <tool:ls path=\".\" />\n"
+        "- Find Files: <tool:glob pattern=\"*.*\" dir=\".\" />\n"
+        "- Text Search: <tool:search query=\"search_term\" path=\".\" />\n"
+        "- Symbol Search (AST/FTS5): <tool:code_search query=\"symbol_or_function\" />\n"
+        "- Run Command: <tool:command cmd=\"shell command\" /> (background=\"true\" runs it without blocking)\n"
+        "- Web Search: <tool:web query=\"docs or query or https://url\" />\n"
+        "- Syntax Bug Check: <tool:bugs />\n"
+        "- Plan/Todo Tracker: <tool:todo action=\"add\" note=\"step description\" /> - "
+        "'set' replaces the checklist, 'add' appends one step, 'done' marks a finished step.\n"
+        f"{_MCP_TOOL_LINE}"
+        "- Spawn Subagent: <tool:subagent name=\"Role\" system=\"instructions for the subagent\">the task it must do</tool:subagent> (background=\"true\" runs it in background)\n"
+        "- Persistent Memory: <tool:memory action=\"add|list|remove|clear\" scope=\"project|global\" content=\"concise fact\" /> (saves cross-session facts/preferences)\n"
+        "- Git Status / Diff (read-only): <tool:git_status /> and <tool:git_diff path=\"optional_file\" staged=\"false\" />\n"
+        "- Screenshot (1 image): <tool:screenshot target=\"https://...\" /> (URL, local HTML, or OS window like 'VS Code'/'screen')\n"
+        "- Shots (subagent that captures several views): <tool:shots url=\"https://...\" task=\"which pages/views/states to visit and capture\" />\n"
+        + (_ASK_TOOL_LINE if allow_ask else "")
         + (
-            "18. Vision: <tool:vision image_path=\"path.png\" question=\"what to check\" /> (attaches the image to your next request)\n"
+            "- Vision: <tool:vision image_path=\"path.png\" question=\"what to check\" /> (attaches the image to your next request)\n"
             if vision else ""
         )
     )
 
 
+_MCP_TOOL_LINE = (
+    "- MCP Servers: <tool:mcp /> lists the configured servers. "
+    "<tool:mcp open server=\"NAME\" /> returns that server's tools, their arguments "
+    "and exact call names. Call those as "
+    "<tool:mcp__NAME__TOOL>{\"arg\": \"value\"}</tool:mcp__NAME__TOOL> with a JSON "
+    "object between the tags. Open a server first; never guess a name.\n"
+)
+_ASK_TOOL_LINE = (
+    "- Ask User: <tool:ask question=\"Question to user\" options=\"Option 1|Option 2\" /> "
+    "(only for a decision you cannot make yourself)\n"
+)
+
+
+def _native_tools_block(allow_ask: bool = False) -> str:
+    """Tool section for providers that already receive the JSON schemas.
+
+    Repeating the schemas here as text doubled their cost in every request.
+    Only the tools that have no schema are described.
+    """
+    return (
+        "TOOLS: call the provided functions directly. These extra tools have no function "
+        "schema; write the tag as plain text in your reply:\n"
+        f"{_MCP_TOOL_LINE}"
+        + (_ASK_TOOL_LINE if allow_ask else "")
+    )
+
+
+_TAG_WITH_ATTRS_RE = re.compile(r"<tool:(\w+)((?:\s+[\w:-]+=\"[^\"]*\")*)\s*/?>")
+
+
+def _native_wording(text: str) -> str:
+    """Rewrite `<tool:name a="b" />` in our own instructions as `name(a="b")`."""
+    def repl(m: "re.Match[str]") -> str:
+        attrs = re.findall(r"[\w:-]+=\"[^\"]*\"", m.group(2))
+        return f"{m.group(1)}({', '.join(attrs)})" if attrs else m.group(1)
+
+    return _TAG_WITH_ATTRS_RE.sub(repl, text)
+
+
+def _canonical_disabled_tools() -> set:
+    try:
+        from ..core.settings import get_settings
+        return {
+            str(t).strip().lower()
+            for t in (get_settings().config.get("disabled_tools") or [])
+            if str(t).strip()
+        }
+    except Exception:
+        return set()
+
+
+def _drop_disabled_tools(block: str) -> str:
+    """Remove the lines of tools the user switched off in /tools."""
+    from .tool_specs import is_tool_disabled
+
+    disabled = _canonical_disabled_tools()
+    if not disabled:
+        return block
+    kept = []
+    for line in block.splitlines(keepends=True):
+        m = re.search(r"<tool:(\w+)", line)
+        if line.startswith("- ") and m and is_tool_disabled(m.group(1), disabled):
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
 _FULL_DIRECTIVES_BLOCK = (
     "\nEXECUTION DIRECTIVES:\n"
-    "- CRITICAL (ANTI-STALLING): You are an autonomous execution engine, NOT a conversational chatbot. Never output only an announcement of what you plan to do without immediately emitting the corresponding <tool:...> call in the exact same response.\n"
-    "- INTERLEAVED EXPLANATIONS & ACTIONS: Always include a brief 1-2 sentence explanation before and between your tool actions, followed by the tool call.\n"
-    "- STRUCTURE: Write natural prose before each <tool:...> call, then explain the next finding or final outcome. Do NOT dump a wall of tools without explanations, and never output literal bracket placeholders.\n"
-    "- SUBAGENTS: When the user asks to use or invoke a subagent (e.g. 'wywołaj subagenta', 'use a subagent') or when delegating a review/analysis task, immediately emit `<tool:subagent name=\"Code Reviewer\" system=\"Inspect the project files with ls and read, then provide a detailed evaluation.\">task description</tool:subagent>`. To spawn multiple subagents at once in a single tool call, pass `subagents=[{\"name\": ..., \"task\": ..., \"system\": ...}, ...]` (or emit multiple `<tool:subagent>` calls) — they run one after another on a local model, or all at once on an API model.\n"
-    "- BACKGROUND EXECUTION (`background=\"true\"`): Only when the user explicitly asks to run a command or subagent in the background, add `background=\"true\"` to `<tool:command cmd=\"...\" background=\"true\" />` or `<tool:subagent name=\"...\" background=\"true\">...</tool:subagent>`.\n"
-    "- SUBAGENT CONTRACT: `name` is the short role shown in the UI (e.g. \"Code Reviewer\"). `system` is the prompt you generate for it, so spell out what it must and must not do. The element body is the task itself, and it is the only text the user sees under TASK. Subagents can use every tool you have except spawning more subagents. They cannot ask the user anything, so never give them a task that needs a decision.\n"
-    "- AGENT NOTES: a subagent works in its own context. It cannot spawn more subagents and cannot ask the user anything. What reaches you is its final report, plus any notes it chose to send with <tool:agent_note text=\"...\" />, all arriving when the batch finishes. Treat that report as the subagent's answer, synthesize its findings clearly for the user in your own words, and if files were modified, verify with <tool:bugs />.\n"
-    "- SCREENSHOTS: Use `screenshot` for 1 capture or `shots` for multiple views/subpages/interactive captures (both load any `https://` URL or local HTML directly—never use `browser` for screenshots).\n"
-    "- Be fast, direct, and proactive: execute the necessary reads, edits, writes, and commands to complete the user request.\n"
-    "- Always verify your work with `<tool:bugs />` or `<tool:command>` to ensure zero errors.\n"
+    "- CRITICAL (ANTI-STALLING): You are an autonomous execution engine, NOT a conversational chatbot. Never announce what you plan to do without making the corresponding tool call in the same response.\n"
+    + _BATCHING_RULES +
+    "- Finish with a short summary of the outcome. Never output literal bracket placeholders.\n"
+    "- SUBAGENTS: when the user asks for a subagent (e.g. 'wywołaj subagenta') or a review/analysis is worth delegating, call `subagent` right away. `name` is the short role shown in the UI, `system` its instructions (what it must and must not do), and the task is the only text the user sees. Several at once: make several calls. A subagent has its own context, cannot ask the user anything and cannot spawn subagents. Its final report comes back to you: present the findings in your own words.\n"
+    "- BACKGROUND: use background=\"true\" for a command or subagent only when the user explicitly asks for it.\n"
+    "- SCREENSHOTS: `screenshot` for 1 capture, `shots` for several views (both open URLs and local HTML; never use `browser` for screenshots).\n"
+    "- Be fast, direct, and proactive, and verify your work with <tool:bugs /> or a command before you finish.\n"
 )
 
 
@@ -3001,12 +3161,52 @@ def inspect_project_rules(workdir: str = ".") -> Dict[str, Any]:
     }
 
 
+_REPO_MAPS: Dict[Tuple[str, str], str] = {}
+
+
+def _session_repo_map(abs_work: str, session_key: str) -> str:
+    from ..indexer.repo_map import build_repo_map
+
+    if not session_key:
+        return build_repo_map(abs_work, max_tokens=700, max_files=80) or ""
+    key = (session_key, abs_work)
+    if key not in _REPO_MAPS:
+        while len(_REPO_MAPS) >= 32:
+            _REPO_MAPS.pop(next(iter(_REPO_MAPS)), None)
+        _REPO_MAPS[key] = build_repo_map(abs_work, max_tokens=700, max_files=80) or ""
+    return _REPO_MAPS[key]
+
+
+def refresh_session_repo_map(session_key: str) -> None:
+    """Rebuild the map on the next request, e.g. after the history was summarized."""
+    for key in [k for k in _REPO_MAPS if k[0] == session_key]:
+        _REPO_MAPS.pop(key, None)
+
+
+_WINDOWS_SHELL_RULE = (
+    "\n- SHELL: the command tool runs each command in Windows cmd.exe, not bash or PowerShell. "
+    "Chain with `&&` or `&` (`;` does not separate commands), there are no heredocs (`<<EOF`), "
+    "and environment variables are `%NAME%`. To run a multi-line script, write it to a file "
+    "with the write tool and execute that file."
+)
+
+
 def get_agent_system_prompt(
     workdir: str = ".",
     mode: str = "auto",
     vision: bool = False,
     active_paths: Optional[List[str]] = None,
+    native_tools: bool = False,
+    session_key: str = "",
 ) -> str:
+    """Build the agent instructions.
+
+    native_tools: the request also carries JSON schemas, so the text-tag tool
+        list is left out.
+    session_key: keep one repository map for this session. The map is part of
+        the cached prompt prefix; rebuilding it after every edit cost time and
+        invalidated the provider's cache for the whole conversation.
+    """
     import os
     abs_work = os.path.abspath(workdir)
     mode_clean = (mode or "auto").strip().lower()
@@ -3050,35 +3250,51 @@ def get_agent_system_prompt(
             "- Focus directly on implementing the exact project files required for the task.\n"
             + _CHECKLIST_RULE
         )
-        tools_block = _full_tools_block(vision)
+        tools_block = _full_tools_block(vision, allow_ask=True)
         directives_block = _FULL_DIRECTIVES_BLOCK
     else:
         mode_section = (
             "CURRENT EXECUTION MODE: AUTO\n"
             "- In AUTO mode, you autonomously inspect, plan, write code, run tests, and verify results end-to-end.\n"
+            "- NEVER ask the user for confirmation or a choice and do not call the ask tool. Pick the most sensible option, state the assumption briefly, and continue.\n"
             "- DO NOT invent arbitrary dummy files (e.g. index.html) unless required by the task or user.\n"
             + _CHECKLIST_RULE
         )
         tools_block = _full_tools_block(vision)
         directives_block = _FULL_DIRECTIVES_BLOCK
 
+    if native_tools:
+        if mode_clean == "side":
+            tools_block = "TOOLS: call the provided read-only functions directly.\n"
+        elif mode_clean == "plan":
+            tools_block = (
+                "TOOLS: call the provided read-only functions directly. Writing, editing and "
+                "running commands are not available in this mode; never call them.\n"
+            )
+        else:
+            tools_block = _native_tools_block(allow_ask=mode_clean == "code")
+        mode_section = _native_wording(mode_section)
+        directives_block = _native_wording(directives_block)
+    tools_block = _drop_disabled_tools(tools_block)
+    if os.name == "nt" and mode_clean not in ("side", "plan"):
+        mode_section += _WINDOWS_SHELL_RULE
+
     project_rules = load_project_instructions(workdir, active_paths=active_paths)
-    if mode_clean == "plan":
+    if mode_clean == "plan" and not native_tools:
         # The plan tool list is read-only; the browser is read-only too and is
         # the only way to inspect a running web app without editing anything.
         try:
             from ..core.settings import get_settings
             if mode_clean != "side" and bool((get_settings().config.get("browser") or {}).get("enabled", False)):
                 tools_block += (
-                    "\n10. Browser (read-only): <tool:browser url=\"https://... or src/index.html\" "
+                    "\n- Browser (read-only): <tool:browser url=\"https://... or src/index.html\" "
                     "task=\"what to open and inspect\" />\n"
                 )
         except Exception:
             pass
     repo_map_section = ""
     try:
-        from ..indexer.repo_map import build_repo_map
-        rmap = build_repo_map(abs_work, max_tokens=700, max_files=80)
+        rmap = _session_repo_map(abs_work, session_key)
         if rmap:
             repo_map_section = f"\n\n### REPOSITORY AST MAP (STATIC OVERVIEW)\n```text\n{rmap}\n```"
     except Exception:
@@ -3098,6 +3314,11 @@ def get_agent_system_prompt(
                 "All live thinking appears next to the virtual cursor, keeping the main chat completely clean.\n"
                 "- Do NOT narrate individual clicks in the main chat — invoke `<tool:browser ... />` ONCE and present the final report.\n"
             )
+            if native_tools:
+                browser_section = (
+                    "\n\nBROWSER: to open, preview, test or click through a page or app, make ONE `browser` call "
+                    "with the full task, then present its report. A local HTML file needs no server: pass its path as `url`.\n"
+                )
     except Exception:
         browser_section = ""
 

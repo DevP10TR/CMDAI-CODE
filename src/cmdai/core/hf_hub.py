@@ -8,9 +8,11 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import psutil
-import requests
 
+from .lazy_import import lazy_module
 from .model_paths import resolve_models_dir
+
+requests = lazy_module("requests")
 
 HF_API_BASE = "https://huggingface.co"
 HF_USER_AGENT = "CMDAI/1.0"

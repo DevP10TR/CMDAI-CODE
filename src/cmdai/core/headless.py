@@ -1,4 +1,4 @@
-"""Headless (non-TUI) CLI runner for CMDAI CODE (`cmdai code run` / `-p`)."""
+"""Headless (non-TUI) CLI runner for CMDAI CODE (`cmdai code --run` / `-p`)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from .agent_loop import append_tool_turn_messages, call_model_step, execute_tool
 from .resource_limits import estimate_token_count
 from .sessions import SessionManager, clean_title_from_prompt
 from .settings import get_settings
+from .system_prompts import with_active_prompt
 
 
 def combine_prompt_and_stdin(prompt: str, stdin_text: str) -> str:
@@ -155,7 +156,10 @@ def run_headless(
                     if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system")
                 ]
 
-    sys_prompt = get_agent_system_prompt(workdir=abs_workdir, mode="auto", vision=False)
+    sys_prompt = with_active_prompt(settings.config, get_agent_system_prompt(
+        workdir=abs_workdir, mode="auto", vision=False,
+        native_tools=completion_fn is None and prov not in ("local_gguf", "localllmapi"),
+    ))
     if json_schema:
         sys_prompt += (
             "\n\nFINAL OUTPUT REQUIREMENT: Your final response MUST be valid JSON matching this JSON Schema "
@@ -284,6 +288,7 @@ def run_headless(
                 step_usage.get("native_tool_calls") if isinstance(step_usage, dict) else None,
                 tool_results,
                 strip_fn=_strip_xml_tool_calls_clean,
+                format_fn=runner.format_tool_result_for_llm,
             )
             _emit("turn_end", turn=turn_idx + 1, cost_usd=round(total_cost_usd, 6))
 

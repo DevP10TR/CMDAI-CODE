@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -12,7 +13,39 @@ from .path_utils import normalize_separators
 _SESSION_META_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 _DISK_INDEX_LOADED_DIRS: set[str] = set()
 _MIGRATED_PAIRS: set[Tuple[str, str]] = set()
+_TEMP_CLEANED_DIRS: set = set()
+_ORPHAN_TEMP_AGE_SEC = 24 * 3600
 _INDEX_LOCK = threading.Lock()
+
+# What the last save of each file left on disk, without the messages. Saving needs
+# only these few fields; reading back a 50 MB session for them took longer than
+# writing it. An entry counts only while the file still has the same time and size.
+_SAVED_HEADS: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+
+
+def _count_user_prompts(messages: Any, transcript: Any) -> int:
+    count = sum(1 for m in (messages or []) if isinstance(m, dict) and m.get("role") == "user")
+    return count or sum(1 for t in (transcript or []) if isinstance(t, dict) and t.get("kind") == "user")
+
+
+def _write_session_json(f: Any, data: Dict[str, Any]) -> None:
+    """Write the session with one line per message.
+
+    `json.dump` with indentation runs in pure Python and made the interface stutter
+    during the save. Encoding item by item uses the fast encoder and still lets
+    other threads run in between.
+    """
+    f.write("{")
+    for n, (key, value) in enumerate(data.items()):
+        f.write((",\n  " if n else "\n  ") + json.dumps(key) + ": ")
+        if key in ("messages", "transcript") and isinstance(value, list) and value:
+            f.write("[")
+            for i, item in enumerate(value):
+                f.write((",\n    " if i else "\n    ") + json.dumps(item, ensure_ascii=False))
+            f.write("\n  ]")
+        else:
+            f.write(json.dumps(value, ensure_ascii=False))
+    f.write("\n}")
 
 
 def clean_title_from_prompt(prompt: str) -> str:
@@ -150,6 +183,37 @@ class SessionManager:
             self.conversations_dir = self.repo_sessions_dir
             os.makedirs(self.conversations_dir, exist_ok=True)
             self._migrate_project_sessions()
+        self._cleanup_orphan_temp_files()
+
+    def _cleanup_orphan_temp_files(self) -> None:
+        """Remove `.<session>.tmp` files left by a process killed mid-save.
+
+        A file goes only when it is over a day old and the real session file is
+        valid and at least as new, so nothing recoverable is ever dropped.
+        """
+        key = os.path.normcase(os.path.abspath(self.repo_sessions_dir))
+        with _INDEX_LOCK:
+            if key in _TEMP_CLEANED_DIRS:
+                return
+            _TEMP_CLEANED_DIRS.add(key)
+        try:
+            names = os.listdir(self.repo_sessions_dir)
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith(".") and name.endswith(".tmp")) or name.endswith(".json.tmp"):
+                continue
+            tmp_path = os.path.join(self.repo_sessions_dir, name)
+            json_path = os.path.join(self.repo_sessions_dir, name[1:-len(".tmp")] + ".json")
+            try:
+                tmp_mtime = os.path.getmtime(tmp_path)
+                if time.time() - tmp_mtime < _ORPHAN_TEMP_AGE_SEC or os.path.getmtime(json_path) < tmp_mtime:
+                    continue
+                with open(json_path, "r", encoding="utf-8") as f:
+                    json.load(f)
+                os.remove(tmp_path)
+            except (OSError, ValueError):
+                continue
 
     def _migrate_project_sessions(self) -> None:
         try:
@@ -334,6 +398,22 @@ class SessionManager:
                     out.append(d)
         return out
 
+    def _load_saved_head(self, session_id: str, target_path: str) -> Optional[Dict[str, Any]]:
+        """Stored fields of the session except its messages; None when it does not exist."""
+        try:
+            st = os.stat(target_path)
+            cached = _SAVED_HEADS.get(os.path.normcase(os.path.abspath(target_path)))
+            if cached and cached[:2] == (int(st.st_mtime_ns), int(st.st_size)):
+                return cached[2]
+        except OSError:
+            pass
+        data = self.load_session(session_id)
+        if data is None:
+            return None
+        head = {k: v for k, v in data.items() if k not in ("messages", "transcript")}
+        head["_user_prompts"] = _count_user_prompts(data.get("messages"), data.get("transcript"))
+        return head
+
     def save_session(
         self,
         session_id: str,
@@ -366,7 +446,7 @@ class SessionManager:
                 pass
 
         # Preserve created_at from existing session across all candidate directories
-        existing = self.load_session(session_id)
+        existing = self._load_saved_head(session_id, target_path)
         if existing and existing.get("created_at"):
             created_at = str(existing.get("created_at"))
         elif session_id.startswith("session_"):
@@ -381,11 +461,8 @@ class SessionManager:
         # Calculate last_written_ts: timestamp of actual written content.
         # Merely viewing, opening, or switching sessions must NEVER bump the date!
         has_messages = bool(messages and len(messages) > 0)
-        existing_msgs = (existing.get("messages") or []) if existing else []
-        existing_user_count = sum(1 for m in existing_msgs if isinstance(m, dict) and m.get("role") == "user")
+        existing_user_count = int(existing.get("_user_prompts") or 0) if existing else 0
         new_user_count = sum(1 for m in (messages or []) if isinstance(m, dict) and m.get("role") == "user")
-        if existing_user_count == 0 and existing:
-            existing_user_count = sum(1 for t in (existing.get("transcript") or []) if isinstance(t, dict) and t.get("kind") == "user")
         if new_user_count == 0 and transcript:
             new_user_count = sum(1 for t in transcript if isinstance(t, dict) and t.get("kind") == "user")
 
@@ -463,7 +540,7 @@ class SessionManager:
         try:
             os.makedirs(target_dir, exist_ok=True)
             with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+                _write_session_json(f, data)
                 f.flush()
                 try:
                     os.fsync(f.fileno())
@@ -472,6 +549,11 @@ class SessionManager:
             os.replace(temp_path, target_path)
             try:
                 st = os.stat(target_path)
+                head = {k: copy.deepcopy(v) for k, v in data.items() if k not in ("messages", "transcript")}
+                head["_user_prompts"] = _count_user_prompts(messages, transcript)
+                _SAVED_HEADS[os.path.normcase(os.path.abspath(target_path))] = (
+                    int(st.st_mtime_ns), int(st.st_size), head
+                )
                 meta = self._extract_meta_from_data(target_path, session_id, st.st_mtime, data)
                 if meta is not None:
                     norm_p = os.path.normcase(os.path.abspath(target_path))
