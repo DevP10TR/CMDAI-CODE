@@ -1,212 +1,238 @@
 <div align="center">
-  <img src="assets/banner.png" alt="CMDAI CODE" width="100%" />
 
-  <p align="center">
-    <a href="#"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=flat-square&logo=python" alt="Python 3.10+"></a>
-    <a href="#"><img src="https://img.shields.io/badge/Local%20Inference-GGUF%20%2F%20llama.cpp-brightgreen.svg?style=flat-square" alt="llama.cpp"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Personal%20%2F%20Non--Commercial-blue.svg?style=flat-square" alt="License"></a>
-  </p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="CMDAI CODE logo" width="140">
+</picture>
 
-  <p><strong>An autonomous coding agent that lives in your terminal.</strong><br />
-  Run completely offline with local GGUF models, or plug in any cloud provider you already use.</p>
+<h1>CMDAI CODE</h1>
 
-  <p>
-    <a href="#install">Install</a> ·
-    <a href="#why-cmdai-code">Why CMDAI CODE</a> ·
-    <a href="#core-features">Features</a> ·
-    <a href="#slash-commands">Commands</a> ·
-    <a href="#keybindings">Shortcuts</a> ·
-    <a href="#project-structure">Structure</a>
-  </p>
+<p><strong>An autonomous coding agent for your terminal and your browser.</strong><br>
+Run it fully offline with local GGUF models, or plug in the cloud provider you already use.</p>
+
+<p>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square" alt="Python 3.10+"></a>
+  <a href="https://github.com/ggml-org/llama.cpp"><img src="https://img.shields.io/badge/Local-GGUF%20%2F%20llama.cpp-3b82f6?style=flat-square" alt="llama.cpp"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Personal%20%2F%20Non--Commercial-52525b?style=flat-square" alt="License"></a>
+</p>
+
+<p>
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#web-ui">Web UI</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#updating">Updating</a>
+</p>
+
 </div>
 
----
+![CMDAI CODE fixing a bug in the terminal](assets/screenshots/cli.png)
 
 ## Install
 
-Pick whichever way you prefer — every method gives you the global `cmdai` command.
+**Windows (PowerShell)**, no Git or Node.js needed:
 
-### PowerShell *(recommended — no Git or Node.js required)*
 ```powershell
 irm https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.ps1 | iex
 ```
 
-### npx *(run instantly without installing)*
+**Linux / macOS:**
+
 ```bash
+curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash
+```
+
+Then open your project and start it:
+
+```text
+cd path/to/your-project
+cmdai code
+```
+
+<details>
+<summary>Other ways to install: npx, npm, pip, pipx, Git</summary>
+
+```bash
+# try it without installing
 npx github:DevP10TR/CMDAI-CODE
-```
 
-### npm
-```bash
+# npm
 npm install -g github:DevP10TR/CMDAI-CODE
-```
 
-### pip
-```bash
+# pip
 pip install git+https://github.com/DevP10TR/CMDAI-CODE.git
-```
 
-### pipx
-```bash
+# pipx
 pipx run --spec git+https://github.com/DevP10TR/CMDAI-CODE.git cmdai code
 ```
 
-### Git Clone
 ```powershell
+# Git (Windows)
 git clone https://github.com/DevP10TR/CMDAI-CODE.git
 cd CMDAI-CODE
 .\install.bat
 ```
 
-### Quick Start
-```powershell
-cd path\to\your-project
-cmdai code
-```
-
----
+</details>
 
 ## Why CMDAI CODE
 
-Most terminal agents force you into one cloud vendor, freeze on heavy streams, or hide what your background servers are actually doing. **CMDAI CODE** is built to stay fast, transparent, and under your control:
+- **Your models, your rules.** Load `.gguf` weights through `llama.cpp` (Vulkan / CPU), or switch mid-session to OpenRouter, OpenCode Zen, Anthropic, OpenAI, Gemini, Ollama, vLLM, [LocalLLMAPI](https://github.com/DevP10TR/LocalLLMAPI) or any OpenAI-compatible API.
+- **You see what it is doing.** Every step is listed in the chat. Long builds and dev servers go to the background with `Ctrl+B`, and their output stays one key away.
+- **Made for more than one task.** Run subagents in parallel, ask questions in a side chat and keep working in the main one.
+- **Careful with tokens.** Very long tool results go to a file, and old ones are not sent to the model over and over.
 
-- **Your models, your rules** — Load quantized `.gguf` weights locally via `llama.cpp` (Vulkan / CPU) or pair with [LocalLLMAPI](https://github.com/DevP10TR/LocalLLMAPI), or switch mid-session to OpenRouter, OpenCode Zen, Anthropic, OpenAI, Gemini, Ollama, vLLM, or any custom OpenAI-compatible API.
-- **No blind waits** — Send long builds and dev servers to the background with `Ctrl+B`, watch them in the quiet `&bg <N>` indicator next to your context counter, and expand any command card to tail live output — even when it writes to a redirected log file (`> dev.log 2>&1`).
-- **Built for real multitasking** — Spawn parallel, subprocess-isolated subagents (reviewers, testers, refactors), keep working while they run, and switch between `auto`, `plan`, and `code` modes with a single `Shift+Tab`.
-- **Smooth TUI that survives long sessions** — Frame-paced rendering, automatic Windows console input recovery, and an idle **Sleeping Mode** (`/sleep`) that pauses UI redraws when you step away while your agents and background jobs keep working.
-
----
-
-## Core Features
+## Features
 
 | Feature | What you get |
 | :--- | :--- |
-| **Local GGUF + Hugging Face (`/hf`)** | Auto-discovers `.gguf` files in `models/`, checks RAM fit, downloads weights with live progress, and lets you tune Flash Attention and KV cache quantization (`auto`, `f16`, `q8_0`, `q4_0`). |
-| **Modes & Orchestrator (`Shift+Tab`)** | Move cleanly between `plan`, `code`, and `auto` modes, or configure planner/coder Orchestrator presets in `/models`. |
-| **Subagent Teams & Background Jobs (`Ctrl+B` / `Alt+B`)** | Delegate independent work to isolated subagents or run dev servers in the background with live log tailing, ANSI cleanup, head+tail truncation, and explicit exit codes. |
-| **Browser Agent (`/browser`)** | Inspect running web apps with a built-in headless browser agent and live viewer. |
-| **Offline Voice Dictation (`F2` / `/voicemodel`)** | Dictate prompts directly in the terminal using local Whisper (`faster-whisper`) with live audio feedback, or connect Groq / OpenAI / OVH. |
-| **Safe Edits (`/diff`, `/checkpoints`, `/verify`)** | Review syntax-highlighted diffs before accepting, roll back to workspace checkpoints anytime, and run quick syntax/test checks. |
-| **Context, Memory & MCP (`/ctx`, `/memory`, `/rules`, `/system`, `/mcp`)** | Pin files, choose or write your own system prompt, persist project notes in `.cmdaicode/memory.md`, load `AGENTS.md` instructions, and connect external tools over Model Context Protocol. |
-| **Sessions & Sleeping Mode (`/sessions`, `/sleep`)** | Persistent, searchable conversations with automatic AI titles, plus configurable idle sleep (`/settings` → `System` → `Idle & Power`) that wakes right back into your live chat. |
+| **Local models** | Finds `.gguf` files in `models/`, checks whether they fit in RAM and downloads new ones from Hugging Face with `/hf`. |
+| **Modes** | `plan`, `code` and `auto`, switched with `Shift+Tab`. The Orchestrator can use one model to plan and another to write code. |
+| **Subagents and background jobs** | Hand independent work to isolated subagents and follow running commands live in `/bg`. |
+| **Foldable steps** | Finished tool steps fold into one line. `Ctrl+O` opens or folds all of them. |
+| **Safe edits** | Review changes in `/diff`, go back with `/checkpoints`, and run checks with `/verify`. |
+| **Side chat** | Ask about the code next to the main conversation, without interrupting it. |
+| **Voice** | Dictate with `F2` using local Whisper, or Groq, OpenAI and OVH. Recording stops after 3 seconds of silence. |
+| **Context and memory** | Pin files, keep project notes, use `AGENTS.md`, and pick or write a system prompt with `/system`. |
+| **MCP and browser** | Connect external tools over Model Context Protocol, and let the agent inspect a running web app with `/browser`. |
+| **Sessions** | Searchable history with automatic titles. `/sleep` pauses the screen while the agents keep working. |
 
----
+## Web UI
 
-## CLI
+The same agent in your browser: projects, side chat, voice, worktrees and a layout made for phones. It is optional: the installer adds it if you have [Rust](https://rustup.rs), and you can install it later at any time.
+
+![The CMDAI CODE web UI](assets/screenshots/web.png)
 
 ```text
-cmdai code [dir]          Launch CMDAI CODE in the current or specified workspace
-cmdai code --editor [file]       Open the built-in terminal file editor
-cmdai code --mcp [command]       Manage MCP servers (list, add, remove, test)
-cmdai code --update              Check for and install the latest updates from GitHub
-cmdai code --addlocal            Interactive wizard to download or configure local .gguf models
-cmdai --install-launcher  Register the global Windows terminal launcher
+cmdai code --web install     install or update the web UI
+cmdai code --web             start it at http://127.0.0.1:8787
 ```
 
-### Components: CLI and Web UI are separate
+The code lives on the [`web`](https://github.com/DevP10TR/CMDAI-CODE/tree/web) branch.
 
-CMDAI CODE ships as two independently installable, independently updatable
-components, each on its own channel branch:
+## Commands
+
+**In your terminal**
+
+```text
+cmdai code [dir]             open a project
+cmdai code --web             start the web UI
+cmdai code --update          update CMDAI CODE
+cmdai code --editor [file]   open the terminal file editor
+cmdai code --mcp <command>   manage MCP servers
+cmdai code --addlocal        add a local .gguf model
+cmdai code --doctor          check the system, GPU, voice and API setup
+cmdai code --help            list everything
+```
+
+**In the chat**
+
+| Command | What it does |
+| :--- | :--- |
+| `/models` | Switch the model, provider or Orchestrator preset |
+| `/sessions` | Browse, rename and resume conversations |
+| `/diff` | Review file changes |
+| `/checkpoints` | Restore an earlier state of the project |
+| `/bg` | Background commands and subagents |
+| `/side` | Open the side chat |
+| `/ctx` | Context usage and pinned files |
+| `/summarize` | Shorten a long conversation |
+| `/settings` | Appearance, permissions, shortcuts and more |
+| `/help` | Full list of commands and shortcuts |
+
+<details>
+<summary>More commands</summary>
+
+| Command | What it does |
+| :--- | :--- |
+| `/hf` | Find and download `.gguf` models from Hugging Face |
+| `/mode` | Switch between `auto`, `plan` and `code` |
+| `/system` | Choose or write a system prompt |
+| `/memory`, `/rules` | Project notes and `AGENTS.md` instructions |
+| `/worktree` | Work in a separate Git worktree |
+| `/verify` | Run syntax and project checks |
+| `/browser` | Browser agent and its live view |
+| `/map` | Map of the project and its dependencies |
+| `/mcp` | MCP servers |
+| `/voicemodel` | Voice dictation settings |
+| `/usage` | Token usage |
+| `/sleep` | Sleeping mode |
+
+</details>
+
+## Shortcuts
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` / `Shift+Enter` | Send / new line |
+| `Shift+Tab` | Change mode |
+| `Ctrl+O` | Fold or open the agent's steps |
+| `Ctrl+B` | Send the running command to the background |
+| `Alt+B` | Background tasks |
+| `Ctrl+\` | Side chat |
+| `F2` | Voice dictation |
+| `F3` / `F4` | Sessions / models |
+| `F8` / `F10` | Usage / settings |
+| `Esc` twice | Stop the agent |
+
+You can change the shortcuts in `/settings`.
+
+## Updating
+
+```text
+cmdai code --update
+```
+
+This updates the CLI, and the web UI too if you have it installed. It never installs the web UI for you.
+
+<details>
+<summary>Channels and single components</summary>
 
 | Component | `stable` | `demo` |
 | :--- | :--- | :--- |
-| `cli` (Python terminal app) | `main` | `demo` |
-| `web` (Rust `cmdai-web` host) | `web` | `web` |
-
-The web UI has no channel split: it lives on its own dedicated `web` branch
-holding only the web code, so it is updated separately from the CLI code. A plain update also refreshes
-the web UI when it is installed, and never installs it for you.
-
-Installation happens **only when a component is missing** - an existing build is
-never rebuilt or re-downloaded. Updates fast-forward the component's own branch
-to its newest revision and skip the work when nothing moved.
+| `cli` | `main` branch | `demo` branch |
+| `web` | `web` branch | `web` branch |
 
 ```text
-cmdai code --update                            # the CLI, and the web UI if it is installed
-cmdai code --update --component cli            # terminal app only
-cmdai code --update --component web            # Rust web UI only
-cmdai code --update --component all --channel demo   # both, on the demo channel
+cmdai code --update --component cli                    only the CLI
+cmdai code --update --component web                    only the web UI
+cmdai code --update --component cli --channel demo     the CLI from the demo channel
 ```
 
-The same selection is available in the TUI: `/update`, `/update demo`,
-`/update main`, and in **Settings → System**, in the groups *Updates* (CLI
-channel) and *Web UI* (Web UI Channel / Web UI Status / Install / Update Web UI).
-
-Installer scripts accept the same options:
+The installers take the same options:
 
 ```powershell
-# Windows
 .\install.ps1 -Component all -Channel demo
 ```
 
 ```bash
-# Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash -s -- --component web --channel demo
+curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash -s -- --component all --channel demo
 ```
 
----
+</details>
 
-## Slash Commands
-
-| Command | Description |
-| :--- | :--- |
-| `/models` | Switch local GGUF model, cloud provider, or Orchestrator preset |
-| `/hf` | Search and download `.gguf` models from Hugging Face |
-| `/mode` | Switch agent mode (`auto`, `plan`, `code`) |
-| `/sessions` | Browse, filter, rename, and resume saved sessions |
-| `/bg` | Manage background commands, subagents, and live logs |
-| `/diff` | Review proposed file changes with accept/reject |
-| `/checkpoints` | Browse and restore workspace checkpoints |
-| `/verify` | Run syntax and project verification checks |
-| `/ctx` | Inspect context usage and pinned files |
-| `/browser` | Run or open the built-in browser agent viewer |
-| `/voicemodel` | Configure offline Whisper or API voice dictation |
-| `/sleep` | Enter Sleeping Mode while agents and background tasks continue |
-| `/settings` | Appearance, permissions, keybinds, and Idle & Power |
-| `/help` | Full command and shortcut reference |
-
----
-
-## Keybindings
-
-| Key | Action |
-| :--- | :--- |
-| `Enter` / `Shift+Enter` | Submit prompt / insert new line |
-| `Shift+Tab` | Cycle mode (`auto` / `plan` / `code`) |
-| `Ctrl+B` | Send running command or subagent to background |
-| `Alt+B` | Open background tasks manager |
-| `Esc` (×2) | Cancel active generation |
-| `F2` | Toggle voice dictation |
-| `F3` / `F4` | Open sessions / models |
-| `F8` / `F10` | Open usage stats / settings |
-
----
-
-## Project Structure
+## Project structure
 
 ```text
 CMDAI-CODE/
-├── cmdai.py                  # Main CLI entry point
-├── cmdai code.bat            # Windows batch launcher
-├── install.ps1               # Automated PowerShell installer
-├── install.bat               # Local installation batch wrapper
-├── package.json              # NPM package definition (supports npx github:...)
-├── bin/                      # Launcher wrappers (Node.js & Windows)
-├── assets/                   # Banners and visual assets
-├── src/cmdai/
-│   ├── agent/                # Agent loop, tools, subagents, background tasks & rendering
-│   ├── browser/              # Headless browser engine & agent viewer
-│   ├── core/                 # Sessions, settings, providers, checkpoints & updater
-│   ├── editor/               # In-app file editor and diff engine
-│   ├── mcp/                  # Model Context Protocol (MCP) client
-│   └── tui/                  # Textual UI, modals, widgets, input health & UIUpdateBus
-└── models/                   # Optional local .gguf model weights
+├── cmdai.py               main entry point
+├── install.ps1, .sh       installers
+├── bin/                   npm / npx launcher
+├── assets/                logo and screenshots
+├── tests/
+└── src/cmdai/
+    ├── agent/             agent loop, tools, subagents and background tasks
+    ├── core/              sessions, settings, providers, checkpoints and updates
+    ├── tui/               terminal interface
+    ├── desktop_bridge/    backend of the web UI
+    ├── browser/           browser agent
+    ├── editor/            terminal file editor
+    └── mcp/               Model Context Protocol client
 ```
-
----
 
 ## License
 
-Provided under a custom personal and non-commercial license. See [LICENSE](LICENSE) for full terms and restrictions.
+Personal and non-commercial use. See [LICENSE](LICENSE) for the full terms.
 
 Copyright (c) 2026 DevP10TR. All Rights Reserved.
