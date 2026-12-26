@@ -136,6 +136,7 @@ get_hero_logo = _get_hero_logo
 LOGO_HERO = _LOGO_HERO
 
 _CHECKPOINT_BUILD_LOCK = threading.Lock()
+_SESSION_SAVE_COND = threading.Condition()
 
 
 class SessionsMixin:
@@ -234,6 +235,7 @@ class SessionsMixin:
                 self._save_current_session()
         except Exception:
             pass
+        self._wait_for_session_saves()
 
 
     def _record_user_turn(self, text: str, turn_id: int, time_str: str = "", timestamp: Optional[float] = None) -> None:
@@ -582,21 +584,46 @@ class SessionsMixin:
                 "todo_list": list(getattr(self.agent_ctx, "todo_list", None) or []) if getattr(self.agent_ctx, "todo_list", None) is not None else None,
                 "pending_approval": dict(getattr(self, "_pending_approval_details", None)) if (getattr(self, "_post_turn_approval_active", False) and isinstance(getattr(self, "_pending_approval_details", None), dict)) else (getattr(self, "_pending_approval_details", None) if getattr(self, "_post_turn_approval_active", False) else None),
             }
-            lock = getattr(self, "_session_save_lock", None)
-            if lock is None:
-                import threading
-                lock = threading.Lock()
-                self._session_save_lock = lock
-            import threading
-            def _bg_save(mgr=self.session_manager, data=payload, lk=lock):
-                try:
-                    with lk:
-                        mgr.save_session(**data)
-                except Exception:
-                    pass
-            threading.Thread(target=_bg_save, daemon=True, name="cmdai-session-save").start()
+            self._queue_session_save(payload)
         except Exception:
             pass
+
+
+    def _queue_session_save(self, payload: Dict[str, Any]) -> None:
+        """Save in the background; while one save runs, only the newest state waits.
+
+        Every save writes the whole session, so older waiting ones are wasted work.
+        """
+        with _SESSION_SAVE_COND:
+            pending = getattr(self, "_pending_session_saves", None)
+            if pending is None:
+                pending = self._pending_session_saves = {}
+            pending[payload["session_id"]] = payload
+            if getattr(self, "_session_saver_running", False):
+                return
+            self._session_saver_running = True
+
+        def _drain(mgr=self.session_manager) -> None:
+            while True:
+                with _SESSION_SAVE_COND:
+                    if not pending:
+                        self._session_saver_running = False
+                        _SESSION_SAVE_COND.notify_all()
+                        return
+                    data = pending.pop(next(iter(pending)))
+                try:
+                    mgr.save_session(**data)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_drain, daemon=True, name="cmdai-session-save").start()
+
+    def _wait_for_session_saves(self, timeout: float = 20.0) -> bool:
+        """Block until queued saves are on disk. Closing earlier cut the file short."""
+        with _SESSION_SAVE_COND:
+            return _SESSION_SAVE_COND.wait_for(
+                lambda: not getattr(self, "_session_saver_running", False), timeout
+            )
 
 
     def _update_terminal_title(self) -> None:
@@ -1645,6 +1672,10 @@ class SessionsMixin:
             self.agent_ctx.todo_list = []
 
         self.current_session_id = session_id
+        try:
+            self.query_one("#side-chat-pane").switch_session(session_id)
+        except Exception:
+            pass
         self._session_flushed_on_exit = False
         sess_created = str(data.get("created_at") or data.get("last_written_at") or "")
         sess_time = ""

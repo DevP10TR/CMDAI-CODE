@@ -1,4 +1,4 @@
-"""CI/CD & GitHub PR Review runner (`cmdai code ci review`)."""
+"""CI/CD & GitHub PR Review runner (`cmdai code --ci review`)."""
 
 from __future__ import annotations
 

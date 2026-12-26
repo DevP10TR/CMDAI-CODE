@@ -1,5 +1,7 @@
+import json
 import os
 import pathlib
+import re
 from typing import Any, Dict, List, Optional, Set
 from rich.style import Style
 from rich.text import Text
@@ -90,9 +92,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
 
     BINDINGS = [
         Binding("escape", "dismiss_modal", "Close"),
-        Binding("space", "toggle_pin", "Toggle Pin", show=False),
         Binding("c", "compact_now", "Compact"),
-        Binding("u", "unpin_all", "Unpin All"),
     ]
 
     def __init__(
@@ -123,6 +123,39 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
     def _estimate_tokens(self, text: str) -> int:
         return max(1, len(text) // 4) if text else 0
 
+    @staticmethod
+    def _extract_tool_call_label(name: str, raw_args: Any) -> str:
+        t_name = str(name or "tool").strip()
+        args_dict: Dict[str, Any] = {}
+        if isinstance(raw_args, dict):
+            args_dict = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    args_dict = parsed
+            except Exception:
+                pass
+        target = ""
+        for k in (
+            "path", "file_path", "filepath", "filePath", "file",
+            "cmd", "command", "url", "query", "q", "pattern", "dir", "directory", "target",
+        ):
+            val = args_dict.get(k)
+            if val:
+                target = str(val).strip()
+                break
+        if target:
+            norm = target.replace("\\", "/")
+            if "/" in norm and not norm.startswith(("http://", "https://")):
+                parts = [p for p in norm.split("/") if p]
+                if len(parts) >= 2:
+                    target = "/".join(parts[-2:])
+            if len(target) > 28:
+                target = target[:27] + "…"
+            return f"{t_name} {target}"
+        return t_name
+
     def _compute_breakdown(self) -> Dict[str, Any]:
         sys_tokens = self._estimate_tokens(self.system_prompt)
         pinned_tokens = sum(self._estimate_tokens(content) for content in self.pinned_files.values())
@@ -130,6 +163,7 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         assistant_tokens = 0
         tool_tokens = 0
         heaviest: List[tuple] = []
+        call_id_to_label: Dict[str, str] = {}
 
         for path, content in self.pinned_files.items():
             tok = self._estimate_tokens(content)
@@ -143,15 +177,21 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
             think_raw = str(m.get("thinking", "") or m.get("reasoning_content", "") or "")
             think_tok = self._estimate_tokens(think_raw)
             tc_tok = 0
+            tc_labels: List[str] = []
             tcs = m.get("tool_calls")
             if isinstance(tcs, list):
                 for tc in tcs:
                     if isinstance(tc, dict):
                         fn = tc.get("function")
                         if isinstance(fn, dict):
-                            tc_tok += self._estimate_tokens(
-                                str(fn.get("name", "") or "") + str(fn.get("arguments", "") or "")
-                            )
+                            fn_name = str(fn.get("name", "") or "tool")
+                            fn_args = fn.get("arguments", "")
+                            tc_tok += self._estimate_tokens(fn_name + str(fn_args or ""))
+                            lbl = self._extract_tool_call_label(fn_name, fn_args)
+                            tc_labels.append(lbl)
+                            tc_id = str(tc.get("id") or "")
+                            if tc_id:
+                                call_id_to_label[tc_id] = lbl
                         else:
                             tc_tok += self._estimate_tokens(str(tc))
                     else:
@@ -160,15 +200,28 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
             if role == "tool" or stripped.startswith(("[tool:", "<tool_response")):
                 tool_tokens += tok + tc_tok
                 if tok + tc_tok > 0:
-                    first_line = stripped.splitlines()[0][:36] if stripped else f"tool #{idx + 1}"
-                    heaviest.append((tok + tc_tok, f"Tool: {first_line}"))
+                    tc_id = str(m.get("tool_call_id") or "")
+                    if tc_id and tc_id in call_id_to_label:
+                        lbl = f"{call_id_to_label[tc_id]} (output)"
+                    else:
+                        m_name = re.search(r'<tool_response\s+name="([^"]+)"', stripped, flags=re.IGNORECASE)
+                        if m_name:
+                            lbl = f"{m_name.group(1)} (output)"
+                        else:
+                            first_line = stripped.splitlines()[0][:36] if stripped else f"tool #{idx + 1}"
+                            lbl = f"Tool: {first_line}"
+                    heaviest.append((tok + tc_tok, lbl))
             elif role == "user":
                 user_tokens += tok
             else:
                 assistant_tokens += tok + think_tok
                 if tc_tok > 0:
                     tool_tokens += tc_tok
-                    heaviest.append((tc_tok, f"Tool call #{idx + 1}"))
+                    if tc_labels:
+                        extra = f" (+{len(tc_labels) - 1})" if len(tc_labels) > 1 else ""
+                        heaviest.append((tc_tok, f"{tc_labels[0]}{extra}"))
+                    else:
+                        heaviest.append((tc_tok, f"Tool call #{idx + 1}"))
 
         # Estimate rules & memory in workdir
         rules_tokens = 0
@@ -251,15 +304,22 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
             f"[dim]Auto-Compact:[/]   [bold white]{bd['threshold_pct']}%[/] [dim]· {bd['left_before_compact']:,} tokens left[/dim]",
             f"[dim]Session Usage:[/]  [bold #bc8cff]{session_tokens:,}[/] [dim]tokens cumulative (API total)[/dim]\n",
             "[bold white]Active Context Breakdown[/]",
+        ]
+        lines.extend([
             f"  [b #58a6ff]•[/] System Prompt:     {bd['sys_tokens']:>6,} tokens",
             f"  [b #58a6ff]•[/] MCP & Schemas ({bd['mcp_tool_count']}): {bd['mcp_tokens']:>6,} tokens",
             f"  [b #58a6ff]•[/] Rules & Memory:    {bd['rules_tokens']:>6,} tokens",
-            f"  [b #58a6ff]•[/] Pinned Files ({len(self.pinned_files)}):  {bd['pinned_tokens']:>6,} tokens",
+        ])
+        if self.pinned_files:
+            lines.append(
+                f"  [b #58a6ff]•[/] Pinned Files ({len(self.pinned_files)}):  {bd['pinned_tokens']:>6,} tokens"
+            )
+        lines.extend([
             f"  [b #58a6ff]•[/] User Messages:     {bd['user_tokens']:>6,} tokens",
             f"  [b #58a6ff]•[/] Assistant Turns:   {bd['assistant_tokens']:>6,} tokens",
             f"  [b #58a6ff]•[/] Tool Outputs:      {bd['tool_tokens']:>6,} tokens",
             f"  [b #58a6ff]•[/] Free Headroom:     {max(0, self.max_context - total_used):>6,} tokens\n",
-        ]
+        ])
 
         if bd["top_heaviest"]:
             lines.append("[bold white]Top 3 Heaviest[/]")
@@ -283,38 +343,30 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         else:
             lines.append("  [dim]• Status:          this model does not reason[/dim]")
 
-        lines.append(f"\n[bold white]Pinned Files ({len(self.pinned_files)})[/]")
-        if not self.pinned_files:
-            lines.append("  [dim](Select files on the right to pin)[/dim]")
-        else:
+        if self.pinned_files:
+            lines.append(f"\n[bold white]Pinned Files ({len(self.pinned_files)})[/]")
             for path, content in sorted(self.pinned_files.items()):
                 c_tok = self._estimate_tokens(content)
                 c_lines = len(content.splitlines())
                 lines.append(f"  [b #3fb950]✓[/] [b white]{path}[/] [dim]({c_lines}L · {c_tok}t)[/dim]")
+        else:
+            lines.append("\n[dim]Tip: Attach files in chat with @filename[/dim]")
 
         return "\n".join(lines)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog", classes="context-modal-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("[bold white]Context Window Inspector & Workspace Picker[/]", id="modal-title")
+                yield Static("[bold white]Context Window Inspector[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
 
             with Horizontal(id="context-split-container"):
                 with VerticalScroll(id="context-info-sidebar"):
                     yield Static(self._render_info_content(), id="context-info-content")
 
-                with Vertical(id="context-tree-container"):
-                    yield Static("[bold white]Workspace Files[/]", id="context-tree-header")
-                    yield ContextDirectoryTree(
-                        pathlib.Path(self.workdir),
-                        pinned=set(self.pinned_files.keys()),
-                        id="context-tree",
-                    )
-
             with Horizontal(id="modal-footer"):
                 yield Static(
-                    "[#8b949e]Space[/] [#6e7681]Pin/Unpin[/]   [#8b949e]C[/] [#6e7681]Compact[/]   [#8b949e]U[/] [#6e7681]Unpin All[/]",
+                    "[#8b949e]C[/] [#6e7681]Compact[/]   [#8b949e]Esc[/] [#6e7681]Close[/]",
                     id="modal-footer-left",
                 )
                 bd = self._compute_breakdown()

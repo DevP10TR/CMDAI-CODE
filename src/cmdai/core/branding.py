@@ -1,13 +1,14 @@
 """CMDAI CODE ASCII logo.
 
 Kept in core/ (not in tui/) so the CLI can print the logo for
-`cmdai code help` without importing Textual.
+`cmdai code --help` without importing Textual.
 """
 
 from __future__ import annotations
 
 import datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
 
 CMDAI_PARTS: List[str] = [
     " ██████╗███╗   ███╗██████╗  █████╗ ██╗",
@@ -50,6 +51,22 @@ def get_hero_logo(d: Optional[datetime.date] = None) -> str:
     for c_line, cd_line in zip(CMDAI_PARTS, CODE_PARTS):
         lines.append(f"[{cmdai_color}]{c_line}[/]{GAP}[{code_color}]{cd_line}[/]")
     return "\n".join(lines)
+
+
+START_LOGOS = ("classic", "hidden")
+
+
+def get_start_logo(style: str, width: int, height: int) -> Tuple[str, int]:
+    """Logo of the start screen and its height in lines.
+
+    The input sits just below the middle, so the logo needs the half above it.
+    A window too small for the logo shows none.
+    """
+    rows = len(CMDAI_PARTS)
+    fits = width >= len(CMDAI_PARTS[0] + GAP + CODE_PARTS[0]) + 2 and height // 2 - 3 >= rows
+    if style == "hidden" or not fits:
+        return "", 0
+    return get_hero_logo(), rows
 
 
 def get_plain_logo(d: Optional[datetime.date] = None) -> str:

@@ -87,7 +87,7 @@ Most terminal agents force you into one cloud vendor, freeze on heavy streams, o
 | **Browser Agent (`/browser`)** | Inspect running web apps with a built-in headless browser agent and live viewer. |
 | **Offline Voice Dictation (`F2` / `/voicemodel`)** | Dictate prompts directly in the terminal using local Whisper (`faster-whisper`) with live audio feedback, or connect Groq / OpenAI / OVH. |
 | **Safe Edits (`/diff`, `/checkpoints`, `/verify`)** | Review syntax-highlighted diffs before accepting, roll back to workspace checkpoints anytime, and run quick syntax/test checks. |
-| **Context, Memory & MCP (`/ctx`, `/memory`, `/rules`, `/mcp`)** | Pin files, persist project notes in `.cmdaicode/memory.md`, load `AGENTS.md` instructions, and connect external tools over Model Context Protocol. |
+| **Context, Memory & MCP (`/ctx`, `/memory`, `/rules`, `/system`, `/mcp`)** | Pin files, choose or write your own system prompt, persist project notes in `.cmdaicode/memory.md`, load `AGENTS.md` instructions, and connect external tools over Model Context Protocol. |
 | **Sessions & Sleeping Mode (`/sessions`, `/sleep`)** | Persistent, searchable conversations with automatic AI titles, plus configurable idle sleep (`/settings` → `System` → `Idle & Power`) that wakes right back into your live chat. |
 
 ---
@@ -96,10 +96,10 @@ Most terminal agents force you into one cloud vendor, freeze on heavy streams, o
 
 ```text
 cmdai code [dir]          Launch CMDAI CODE in the current or specified workspace
-cmdai editor [file]       Open the built-in terminal file editor
-cmdai mcp [command]       Manage MCP servers (list, add, remove, test)
-cmdai update              Check for and install the latest updates from GitHub
-cmdai addlocal            Interactive wizard to download or configure local .gguf models
+cmdai code --editor [file]       Open the built-in terminal file editor
+cmdai code --mcp [command]       Manage MCP servers (list, add, remove, test)
+cmdai code --update              Check for and install the latest updates from GitHub
+cmdai code --addlocal            Interactive wizard to download or configure local .gguf models
 cmdai --install-launcher  Register the global Windows terminal launcher
 ```
 
@@ -114,17 +114,18 @@ components, each on its own channel branch:
 | `web` (Rust `cmdai-web` host) | `web` | `web` |
 
 The web UI has no channel split: it lives on its own dedicated `web` branch
-holding only the web code, so updating the CLI never touches the web UI.
+holding only the web code, so it is updated separately from the CLI code. A plain update also refreshes
+the web UI when it is installed, and never installs it for you.
 
 Installation happens **only when a component is missing** - an existing build is
 never rebuilt or re-downloaded. Updates fast-forward the component's own branch
 to its newest revision and skip the work when nothing moved.
 
 ```text
-cmdai update                            # update everything (default)
-cmdai update --component cli            # terminal app only
-cmdai update --component web            # Rust web UI only
-cmdai update --component all --channel demo   # both, on the demo channel
+cmdai code --update                            # the CLI, and the web UI if it is installed
+cmdai code --update --component cli            # terminal app only
+cmdai code --update --component web            # Rust web UI only
+cmdai code --update --component all --channel demo   # both, on the demo channel
 ```
 
 The same selection is available in the TUI: `/update`, `/update demo`,

@@ -521,7 +521,7 @@ class MCPServerModal(ModalScreen[None]):
             return False
         setter = getattr(self.client, "set_option", None)
         if setter is None:
-            self.notify("This client is read-only - use cmdai mcp to change settings")
+            self.notify("This client is read-only - use cmdai code --mcp to change settings")
             return False
         if not setter(name, key, value):
             self.notify(f"Could not save {key} for {name} - "
@@ -599,7 +599,7 @@ class MCPServerModal(ModalScreen[None]):
         if not name:
             return
         if getattr(self.client, "rename_server", None) is None:
-            self.notify("This client is read-only - rename with cmdai mcp")
+            self.notify("This client is read-only - rename with cmdai code --mcp")
             return
         try:
             self.app.push_screen(_PromptScreen("Rename server", name),
@@ -627,7 +627,7 @@ class MCPServerModal(ModalScreen[None]):
         if not name:
             return
         if getattr(self.client, "remove_server", None) is None:
-            self.notify("This client is read-only - remove with cmdai mcp")
+            self.notify("This client is read-only - remove with cmdai code --mcp")
             return
         # Textual has no confirm(). Pushing a screen rather than blocking
         # keeps the window responsive, which a modal.raise_error or a
@@ -664,7 +664,7 @@ class MCPServerModal(ModalScreen[None]):
 
     def action_add(self) -> None:
         if self.client.add_server is None:
-            self.notify("Adding needs a restart. Use: cmdai mcp add …")
+            self.notify("Adding needs a restart. Use: cmdai code --mcp add …")
             return
         self.app.push_screen(MCPAddModal(self.client), self._on_added)
 

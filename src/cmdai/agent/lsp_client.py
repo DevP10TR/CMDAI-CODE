@@ -512,6 +512,17 @@ def is_tool_available(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+def _ruff_severity(line: str) -> str:
+    """Severity of one `ruff --output-format=concise` line.
+
+    Only the text after `path:line:col:` counts: a path such as `E:\\x.py`
+    says nothing about the finding.
+    """
+    match = re.search(r":\d+:\d+:\s*(.*)$", line)
+    rest = match.group(1) if match else ""
+    return "error" if re.match(r"(E9\d\d|SyntaxError|invalid-syntax)\b", rest) else "warning"
+
+
 def run_file_diagnostics(file_path: str, workdir: Optional[str] = None) -> List[Dict[str, Any]]:
     if not os.path.exists(file_path):
         return []
@@ -542,7 +553,7 @@ def run_file_diagnostics(file_path: str, workdir: Optional[str] = None) -> List[
                 for line in res.stdout.splitlines():
                     clean = line.strip()
                     if clean and ":" in clean:
-                        diagnostics.append({"source": "ruff", "message": clean, "severity": "error" if "E" in clean or "F" in clean else "warning"})
+                        diagnostics.append({"source": "ruff", "message": clean, "severity": _ruff_severity(clean)})
             except Exception:
                 pass
         elif is_tool_available("pyright"):

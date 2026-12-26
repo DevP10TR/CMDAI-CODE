@@ -1,4 +1,4 @@
-"""Inline self-erasing prompt_toolkit pickers & viewers for `cmdai code tiny`.
+"""Inline self-erasing prompt_toolkit pickers & viewers for `cmdai code --tiny`.
 
 Each picker mirrors its corresponding CMDAI CODE TUI modal 1:1 in behavior,
 backend integration, and visual styling while rendering inline without taking
@@ -1577,132 +1577,6 @@ def pick_verify_inline(
     return app.run()
 
 
-def view_tools_inline(
-    sess: Any,
-    *,
-    pt_input: Any = None,
-    pt_output: Any = None,
-) -> bool:
-    """Inspect & expand/collapse session tool and thinking blocks inline."""
-    items = list(getattr(sess, "tool_log", None) or [])
-    if not items:
-        return False
-
-    state: Dict[str, Any] = {"sel": len(items) - 1, "changed": False}
-
-    def _render_list():
-        max_rows = 8
-        sel = max(0, min(len(items) - 1, int(state["sel"])))
-        state["sel"] = sel
-        start = max(0, min(len(items) - max_rows, sel - max_rows + 1)) if len(items) > max_rows else 0
-        window = items[start : start + max_rows]
-
-        frags: List[Tuple[str, str]] = []
-        for idx, item in enumerate(window):
-            real_idx = start + idx
-            is_sel = real_idx == sel
-            is_exp = bool(item.get("expanded"))
-            if item.get("kind") == "thinking":
-                glyph = "✻" if is_exp else "⌬"
-                label = "Thinking"
-            else:
-                glyph = "○" if is_exp else "●"
-                label = str(item.get("display_name") or item.get("name") or "Tool")
-            summary = str(item.get("summary") or "")
-            if item.get("kind") == "tool" and item.get("elapsed_s"):
-                es = float(item["elapsed_s"])
-                if es >= 0.05:
-                    summary = f"{es:.1f}s  {summary}".strip()
-            if not item.get("ok", True):
-                summary = f"{summary} [failed]".strip()
-            row_cls = "class:sel-active" if is_sel else "class:item"
-            dim_cls = "class:sel-dim" if is_sel else "class:dim"
-            frags.append((row_cls, f"  {glyph}  {label:<12}"))
-            frags.append((dim_cls, f" {summary[:56]}"))
-            if idx < len(window) - 1:
-                frags.append(("", "\n"))
-        return frags
-
-    def _render_preview():
-        sel = max(0, min(len(items) - 1, int(state["sel"])))
-        item = items[sel]
-        if not item.get("expanded"):
-            return [("class:dim", "  Press Enter / Space to expand details")]
-        body = str(item.get("body") or "").strip()
-        if not body:
-            return [("class:dim", "  (No additional details)")]
-        lines = body.splitlines()[:12]
-        frags: List[Tuple[str, str]] = []
-        for idx, ln in enumerate(lines):
-            frags.append(("class:dim", f"    {ln[:110]}"))
-            if idx < len(lines) - 1:
-                frags.append(("", "\n"))
-        if len(body.splitlines()) > 12:
-            frags.append(("", "\n"))
-            frags.append(("class:dim", f"    … +{len(body.splitlines()) - 12} more lines (expanded in chat)"))
-        return frags
-
-    kb = KeyBindings()
-
-    @kb.add("up")
-    def _up(ev) -> None:
-        state["sel"] = (int(state["sel"]) - 1) % len(items)
-        ev.app.invalidate()
-
-    @kb.add("down")
-    def _down(ev) -> None:
-        state["sel"] = (int(state["sel"]) + 1) % len(items)
-        ev.app.invalidate()
-
-    @kb.add("enter")
-    @kb.add(" ")
-    def _toggle_one(ev) -> None:
-        sel = max(0, min(len(items) - 1, int(state["sel"])))
-        items[sel]["expanded"] = not bool(items[sel].get("expanded"))
-        state["changed"] = True
-        ev.app.invalidate()
-
-    @kb.add("a")
-    def _toggle_all(ev) -> None:
-        any_exp = any(bool(it.get("expanded")) for it in items)
-        target_exp = not any_exp
-        for it in items:
-            it["expanded"] = target_exp
-        sess.tools_expanded = target_exp
-        state["changed"] = True
-        ev.app.invalidate()
-
-    @kb.add("escape")
-    @kb.add("c-c")
-    @kb.add("q")
-    def _close(ev) -> None:
-        ev.app.exit(result=bool(state["changed"]))
-
-    app = Application(
-        layout=Layout(HSplit([
-            Window(content=FormattedTextControl([("class:title", "  Session Tools & Thinking")]), height=1, dont_extend_height=True),
-            Window(content=FormattedTextControl(_render_list), height=Dimension(min=1, max=8), dont_extend_height=True),
-            Window(height=1, char=" "),
-            Window(content=FormattedTextControl(_render_preview), height=Dimension(min=1, max=13), dont_extend_height=True),
-            Window(height=1, char=" "),
-            Window(
-                content=FormattedTextControl([
-                    ("class:dim", "  ↑↓ Navigate  ·  Enter/Space Expand/Collapse  ·  a Toggle All  ·  Esc Back to chat"),
-                ]),
-                height=1,
-                dont_extend_height=True,
-            ),
-        ])),
-        key_bindings=kb,
-        style=_PICKER_STYLE,
-        full_screen=False,
-        erase_when_done=True,
-        input=pt_input,
-        output=pt_output,
-    )
-    return bool(app.run())
-
-
 def view_help_inline(
     commands: List[Tuple[str, str]],
     *,
@@ -1733,7 +1607,7 @@ def view_help_inline(
             Window(height=1, char=" "),
             Window(
                 content=FormattedTextControl([
-                    ("class:dim", "  Shortcuts: Shift+Tab mode · Ctrl+T thinking · Alt+T expand/collapse tools · Ctrl+O tools · Ctrl+L clear · Esc interrupt"),
+                    ("class:dim", "  Shortcuts: Shift+Tab mode · Ctrl+T thinking · Ctrl+O expand/collapse tools · Ctrl+L clear · Esc interrupt"),
                 ]),
                 height=1,
                 dont_extend_height=True,

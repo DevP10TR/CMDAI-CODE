@@ -8,29 +8,10 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from ...core.settings import get_settings
-
-DEFAULT_SYSTEM_PROMPTS = [
-    {
-        "name": "Code Agent (Standard)",
-        "text": "You are CMDAI CODE, an autonomous terminal AI programming agent running on Windows. Help the user analyze, write, debug, and test code accurately.",
-    },
-    {
-        "name": "Senior Software Architect",
-        "text": "You are a Senior Principal Software Engineer. Focus on modular system design, clean architecture, performance, security, and enterprise engineering best practices.",
-    },
-    {
-        "name": "Code Reviewer & Security Analyst",
-        "text": "You are an expert security and code reviewer. Analyze code for bugs, logic errors, edge cases, vulnerabilities, and optimization opportunities.",
-    },
-    {
-        "name": "Concise Minimalist",
-        "text": "Answer with extreme brevity and precision. Output code directly with minimal prose and zero unnecessary filler.",
-    },
-]
-
+from ...core.system_prompts import DEFAULT_PROMPT_NAME, DEFAULT_SYSTEM_PROMPTS
 
 class SystemPromptEditScreen(ModalScreen[Optional[Dict[str, str]]]):
-    """Editor modal for creating a new system prompt (matching AGENTS.md editor style)."""
+    """Editor modal for a new or existing system prompt (matching AGENTS.md editor style)."""
 
     BINDINGS = [
         Binding("escape", "cancel_edit", "Cancel"),
@@ -68,14 +49,20 @@ class SystemPromptEditScreen(ModalScreen[Optional[Dict[str, str]]]):
     }
     """
 
+    def __init__(self, name: str = "", text: str = "", **kwargs):
+        super().__init__(**kwargs)
+        self._initial_name = name
+        self._initial_text = text
+
     def compose(self) -> ComposeResult:
+        title = "Edit system prompt" if self._initial_name else "New system prompt"
         with Vertical(id="modal-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("[bold white]New system prompt[/]", id="modal-title")
+                yield Static(f"[bold white]{title}[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
-            yield Input(placeholder="Prompt name...", id="sp-name")
+            yield Input(value=self._initial_name, placeholder="Prompt name...", id="sp-name")
             yield TextArea(
-                "",
+                self._initial_text,
                 language="markdown",
                 soft_wrap=True,
                 id="sp-text",
@@ -108,6 +95,7 @@ class SystemPromptModal(ModalScreen[Optional[Dict[str, str]]]):
         Binding("enter", "select_item", "Select"),
         Binding("up", "cursor_up", "Up", show=False),
         Binding("down", "cursor_down", "Down", show=False),
+        Binding("ctrl+e", "edit_item", "Edit", priority=True),
     ]
 
     def __init__(self, active_name: str = "", **kwargs):
@@ -129,6 +117,7 @@ class SystemPromptModal(ModalScreen[Optional[Dict[str, str]]]):
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield Input(placeholder="Search prompts...", id="modal-search")
             yield OptionList(id="modal-list")
+            yield Static("[#8b949e]Enter[/] [#6e7681]Use[/]  [#8b949e]Ctrl+E[/] [#6e7681]Edit[/]", id="modal-footer-left")
 
     def on_mount(self) -> None:
         self._refresh_options()
@@ -187,8 +176,26 @@ class SystemPromptModal(ModalScreen[Optional[Dict[str, str]]]):
         else:
             self.dismiss(None)
 
-    def _on_edit_done(self, result: Optional[Dict[str, str]]) -> None:
+    def action_edit_item(self) -> None:
+        idx = self.query_one("#modal-list", OptionList).highlighted
+        if idx is None or not 1 <= idx <= len(self.filtered):
+            return
+        prompt = self.filtered[idx - 1]
+        if prompt["name"] == DEFAULT_PROMPT_NAME:
+            self.app.notify("The built-in prompt cannot be edited. Create a new one.", title="System Prompt", timeout=3.0)
+            return
+        self.app.push_screen(
+            SystemPromptEditScreen(prompt["name"], prompt.get("text", "")),
+            lambda result: self._on_edit_done(result, replaced=prompt["name"]),
+        )
+
+    def _on_edit_done(self, result: Optional[Dict[str, str]], replaced: str = "") -> None:
         if result:
+            if result["name"] == DEFAULT_PROMPT_NAME:
+                self.app.notify("This name belongs to the built-in prompt.", title="System Prompt", severity="warning", timeout=3.0)
+                return
+            # One name, one prompt: the active one is looked up by its name.
+            self.prompts = [p for p in self.prompts if p["name"] not in (result["name"], replaced)]
             self.prompts.insert(0, result)
             self.settings.config["system_prompts"] = self.prompts
             self.settings.save_config()

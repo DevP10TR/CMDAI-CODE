@@ -353,7 +353,10 @@ def test_side_chat_synthesizes_final_answer_when_max_steps_end_with_tools(tmp_pa
 
             with patch("cmdai.core.providers.stream_chat_completion", side_effect=_always_tool_stream):
                 pane.submit_prompt("What is in notes.txt?")
-                await pilot.pause(0.8)
+                for _ in range(30):
+                    await pilot.pause(0.1)
+                    if not pane._is_generating:
+                        break
 
             assert pane._messages[-1]["content"] == "Final synthesized answer"
             scroll = pane.query_one("#side-chat-scroll")
@@ -412,5 +415,104 @@ def test_side_chat_static_glyph_when_main_spins_and_unified_chip_style():
             side_inp.cursor_location = (0, len(side_inp.text))
             await pilot.press("backspace")
             assert side_inp.text == "See "
+
+    asyncio.run(_run())
+
+
+def test_side_chat_auto_scroll_pause_and_more_below():
+    from textual import events
+    from cmdai.tui.widgets.side_chat import SideChatScroll
+
+    async def _run() -> None:
+        app = _SideHostApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            pane = app.query_one("#side-chat-pane", SideChatPane)
+            pane.styles.display = "block"
+            sc = pane.query_one("#side-chat-scroll", SideChatScroll)
+            for i in range(15):
+                sc.mount(UserMessageCard(f"Message {i}\nline2\nline3", turn_id=i))
+            await pilot.pause()
+            pane._scroll_end(force=True)
+            await pilot.pause()
+
+            # Simulate user scrolling up with mouse wheel
+            sc.on_mouse_scroll_up(events.MouseScrollUp(sc, 5, 5, 0, False, False, False, False, False))
+            await pilot.pause()
+            assert pane._auto_scroll_enabled is False
+            assert pane._follow_hint_visible is True
+            jump_txt = str(pane.query_one("#side-jump-to-new", Static).render())
+            assert "more below" in jump_txt.lower()
+
+            saved_y = sc.scroll_y
+            # Streaming scroll_end(force=False) must NOT yank user back to bottom
+            pane._scroll_end(force=False)
+            await pilot.pause()
+            assert sc.scroll_y == saved_y
+
+            # Clicking "more below" jumps to bottom and hides hint
+            pane._scroll_to_end_if_enabled(force=True)
+            await pilot.pause()
+            assert pane._auto_scroll_enabled is True
+            assert pane._follow_hint_visible is False
+
+    asyncio.run(_run())
+
+
+def test_side_chat_per_session_ram_isolation():
+    async def _run() -> None:
+        app = _SideHostApp()
+        async with app.run_test(size=(100, 30)) as pilot:
+            pane = app.query_one("#side-chat-pane", SideChatPane)
+            pane.styles.display = "block"
+            pane.switch_session("sess_a")
+
+            with patch(
+                "cmdai.core.providers.stream_chat_completion",
+                return_value=("Reply A", ""),
+            ):
+                pane.submit_prompt("Hello A")
+                await pilot.pause(0.25)
+
+            assert len(pane._messages) == 2
+            assert len(pane._turn_cards) == 1
+
+            # Switch to session B: must be completely empty
+            pane.switch_session("sess_b")
+            await pilot.pause()
+            assert pane._messages == []
+            assert pane._turn_cards == []
+            assert len(list(pane.query_one("#side-chat-scroll").query(UserMessageCard))) == 0
+
+            # Switch back to session A: restored from RAM
+            pane.switch_session("sess_a")
+            await pilot.pause()
+            assert len(pane._messages) == 2
+            assert len(pane._turn_cards) == 1
+            assert len(list(pane.query_one("#side-chat-scroll").query(UserMessageCard))) == 1
+
+    asyncio.run(_run())
+
+
+def test_ask_modal_double_dismiss_does_not_raise_screen_stack_error():
+    from cmdai.tui.modals.ask import AskModal
+
+    async def _run() -> None:
+        app = CMDAICodeTUI()
+        results = []
+        async with app.run_test(size=(100, 30)) as pilot:
+            modal = AskModal(question="Proceed?", options=["Yes, proceed", "No, skip"])
+            app.push_screen(modal, callback=lambda r: results.append(r))
+            await pilot.pause()
+
+            # Simulate double-dismiss (e.g. OptionSelected + Enter binding in same tick)
+            modal._pick_index(0)
+            modal._pick_index(0)
+            modal.action_select_or_submit()
+            await pilot.pause()
+
+            assert results == ["Yes, proceed"]
+            assert len(app.screen_stack) == 1
+            # Defense-in-depth pop_screen on base screen must not raise
+            assert app.pop_screen() is None
 
     asyncio.run(_run())

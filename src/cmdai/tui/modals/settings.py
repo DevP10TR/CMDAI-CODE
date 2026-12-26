@@ -22,6 +22,7 @@ from ...core.keybinds import (
     reset_keybind,
     set_keybind,
 )
+from ...core.branding import START_LOGOS
 from ...core.launcher import install_global_launcher
 from ...core.settings import get_settings
 
@@ -275,6 +276,7 @@ class SettingsModal(ModalScreen[bool]):
 
     TABS: List[Tuple[str, str]] = [
         ("appearance", "Appearance"),
+        ("steps", "Agent Steps"),
         ("session", "Session & Chat"),
         ("keybinds", "Keybinds"),
         ("system", "System"),
@@ -409,6 +411,12 @@ class SettingsModal(ModalScreen[bool]):
         color: #79c0ff;
         text-style: bold;
     }
+    .settings-steps-preview {
+        width: 100%;
+        height: auto;
+        background: #000000;
+        padding: 1 2;
+    }
     .settings-empty {
         width: 100%;
         height: 3;
@@ -437,6 +445,7 @@ class SettingsModal(ModalScreen[bool]):
 
     def __init__(self, initial_tab: str = "appearance", **kwargs):
         super().__init__(**kwargs)
+        self._steps_preview: Optional[Static] = None
         self.settings = get_settings()
         valid_tabs = {tid for tid, _ in self.TABS}
         self.active_tab: str = initial_tab if initial_tab in valid_tabs else "appearance"
@@ -604,7 +613,7 @@ class SettingsModal(ModalScreen[bool]):
         self.settings.save_config()
 
     def _cycle_mode_preset(self, mode_id: str, step: int) -> None:
-        options = ["ask all", "partial", "bypass", "custom"] if mode_id == "plan" else ["partial", "bypass", "ask all", "custom"]
+        options = ["read only", "ask all", "bypass"] if mode_id == "plan" else ["partial", "bypass", "ask all", "custom"]
         cur = self.settings.get_mode_permission_preset(mode_id)
         nxt = self._cycle_list(options, cur, step)
         self.settings.set_mode_permission_preset(mode_id, nxt)
@@ -668,12 +677,12 @@ class SettingsModal(ModalScreen[bool]):
                 "id": "ui_hero_logo",
                 "tab": "appearance",
                 "group": "Theme & Colors",
-                "label": "Hero Logo Style",
-                "desc": "Display style of the CMDAI CODE title on the home screen.",
+                "label": "Start Screen Logo",
+                "desc": "classic writes CMDAI CODE in big letters, hidden shows no logo.",
                 "kind": "cycle",
                 "live_ui": True,
-                "get": lambda: str((self.settings.config.get("ui") or {}).get("hero_logo", "full") or "full"),
-                "act": lambda step: self._cycle_path("ui", "hero_logo", ["full", "compact", "hidden"], "full", step),
+                "get": lambda: str((self.settings.config.get("ui") or {}).get("start_logo", "classic") or "classic"),
+                "act": lambda step: self._cycle_path("ui", "start_logo", list(START_LOGOS), "classic", step),
             },
             {
                 "id": "ui_hero_version",
@@ -781,9 +790,19 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda _step: self._toggle_bool_path("ui", "show_token_speed", True),
             },
             {
+                "id": "ui_fold_steps",
+                "tab": "steps",
+                "group": "After a Reply",
+                "label": "Agent Steps",
+                "desc": "open: every step in its own row. folded: one line, click it to see the steps. Ctrl+O: all.",
+                "kind": "cycle",
+                "get": lambda: "folded" if (self.settings.config.get("ui") or {}).get("fold_steps", True) else "open",
+                "act": lambda _step: self._toggle_fold_steps(),
+            },
+            {
                 "id": "ui_expand_thinking",
-                "tab": "appearance",
-                "group": "Messages & Motion",
+                "tab": "steps",
+                "group": "Details",
                 "label": "Expand Thinking by Default",
                 "desc": "Automatically expand reasoning blocks instead of collapsing them.",
                 "kind": "bool",
@@ -812,8 +831,8 @@ class SettingsModal(ModalScreen[bool]):
             },
             {
                 "id": "ui_auto_expand_write",
-                "tab": "appearance",
-                "group": "Messages & Motion",
+                "tab": "steps",
+                "group": "Details",
                 "label": "Auto-Expand Write Tool",
                 "desc": "Expand write tool preview while generating and collapse automatically when done.",
                 "kind": "bool",
@@ -822,8 +841,8 @@ class SettingsModal(ModalScreen[bool]):
             },
             {
                 "id": "ui_show_tool_elapsed",
-                "tab": "appearance",
-                "group": "Messages & Motion",
+                "tab": "steps",
+                "group": "Details",
                 "label": "Show Tool Elapsed Time",
                 "desc": "Show execution duration next to tool headers.",
                 "kind": "bool",
@@ -942,6 +961,16 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda step: self._cycle_path("session", "auto_compact_threshold", [70, 80, 90, 95, 97], 97, step),
             },
             {
+                "id": "sess_trim_history",
+                "tab": "session",
+                "group": "Context & Resilience",
+                "label": "Clear Old Tool Results",
+                "desc": "Send short notes instead of old tool results to save tokens. The saved chat keeps everything.",
+                "kind": "bool",
+                "get": lambda: _bool(bool((self.settings.config.get("session") or {}).get("trim_history", True))),
+                "act": lambda _step: self._toggle_bool_path("session", "trim_history", True),
+            },
+            {
                 "id": "sess_auto_retry_count",
                 "tab": "session",
                 "group": "Context & Resilience",
@@ -1008,9 +1037,9 @@ class SettingsModal(ModalScreen[bool]):
 
         # ── SYSTEM ───────────────────────────────────────────────────────────
         mode_perm_specs = [
-            ("auto", "Auto Mode", "Permission preset for Auto mode (partial / bypass / ask all / custom)."),
-            ("code", "Code Mode", "Permission preset for Code mode (partial / bypass / ask all / custom)."),
-            ("plan", "Plan Mode", "Permission preset for Plan mode (ask all / partial / bypass / custom)."),
+            ("auto", "Auto Mode", "Permission preset for Auto mode (bypass off / bypass / ask all / custom)."),
+            ("code", "Code Mode", "Permission preset for Code mode (bypass off / bypass / ask all / custom)."),
+            ("plan", "Plan Mode", "Permission preset for Plan mode (read only / ask all / bypass)."),
         ]
         perm_tool_specs = [
             ("read", "Read File Permission", "Permission policy for 'read'.", "allow"),
@@ -1029,10 +1058,14 @@ class SettingsModal(ModalScreen[bool]):
                 "label": m_label,
                 "desc": m_desc,
                 "kind": "cycle",
-                "get": lambda mid=m_id: self.settings.get_mode_permission_preset(mid),
+                "get": lambda mid=m_id: (
+                    "bypass off"
+                    if self.settings.get_mode_permission_preset(mid) == "partial"
+                    else self.settings.get_mode_permission_preset(mid)
+                ),
                 "act": lambda step, mid=m_id: self._cycle_mode_preset(mid, step),
             })
-            if self.settings.get_mode_permission_preset(m_id) == "custom":
+            if m_id != "plan" and self.settings.get_mode_permission_preset(m_id) == "custom":
                 for pkey, plabel, pdesc, pdef in perm_tool_specs:
                     dflt = "ask" if m_id == "plan" else pdef
                     items.append({
@@ -1489,6 +1522,13 @@ class SettingsModal(ModalScreen[bool]):
 
         avail_w = self._inner_width()
         tab_names = dict(self.TABS)
+        # One header per section: keep the rows of a group together, groups in
+        # the order they first appear in the catalog.
+        order: Dict[Any, int] = {}
+        for it in pool:
+            order.setdefault((it["tab"], it["group"]), len(order))
+        pool = sorted(pool, key=lambda it: order[(it["tab"], it["group"])])
+
         last_group = ""
         row_idx = 0
         to_mount = []
@@ -1503,6 +1543,11 @@ class SettingsModal(ModalScreen[bool]):
             self._row_widgets.append(row_w)
             self._visible_items.append(it)
             row_idx += 1
+        self._steps_preview = None
+        if self.active_tab == "steps" and not q:
+            to_mount.append(Static(self._section_heading("Preview", avail_w), classes="settings-group-hdr"))
+            self._steps_preview = Static("", classes="settings-steps-preview")
+            to_mount.append(self._steps_preview)
         container.mount_all(to_mount)
 
         self.selected_idx = max(0, min(len(self._visible_items) - 1, self.selected_idx))
@@ -1510,7 +1555,41 @@ class SettingsModal(ModalScreen[bool]):
         self._refresh_visible_rows()
         self._update_footer()
 
+    def _toggle_fold_steps(self) -> None:
+        self._toggle_bool_path("ui", "fold_steps", True)
+        refresh = getattr(self.app, "_set_steps_folded", None)
+        if refresh is not None:
+            refresh(None)  # turns already in the chat follow the new choice at once
+
+    def _steps_preview_text(self) -> Text:
+        """A finished turn, drawn exactly the way the chat draws it."""
+        folded = bool((self.settings.config.get("ui") or {}).get("fold_steps", True))
+        grey, dim, white = "#8b949e", "#484d55", "#e6edf3"
+
+        def tool(name: str, target: str) -> Text:
+            return Text.assemble(("●  ", grey), (name, f"bold {grey}"), (f" {target}", grey))
+
+        thinking = Text.assemble(("⌬  Thinking", grey), ("  1.2s", dim))
+        if folded:
+            first = [Text("⌬  Read 2 files", style=grey)]
+            second = [Text("⌬  Edited 1 file, ran 1 command", style=grey)]
+        else:
+            first = [thinking, tool("Read", "src/auth.py"), tool("Read", "src/session.py")]
+            second = [tool("Edit", "src/auth.py"), tool("Command", "pytest -q")]
+        lines = [
+            *first,
+            Text("The token expires too early. I'll refresh it sooner.", style=white),
+            *second,
+            Text("The login fix is ready and all tests pass.", style=white),
+            Text.assemble(("⌬  ", "bold #58a6ff"), ("Done", f"bold {white}"), ("  ·  8.4s", grey)),
+        ]
+        out = Text("\n\n", no_wrap=True, overflow="ellipsis").join(lines)
+        out.no_wrap, out.overflow = True, "ellipsis"
+        return out
+
     def _refresh_visible_rows(self) -> None:
+        if self._steps_preview is not None:
+            self._steps_preview.update(self._steps_preview_text())
         rw = self._inner_width()
         surf = self._current_surface_hex()
         acc = self._current_accent_hex()
@@ -1596,7 +1675,15 @@ class SettingsModal(ModalScreen[bool]):
         try:
             scroll = self.query_one("#settings-scroll", VerticalScroll)
             row_w = self._row_widgets[self.selected_idx]
-            scroll.scroll_to_widget(row_w, animate=False)
+            if self.selected_idx == 0:
+                scroll.scroll_home(animate=False, immediate=True)
+                return
+            # The heading above the first row of a group comes along with it.
+            rows = list(self.query_one("#settings-inner", Vertical).children)
+            above = rows[rows.index(row_w) - 1]
+            if above.has_class("settings-group-hdr"):
+                scroll.scroll_to_widget(above, animate=False, immediate=True)
+            scroll.scroll_to_widget(row_w, animate=False, immediate=True)
         except Exception:
             pass
 

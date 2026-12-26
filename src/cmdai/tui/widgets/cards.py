@@ -32,9 +32,11 @@ from .helpers import get_lexer_for_path, is_api_error_message, copy_text_to_clip
 
 from .user_card import _ActionStatic, UserMessageCard, ClickableMessage
 from .thinking_block import LoadingBlock, ThinkingBlock
+from .history_window import FreezableTurn
 from .live_tool import LiveToolIndicator
+from .step_group import FOLDED_CLASS, StepGroup
 from .todo_bar import TodoPreviewBar
-from .streaming_markdown import StreamingMarkdownView
+from .streaming_markdown import SelectableMarkdownStatic, StreamingMarkdownView, _normalize_status_emojis
 
 
 _SUBAGENT_ACTIVITY_LABELS: Dict[str, str] = {
@@ -113,7 +115,7 @@ def _format_subagent_activity(raw: str) -> str:
     return first.capitalize() if first else "Thinking"
 
 
-class AssistantTurnCard(Vertical):
+class AssistantTurnCard(FreezableTurn, Vertical):
     """Unified assistant turn card containing model header, loading block, thinking block,
     tool blocks, markdown response, and completion footer (Swift style)."""
 
@@ -124,6 +126,9 @@ class AssistantTurnCard(Vertical):
     AssistantTurnCard {
         width: 100%;
         height: auto;
+    }
+    AssistantTurnCard .-folded {
+        display: none;
     }
     """
 
@@ -185,6 +190,11 @@ class AssistantTurnCard(Vertical):
         self.generating_tool_target: str = ""
         self.generating_tool_call_idx: Optional[Any] = None
         self._tool_gen_epoch: int = 0
+        # Stream indexes of calls that already finished in this step. Late
+        # stream events for them must not draw the tool a second time.
+        self._finished_call_idxs: set = set()
+        # Which stream index announced a (tool, target) in this step.
+        self._announced_idx: Dict[Tuple[str, str], Any] = {}
         self.current_live_tool_text: str = ""
         self.tool_blocks: List[ToolBlock] = []
         # Live code captured per (tool, target) so the final Write/Edit card can
@@ -242,14 +252,104 @@ class AssistantTurnCard(Vertical):
                 pass
         if self.raw_text:
             self._render_body(self.raw_text)
-            if getattr(self, "_keep_generating_on_mount", False):
-                self._start_spinner()
-            else:
-                self.finish(0.0)
+        self.sync_step_groups()
+        if not self.is_generating:
+            # Replayed cards finish before they mount: finishing again would
+            # drop their token counts, and a spinner here would tick forever.
+            return
+        if self.raw_text and not getattr(self, "_keep_generating_on_mount", False):
+            self.finish(0.0)
         else:
             self._start_spinner()
 
+    def sync_step_groups(self, reset: bool = False) -> None:
+        """Put one StepGroup line above each run of tool rows and fold it if due.
+
+        Folded rows are closed from the first step on, also while the turn
+        works: the line then names the running step. Ctrl+O sets
+        `app.steps_folded`, which then decides for every turn; a click on one
+        line decides for that line until the next Ctrl+O (`reset`).
+        """
+        if not self.is_mounted:
+            return
+        runs: List[List[Any]] = []
+        run: List[Any] = []
+        lead: List[Any] = []  # thinking that no step has followed yet
+        alone: List[Any] = []
+        for w in [*self.thinking_container.children, *self.flow_container.children]:
+            if isinstance(w, StepGroup):
+                continue
+            if isinstance(w, ToolBlock) and w.is_step():
+                if not run:
+                    run.extend(lead)
+                    lead = []
+                    runs.append(run)
+                run.append(w)
+            elif isinstance(w, ThinkingBlock):
+                (run or lead).append(w)
+            elif isinstance(w, ToolBlock) or str(getattr(w, "_raw_markdown", "") or "").strip():
+                alone.extend(lead)
+                run, lead = [], []
+
+        choice = self._steps_folded_now()
+        # "Open" is the plain list of rows, so it gets no summary line of its own.
+        line = self._folds_steps()
+        live = set()
+        for block in [*alone, *lead]:
+            # A blink of a thought before a comment is not worth a line.
+            block.set_class(choice and block.is_finished and block.elapsed < 1.0, FOLDED_CLASS)
+        for rows in runs:
+            group = getattr(rows[0], "_step_group", None)
+            if group is None:
+                group = rows[0]._step_group = StepGroup()
+                rows[0].parent.mount(group, before=rows[0])
+            live.add(group)
+            group.rows = rows
+            if reset:
+                group.user_folded = None
+            folded = choice if group.user_folded is None else group.user_folded
+            group.active = group.active and self.is_generating
+            group.apply(folded, show_line=line or group.user_folded is not None)
+        for group in self.query(StepGroup):
+            if group not in live:
+                group.remove()
+
+    def _open_step_group(self) -> Optional[StepGroup]:
+        """The line that still takes steps: nothing but steps came after it."""
+        if not self.is_generating:
+            return None
+        for w in reversed(list(self.flow_container.children)):
+            if isinstance(w, StepGroup) or w.has_class("card-body") and not str(getattr(w, "_raw_markdown", "") or "").strip():
+                continue
+            return next((g for g in self.query(StepGroup) if any(r is w for r in g.rows)), None)
+        return None
+
+    def _steps_folded_now(self) -> bool:
+        choice = getattr(self.app, "steps_folded", None)
+        return self._folds_steps() if choice is None else bool(choice)
+
+    def _folds_steps(self) -> bool:
+        try:
+            return bool((self.app.settings.config.get("ui") or {}).get("fold_steps", True))
+        except Exception:
+            return True
+
+    def _expands_thinking(self) -> bool:
+        try:
+            return bool((self.app.settings.config.get("ui") or {}).get("expand_thinking", False))
+        except Exception:
+            return False
+
+    def can_freeze(self) -> bool:
+        """Only a turn in which nothing can change any more."""
+        return not (
+            self.is_generating
+            or self._deferred_finish
+            or any(b.tool_running or getattr(b, "is_backgrounded", False) for b in self.tool_blocks)
+        )
+
     def _start_spinner(self) -> None:
+        self._stop_spinner()
         self._spinner_idx = 0
         def _tick():
             self._spinner_idx = (self._spinner_idx + 1) % len(self.SPINNERS)
@@ -260,6 +360,9 @@ class AssistantTurnCard(Vertical):
                 self.thinking_block.tick()
             if getattr(self, "generating_tool_name", ""):
                 self._update_live_tool_widget()
+            open_group = self._open_step_group()
+            for group in self.query(StepGroup):
+                group.tick(self._spinner_idx, active=group is open_group)
         self._spinner_timer = self.set_interval(SPINNER_INTERVAL, _tick)
 
     def _stop_spinner(self) -> None:
@@ -271,7 +374,23 @@ class AssistantTurnCard(Vertical):
     def _norm_tool_target(target: str) -> str:
         s = html.unescape(str(target or ""))
         s = s.split(" (")[0].strip()
+        while s.endswith("…") or s.endswith("..."):
+            s = s[:-3].strip() if s.endswith("...") else s[:-1].strip()
         return " ".join(s.split()).lower()
+
+    def _forget_announced_tools(self) -> None:
+        """Remove rows announced by the stream whose call never started."""
+        for b in list(self.tool_blocks):
+            if getattr(b, "announced", False) and getattr(b, "tool_running", False):
+                self.tool_blocks.remove(b)
+                b.tool_running = False
+                b._stop_spinner()
+                if b in self._pending_mounts:
+                    self._pending_mounts.remove(b)
+                try:
+                    b.remove()
+                except Exception:
+                    pass
 
     def set_generating_tool(
         self,
@@ -284,6 +403,8 @@ class AssistantTurnCard(Vertical):
         if not getattr(self, "is_generating", True):
             return
         if gen_epoch is not None and int(gen_epoch) < int(getattr(self, "_tool_gen_epoch", 0)):
+            return
+        if call_idx is not None and call_idx in self._finished_call_idxs:
             return
         tool_name = _canonical_tool_name(tool_name)
         if target:
@@ -318,8 +439,10 @@ class AssistantTurnCard(Vertical):
                 pass
 
         # Avoid painting a duplicate live indicator row below an already-running
-        # ToolBlock for the same tool (e.g. stale `set_generating_tool("browser", "")`).
-        if call_idx is None and tool_name.lower() not in ("subagent", "spawn_subagent", "task"):
+        # ToolBlock for the same tool (e.g. stale `set_generating_tool("browser", "")`
+        # or streaming progress with `call_idx` arriving after `add_tool` already started).
+        norm_tgt = self._norm_tool_target(target)
+        if tool_name.lower() not in ("subagent", "spawn_subagent", "task"):
             existing_blocks = list(dict.fromkeys([*list(self.tool_blocks), *list(self.flow_container.query(ToolBlock))]))
             for existing_b in reversed(existing_blocks):
                 if getattr(existing_b, "subagent_role", "") or getattr(existing_b, "is_backgrounded", False):
@@ -328,13 +451,30 @@ class AssistantTurnCard(Vertical):
                     (getattr(existing_b, "tool_name", "") or "").lower() == tool_name.lower()
                     and getattr(existing_b, "tool_running", False)
                 ):
-                    if target and not str(getattr(existing_b, "target", "") or "").strip():
-                        existing_b.target = target
-                        try:
-                            existing_b.update_header()
-                        except Exception:
-                            pass
-                    return
+                    ex_raw = str(getattr(existing_b, "target", "") or "").strip()
+                    ex_norm = self._norm_tool_target(ex_raw)
+                    known_idx = getattr(existing_b, "_stream_call_idx", None)
+                    if ex_norm != norm_tgt and None not in (known_idx, call_idx) and known_idx != call_idx:
+                        continue
+                    matches = (
+                        not norm_tgt
+                        or not ex_norm
+                        or ex_norm == norm_tgt
+                        or norm_tgt.startswith(ex_norm)
+                        or ex_norm.startswith(norm_tgt)
+                    )
+                    if matches:
+                        if target and (not ex_raw or (len(target) > len(ex_raw) and not target.rstrip().endswith(("…", "...")))):
+                            existing_b.target = target
+                            try:
+                                existing_b.update_header()
+                            except Exception:
+                                pass
+                        # Without a target this may be a different call of the
+                        # same tool, so it must not claim the running row.
+                        if norm_tgt and call_idx is not None and getattr(existing_b, "_stream_call_idx", None) is None:
+                            existing_b._stream_call_idx = call_idx
+                        return
 
         if call_idx is not None:
             for existing_b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
@@ -350,25 +490,20 @@ class AssistantTurnCard(Vertical):
                             pass
                     return
 
-        norm_tgt = self._norm_tool_target(target)
-        if norm_tgt and tool_name.lower() not in ("subagent", "spawn_subagent", "task"):
-            running_blocks = list(dict.fromkeys([*list(self.tool_blocks), *list(self.flow_container.query(ToolBlock))]))
-            for existing_b in reversed(running_blocks):
-                if getattr(existing_b, "subagent_role", "") or getattr(existing_b, "is_backgrounded", False):
-                    continue
-                if (
-                    (getattr(existing_b, "tool_name", "") or "").lower() == tool_name.lower()
-                    and getattr(existing_b, "tool_running", False)
-                ):
-                    ex_norm = self._norm_tool_target(getattr(existing_b, "target", ""))
-                    if ex_norm and (ex_norm == norm_tgt or norm_tgt.startswith(ex_norm) or ex_norm.startswith(norm_tgt)):
-                        if len(target) > len(str(getattr(existing_b, "target", "") or "")):
-                            existing_b.target = target
-                            try:
-                                existing_b.update_header()
-                            except Exception:
-                                pass
-                        return
+        low_name = tool_name.lower()
+        if low_name not in ("subagent", "spawn_subagent", "task") and (target or low_name not in ("read", "edit", "write")):
+            # The row takes its final place right away and only fills in. A
+            # separate live row vanished and came back with every call. Write
+            # keeps one while its code streams, unless steps are folded.
+            if low_name != "write" or self._steps_folded_now():
+                self.announce_generating_tool()
+                if call_idx is not None:
+                    # Known before the row exists: "npm run" and "npm run build" are two calls.
+                    self._announced_idx[(low_name, norm_tgt)] = call_idx
+                self.add_tool(tool_name, target, allow_concurrent=True, announced=True)
+                if low_name in ("write", "edit") and live_text:
+                    self._store_live_code(tool_name, target, live_text)
+                return
 
         prev_name = str(getattr(self, "generating_tool_name", "") or "").strip()
         prev_target = str(getattr(self, "generating_tool_target", "") or "").strip()
@@ -393,8 +528,16 @@ class AssistantTurnCard(Vertical):
                 )
             )
 
-        if is_new_call and prev_name and prev_target and not prev_target.startswith("("):
-            mat_blk = self.add_tool(prev_name, prev_target, allow_concurrent=True)
+        # Subagent rows are created by the orchestrator with their own identity;
+        # announcing them here would show each one twice.
+        if (
+            is_new_call
+            and prev_name
+            and prev_target
+            and not prev_target.startswith("(")
+            and prev_name.lower() not in ("subagent", "spawn_subagent", "task")
+        ):
+            mat_blk = self.add_tool(prev_name, prev_target, allow_concurrent=True, announced=True)
             if prev_call_idx is not None:
                 mat_blk._stream_call_idx = prev_call_idx
 
@@ -408,6 +551,8 @@ class AssistantTurnCard(Vertical):
         self.generating_tool_name = tool_name
         self.generating_tool_target = target
         self.generating_tool_call_idx = call_idx
+        if call_idx is not None:
+            self._announced_idx[(tool_name.lower(), norm_tgt)] = call_idx
         now_lt = time.time()
         last_lt = float(getattr(self, "_last_live_tool_render_ts", 0.0) or 0.0)
         if not same_call or (now_lt - last_lt >= 0.2):
@@ -419,6 +564,16 @@ class AssistantTurnCard(Vertical):
             code = getattr(self.live_tool_widget, "_target_code", "") or live_text
             self._store_live_code(tool_name, target, code)
         self._update_live_tool_widget()
+
+    def announce_generating_tool(self) -> None:
+        """Turn the live row into a waiting one, so it stays until its call starts."""
+        name, target, idx = self.generating_tool_name, self.generating_tool_target, self.generating_tool_call_idx
+        if name and target and not target.startswith("(") and name.lower() not in ("subagent", "spawn_subagent", "task"):
+            row = self.add_tool(name, target, allow_concurrent=True, announced=True)
+            if idx is not None:
+                row._stream_call_idx = idx
+        else:
+            self.clear_generating_tool()
 
     def clear_generating_tool(self) -> None:
         self.generating_tool_name = ""
@@ -580,14 +735,15 @@ class AssistantTurnCard(Vertical):
             target_container = self.flow_container if use_flow else self.thinking_container
             target_container.styles.display = "block"
             blk = self.thinking_block
-            # Live thinking is expanded so the reasoning is visible token by
-            # token; finish() collapses it again unless the user toggled it.
+            # One line unless the user asked for the text: a block that opens
+            # and closes with every thought moves all the rows around it.
             try:
-                blk.set_expanded(True)
+                blk.set_expanded(not self._steps_folded_now() and self._expands_thinking())
             except Exception:
                 pass
             if self.is_mounted and target_container.is_mounted:
                 target_container.mount(blk)
+                self.sync_step_groups()
             else:
                 self.call_after_refresh(lambda c=target_container, b=blk: c.mount(b) if c.is_mounted else None)
         return self.thinking_block
@@ -653,7 +809,13 @@ class AssistantTurnCard(Vertical):
         target: str,
         started_at: Optional[float] = None,
         allow_concurrent: bool = False,
+        announced: bool = False,
     ) -> ToolBlock:
+        """Show a tool row, reusing the one already drawn for the same call.
+
+        ``announced`` marks a row built from the model's stream before the call
+        runs. It waits for its real start and is never closed as "completed".
+        """
         tool_name = _canonical_tool_name(tool_name)
         self.finish_thinking()
         if self.loading_block and not self.loading_block.is_finished:
@@ -690,7 +852,9 @@ class AssistantTurnCard(Vertical):
                 pass
         if target:
             target = html.unescape(str(target))
-        self._tool_gen_epoch = int(getattr(self, "_tool_gen_epoch", 0)) + 1
+        live_call_idx = self._announced_idx.get((tool_name.lower(), self._norm_tool_target(target)))
+        if not announced:
+            self._tool_gen_epoch = int(getattr(self, "_tool_gen_epoch", 0)) + 1
         self.clear_generating_tool()
         self._tool_generation_start = None
 
@@ -706,6 +870,8 @@ class AssistantTurnCard(Vertical):
                     (getattr(existing_b, "tool_name", "") or "").lower() == tool_name.lower()
                     and getattr(existing_b, "tool_running", False)
                 ):
+                    if not announced:
+                        existing_b.announced = False
                     return existing_b
 
         # Finish any previous lingering read/write/inspect tools so they don't spin forever
@@ -713,14 +879,18 @@ class AssistantTurnCard(Vertical):
             for b in (self.flow_container.query(ToolBlock) or self.tool_blocks):
                 if getattr(b, "tool_running", False):
                     b_name = (getattr(b, "tool_name", "") or "").lower()
+                    if getattr(b, "announced", False):
+                        # Still waiting for its turn: closing it here made the
+                        # real start draw a second row for the same call.
+                        continue
                     if getattr(b, "is_backgrounded", False) or "background" in str(getattr(b, "target", "")).lower():
                         continue
                     if getattr(b, "subagent_role", "") or b_name in ("subagent", "task"):
                         continue
-                    # Don't close a different target (or the exact matching target we are about to deduplicate)
+                    # Don't close a different target (or the exact matching / empty target we are about to deduplicate)
                     b_tgt = str(getattr(b, "target", "")).split(" (")[0].strip().lower()
                     cur_tgt = str(target or "").split(" (")[0].strip().lower()
-                    if b_name == tool_name.lower() and b_tgt and cur_tgt:
+                    if b_name == tool_name.lower() and (not b_tgt or cur_tgt):
                         continue
                     if b_name in ("read", "file_read", "web", "fetch", "webfetch", "ls", "grep", "search", "glob") or b_name == tool_name.lower():
                         b.finish({"result": "completed"})
@@ -740,25 +910,48 @@ class AssistantTurnCard(Vertical):
                         pass
         if all_blocks and target and not is_subagent_tool:
             clean_low = self._norm_tool_target(target)
-            for last_b in reversed(all_blocks[-8:]):
+            # An announced row for exactly this target wins over a prefix match,
+            # however many calls were announced after it.
+            waiting = [
+                b for b in all_blocks
+                if getattr(b, "announced", False)
+                and self._norm_tool_target(getattr(b, "target", "")) == clean_low
+            ]
+            for last_b in [*waiting, *reversed(all_blocks[-8:])]:
                 if getattr(last_b, "subagent_role", "") or getattr(last_b, "is_backgrounded", False):
                     continue
                 if (
                     (getattr(last_b, "tool_name", "") or "").lower() == tool_name.lower()
                     and getattr(last_b, "tool_running", False)
                 ):
-                    last_low = self._norm_tool_target(getattr(last_b, "target", ""))
+                    last_raw = str(getattr(last_b, "target", "") or "").strip()
+                    last_low = self._norm_tool_target(last_raw)
+                    is_empty_running = not last_low
                     is_exact = bool(last_low and last_low == clean_low)
+                    known_idx = getattr(last_b, "_stream_call_idx", None)
+                    if not is_exact and None not in (known_idx, live_call_idx) and known_idx != live_call_idx:
+                        # "npm run" and "npm run build" are two calls, not one
+                        # call whose target is still being typed.
+                        continue
                     is_prefix = bool(
                         last_low and clean_low and (clean_low.startswith(last_low) or last_low.startswith(clean_low))
                     )
-                    if is_exact or is_prefix:
-                        if is_prefix and not is_exact and len(clean_low) > len(last_low):
+                    if is_empty_running or is_exact or is_prefix:
+                        if is_empty_running or (
+                            is_prefix
+                            and not is_exact
+                            and len(clean_low) > len(last_low)
+                            and not target.rstrip().endswith(("…", "..."))
+                        ):
                             last_b.target = target
                             try:
                                 last_b.update_header()
                             except Exception:
                                 pass
+                        if not announced:
+                            last_b.announced = False
+                        if live_call_idx is not None and getattr(last_b, "_stream_call_idx", None) is None:
+                            last_b._stream_call_idx = live_call_idx
                         # Update existing block rather than creating duplicate row.
                         # Preloaded code from the parsed arguments is authoritative
                         # (full body), so prefer it over the possibly capped live tail.
@@ -790,6 +983,8 @@ class AssistantTurnCard(Vertical):
         if clean_initial_target and clean_initial_target.strip().lower() in ("placeholder", "(no target)"):
             clean_initial_target = ""
         block = ToolBlock(tool_name, clean_initial_target)
+        block.announced = bool(announced)
+        block._stream_call_idx = live_call_idx
         try:
             block._compaction_epoch = int(getattr(getattr(self, "app", None), "_context_compaction_epoch", 0) or 0)
         except Exception:
@@ -855,6 +1050,7 @@ class AssistantTurnCard(Vertical):
         def _mount_tool():
             try:
                 self.flow_container.mount(block)
+                self.sync_step_groups()
             except Exception:
                 try:
                     self.mount(block)
@@ -1004,7 +1200,11 @@ class AssistantTurnCard(Vertical):
                 return
             # If no running call exists yet, do NOT add a new ToolBlock (which would create duplicates)!
             # Instead, update the live generating indicator:
-            if hasattr(self, "live_tool_widget"):
+            # Late progress of a call that already ended must not redraw it.
+            already_ended = any(
+                (getattr(b, "tool_name", "") or "").lower() == name.lower() for b in self.tool_blocks
+            )
+            if (self.generating_tool_name or "").lower() == name.lower() or not already_ended:
                 self.set_generating_tool(name, getattr(self, "generating_tool_target", ""), live_text=detail)
             return
 
@@ -1267,6 +1467,8 @@ class AssistantTurnCard(Vertical):
             b for b in reversed(blocks)
             if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False)
         ]
+        # A result belongs to a call that started, not to one still waiting.
+        running_blocks.sort(key=lambda b: bool(getattr(b, "announced", False)))
         if want_sum:
             matched_block = next(
                 (
@@ -1322,11 +1524,36 @@ class AssistantTurnCard(Vertical):
             if matched_block is not None:
                 if target and not str(getattr(matched_block, "target", "") or "").strip():
                     matched_block.target = target
+                matched_block.announced = False
+                if getattr(matched_block, "_stream_call_idx", None) is not None:
+                    self._finished_call_idxs.add(matched_block._stream_call_idx)
                 matched_block.finish(result)
             elif tool_name:
                 blk = self.add_tool(tool_name, target)
                 blk.finish(result)
 
+            # Remove any orphaned empty-target running blocks of the same tool name
+            # (e.g. a premature empty `○ Shots` created before the target arrived).
+            if req_name and req_name not in ("subagent", "spawn_subagent", "task"):
+                for b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
+                    if b is matched_block:
+                        continue
+                    if (
+                        getattr(b, "tool_running", False)
+                        and not getattr(b, "is_backgrounded", False)
+                        and not getattr(b, "subagent_role", "")
+                        and _canonical_tool_name(getattr(b, "tool_name", "") or "").lower() == req_name
+                        and not str(getattr(b, "target", "") or "").strip()
+                    ):
+                        try:
+                            b.finish(result)
+                            b.remove()
+                        except Exception:
+                            pass
+                        if b in self.tool_blocks:
+                            self.tool_blocks.remove(b)
+
+        self.sync_step_groups()
         try:
             self.flow_container.refresh(layout=True)
             self.refresh(layout=True)
@@ -1361,6 +1588,7 @@ class AssistantTurnCard(Vertical):
 
     def finish_running_tools(self, default_result: Optional[Dict[str, Any]] = None) -> None:
         """Closes any orphaned or lingering tool blocks."""
+        self._forget_announced_tools()
         blocks = list(self.flow_container.query(ToolBlock)) or self.tool_blocks
         for b in blocks:
             if getattr(b, "tool_running", False):
@@ -1423,7 +1651,12 @@ class AssistantTurnCard(Vertical):
             self._last_finalized_text = text.strip()
             try:
                 w.styles.display = "block"
-                w.update(Markdown(text))
+                if hasattr(w, "update_markdown"):
+                    w.update_markdown(text)
+                elif hasattr(w, "set_markdown"):
+                    w.set_markdown(_normalize_status_emojis(text))
+                else:
+                    w.update(Text(_normalize_status_emojis(text), style="white"))
             except Exception:
                 try:
                     w.update(Text(text, style="white"))
@@ -1464,7 +1697,7 @@ class AssistantTurnCard(Vertical):
                 self.update_pre_tool_content(text)
                 return
         self.flow_container.styles.display = "block"
-        new_body = Static("", classes="card-body")
+        new_body = SelectableMarkdownStatic("", classes="card-body")
         self.current_body_widget = new_body
         self.body_widgets.append(new_body)
         self.raw_text = text
@@ -1502,7 +1735,9 @@ class AssistantTurnCard(Vertical):
             is_err = is_api_error_message(text)
             new_body.styles.display = "block"
             if is_err:
-                new_body.update(Text(text, style="bold #f85149"))
+                new_body.update(Text(_normalize_status_emojis(text), style="bold #f85149"))
+            elif hasattr(new_body, "set_markdown"):
+                new_body.set_markdown(_normalize_status_emojis(text))
             else:
                 new_body.update(Markdown(text))
         except Exception:
@@ -1519,6 +1754,7 @@ class AssistantTurnCard(Vertical):
         """Resumes the active card after a background task finishes so the model continues seamlessly."""
         if getattr(self, "abort_requested", False):
             return
+        self.thaw()
         self.is_generating = True
         self._replay_finished_done = False
         try:
@@ -1549,6 +1785,9 @@ class AssistantTurnCard(Vertical):
         self._thinking_closed_for_turn = False
         self._tool_generation_start = None
         self.generating_tool_call_idx = None
+        # Providers count calls from zero again in every step.
+        self._finished_call_idxs.clear()
+        self._announced_idx.clear()
         self._live_tool_codes = {}
         self.current_body_widget = None
         self.raw_text = ""
@@ -1605,7 +1844,9 @@ class AssistantTurnCard(Vertical):
             if hasattr(target_w, "update_markdown"):
                 target_w.update_markdown(text, is_error=is_err)
             elif is_err:
-                target_w.update(Text(text, style="bold #f85149"))
+                target_w.update(Text(_normalize_status_emojis(text), style="bold #f85149"))
+            elif hasattr(target_w, "set_markdown"):
+                target_w.set_markdown(_normalize_status_emojis(text))
             else:
                 target_w.update(Markdown(text))
         except Exception:
@@ -1656,6 +1897,7 @@ class AssistantTurnCard(Vertical):
         self.current_status = ""
         self.update_header()
         self.update_footer(tokens, tok_s, tokens_in=tokens_in, tokens_out=tokens_out)
+        self.sync_step_groups()
         app = getattr(self, "app", None)
         if app and hasattr(app, "_update_bottom_token_bar"):
             app._update_bottom_token_bar()
@@ -1713,7 +1955,14 @@ class AssistantTurnCard(Vertical):
             pass
 
     def clear_waiting_footer(self) -> None:
-        """Stop waiting-for-subagents footer when a new user turn begins."""
+        """Stop waiting-for-subagents footer when a new user turn begins.
+
+        Only a card that is waiting has such a footer. A finished one shows
+        Done or Cancelled, and that line stays in the history.
+        """
+        deferred = getattr(self, "_deferred_finish", None)
+        if not deferred and getattr(self, "current_status", "") != "waiting":
+            return
         self._deferred_finish = None
         self._waiting_subagents_count = 0
         t = getattr(self, "_waiting_spin_timer", None)
@@ -1729,6 +1978,15 @@ class AssistantTurnCard(Vertical):
                 self.footer_widget.styles.display = "none"
         except Exception:
             pass
+        if deferred and len(deferred) == 5:
+            # The model's own turn did end; its subagents keep their own rows.
+            elapsed, tokens, tok_s, tokens_in, tokens_out = deferred
+            self.is_generating = False
+            self.current_status = ""
+            self._stop_spinner()
+            if elapsed:
+                self.elapsed = elapsed
+            self.update_footer(tokens, tok_s, tokens_in=tokens_in, tokens_out=tokens_out)
 
     def _update_waiting_subagents_footer(self, active_count: int) -> None:
         """Render the waiting-for-subagents footer with the live active count and Thinking spinner."""
@@ -1836,6 +2094,11 @@ class AssistantTurnCard(Vertical):
             pass
 
     def abort(self) -> None:
+        # Cancelling draws this at once and the worker confirms it later; the
+        # second call must not restart the clock.
+        if getattr(self, "_abort_drawn", False):
+            return
+        self._abort_drawn = True
         self.is_generating = False
         self.abort_requested = True
         self._deferred_finish = None
@@ -1959,6 +2222,13 @@ class ToolBlock(Vertical):
         "google_search", "brave_search", "duckduckgo_search",
     }
 
+    def is_step(self) -> bool:
+        """Whether this row may be folded away. Subagents and summaries stay visible."""
+        name = (self.tool_name or "").lower().strip()
+        return not self.subagent_role and name not in (
+            "subagent", "spawn_subagent", "task", "summarizing", "summarize", "compact", "context_compact"
+        )
+
     def is_tool_expandable(self) -> bool:
         if getattr(self, "subagent_role", ""):
             return False
@@ -1983,7 +2253,8 @@ class ToolBlock(Vertical):
             return
         lines = str(code).splitlines()
         txt = Text(no_wrap=True)
-        for idx, line in enumerate(lines, 1):
+        first = max(0, len(lines) - 400)
+        for idx, line in enumerate(lines[first:], first + 1):
             num_str = f"  {idx:>4}    "
             clean_l = str(line).replace("\t", "    ")
             txt.append(num_str, style="#484f58")
@@ -2043,6 +2314,8 @@ class ToolBlock(Vertical):
         self.h_offset: int = 0
         self._original_details: Optional[Text] = None
         self._is_mouse_hovered: bool = False
+        self.announced: bool = False
+        self._stream_call_idx: Optional[Any] = None
         self._spinner_idx = 0
         self._spinner_timer = None
         self._compaction_epoch: Optional[int] = None
@@ -2381,6 +2654,32 @@ class ToolBlock(Vertical):
                     self.bg_hint_widget.styles.display = "none"
 
             self.update_header()
+            if (
+                getattr(self, "is_backgrounded", False)
+                and getattr(self, "tool_running", False)
+                and not getattr(self, "subagent_role", "")
+                and (self.tool_name or "").lower() in (
+                    "command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"
+                )
+            ):
+                now_bg = time.monotonic()
+                if now_bg - float(getattr(self, "_last_bg_alive_check", 0.0) or 0.0) >= 1.0:
+                    self._last_bg_alive_check = now_bg
+                    try:
+                        from ...agent.tasks import BackgroundTaskManager
+                        mgr = BackgroundTaskManager.get_instance()
+                        bg_id = str(getattr(self, "bg_task_id", "") or "")
+                        if bg_id:
+                            t_obj = mgr.get_task(bg_id)
+                            if t_obj is not None and not t_obj.is_running():
+                                self.finish({"success": (t_obj.poll() == 0), "result": "Background command finished."})
+                                return
+                        elif now_bg - float(getattr(self, "_bg_marked_at", now_bg) or now_bg) > 3.0:
+                            if not mgr.has_active_background():
+                                self.finish({"success": True, "result": "completed"})
+                                return
+                    except Exception:
+                        pass
             if self.is_expanded and (self.tool_name or "").lower() in (
                 "command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec"
             ):
@@ -2464,6 +2763,7 @@ class ToolBlock(Vertical):
         """Mark this tool/subagent block as running in background."""
         self.is_backgrounded = True
         self.tool_running = True
+        self._bg_marked_at = time.monotonic()
         if task_id:
             self.bg_task_id = str(task_id)
             if self.subagent_role and not getattr(self, "subagent_id", ""):
@@ -3180,6 +3480,15 @@ class ToolBlock(Vertical):
 
         elif "error" in result:
             self._safe_update_details(Text(f"    Error: {result['error']}\n", style="#f85149"))
+        elif isinstance(result.get("entries"), dict):
+            # The memory tool lists its notes per scope, not files.
+            txt = Text(no_wrap=True)
+            for scope, notes in result["entries"].items():
+                txt.append(f"  {scope}\n", style="bold #58a6ff")
+                for note in (notes if isinstance(notes, list) else [notes]) or ["(empty)"]:
+                    text = note.get("content") or note.get("text") or note if isinstance(note, dict) else note
+                    txt.append(f"      {str(text).splitlines()[0] if str(text) else ''}\n", style="#8b949e")
+            self._safe_update_details(txt)
         elif "entries" in result:
             entries = result.get("entries", [])
             dirs = [e for e in entries if e.get("type") == "dir"]

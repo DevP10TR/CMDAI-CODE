@@ -69,6 +69,15 @@ from ...core.custom_extensions import (
 from ...core.handoffs import handoff_allowed, resolve_handoff_limit
 from ...core.live_code import canonical_tool_name as _canonical_tool_name
 from ...core.providers import TOOL_COMPLETE_PATTERNS, is_stream_tool_or_turn_complete
+
+# Tools that may be called again with the same arguments once something changed.
+_REPEATABLE_READS = frozenset({
+    "read", "ls", "glob", "search", "code_search", "git_status", "git_diff", "bugs",
+})
+_REPEATABLE_COMMANDS = frozenset({
+    "command", "shell", "bash", "terminal", "sh", "cmd", "run_command",
+})
+
 from ..modals.actions import ActionMenuModal
 from ..modals.approval import EditInspectModal
 from ..modals.ask import AskModal
@@ -153,7 +162,7 @@ def _cap_live_text(text: str, limit: int = 6000) -> str:
 class WorkerMixin:
     """Mixin for CMDAICodeTUI."""
 
-    def trigger_summarize(self, auto: bool = False) -> None:
+    def trigger_summarize(self, auto: bool = False, focus: str = "") -> None:
         if not self.messages:
             return
 
@@ -172,7 +181,7 @@ class WorkerMixin:
         except Exception:
             pass
         self._compacting = True
-        self._summarize_worker(block, auto)
+        self._summarize_worker(block, auto, focus)
 
 
     def _summarization_target(self, phase: Optional[str] = None) -> Tuple[str, str]:
@@ -256,7 +265,7 @@ class WorkerMixin:
 
 
     @work(thread=True)
-    def _summarize_worker(self, tool_block: ToolBlock, auto: bool = False) -> None:
+    def _summarize_worker(self, tool_block: ToolBlock, auto: bool = False, focus: str = "") -> None:
         try:
             phase = str(getattr(self, "_orch_phase", "plan") or "plan")
             sum_prov, sum_mod = self._summarization_target(phase)
@@ -274,6 +283,7 @@ class WorkerMixin:
                 phase=state["phase"],
                 plan_text=state["plan_text"],
                 next_step=state["next_step"],
+                focus=focus,
             )
 
             _sum_buf: List[str] = []
@@ -342,6 +352,8 @@ class WorkerMixin:
                 {"role": "user", "content": "Poprzednie ustalenia i cel projektu:\n" + init_goal},
                 {"role": "assistant", "content": handoff_content.strip()},
             ]
+            from ...agent.runner import refresh_session_repo_map
+            refresh_session_repo_map(str(getattr(self, "current_session_id", "") or ""))
 
             def _update_ui():
                 try:
@@ -494,6 +506,8 @@ class WorkerMixin:
                     initial_loading_msg = f"Loading model ({active_loader})…"
                     assistant_card.start_loading(initial_loading_msg)
             _ = has_thinking_support
+            # The first token can beat the mount; that is not a finished answer.
+            assistant_card._keep_generating_on_mount = True
             chat_scroll.mount(assistant_card)
 
         self._scroll_chat_to_end_if_enabled(force=True)
@@ -533,6 +547,10 @@ class WorkerMixin:
 
     @work(thread=True)
     def _generation_worker(self, assistant_card: AssistantTurnCard) -> None:
+        # This run's own record. The next turn registers a new one, which is how
+        # the cleanup below knows that it must leave the shared state alone.
+        run_sid = str(getattr(assistant_card, "session_id", "") or getattr(self, "current_session_id", ""))
+        run_info = getattr(self, "_active_generation_data", {}).get(run_sid)
         try:
             self._generation_worker_impl(assistant_card)
         except Exception as exc:
@@ -546,10 +564,14 @@ class WorkerMixin:
             except Exception:
                 pass
         finally:
+            superseded = (
+                run_info is not None
+                and getattr(self, "_active_generation_data", {}).get(run_sid) is not run_info
+            )
             try:
                 from ...browser import get_browser_engine
                 eng = get_browser_engine()
-                if eng.running and not eng.take_control:
+                if eng.running and not eng.take_control and not superseded:
                     eng.close()
             except Exception:
                 pass
@@ -558,10 +580,14 @@ class WorkerMixin:
             live_info: Dict[str, Any] = {}
             is_still_active_worker = True
             was_aborted = bool(
-                getattr(self, "abort_requested", False)
+                (getattr(self, "abort_requested", False) and not superseded)
                 or getattr(assistant_card, "abort_requested", False)
             )
-            if hasattr(self, "_active_generation_data") and worker_sid in self._active_generation_data:
+            if superseded:
+                live_info = run_info
+                is_still_active_worker = False
+                active_c = run_info.get("card") or assistant_card
+            elif hasattr(self, "_active_generation_data") and worker_sid in self._active_generation_data:
                 live_info = self._active_generation_data[worker_sid]
                 was_aborted = was_aborted or bool(live_info.get("abort_requested", False))
                 reg_c = live_info.get("card")
@@ -577,7 +603,7 @@ class WorkerMixin:
             if self.current_session_id == worker_sid:
                 if getattr(active_c, "is_generating", False) and is_still_active_worker:
                     self.call_from_thread(active_c.finish, 0.0, 0, 0.0)
-                if getattr(assistant_card, "is_generating", False) and assistant_card is not active_c:
+                if getattr(assistant_card, "is_generating", False) and assistant_card is not active_c and not superseded:
                     self.call_from_thread(assistant_card.finish, 0.0, 0, 0.0)
             self.call_from_thread(self._update_meta_bars)
             if is_still_active_worker and self.current_session_id == worker_sid:
@@ -656,13 +682,18 @@ class WorkerMixin:
             dict(self.stats or {"tokens_in": 0, "tokens_out": 0, "tok_per_sec": 0.0, "tools_run": 0}),
         )
 
+        def _superseded() -> bool:
+            """True once a newer turn of this session has started."""
+            cur = getattr(self, "_active_generation_data", {}).get(worker_session_id)
+            return bool(live_state) and cur is not live_state
+
         def is_worker_aborted() -> bool:
             cur_c = live_state.get("card") or assistant_card
             return bool(
                 live_state.get("abort_requested", False)
                 or getattr(assistant_card, "abort_requested", False)
                 or getattr(cur_c, "abort_requested", False)
-                or (self.current_session_id == worker_session_id and self.abort_requested)
+                or (self.current_session_id == worker_session_id and self.abort_requested and not _superseded())
             )
 
         def _card() -> AssistantTurnCard:
@@ -682,6 +713,11 @@ class WorkerMixin:
             def _runner():
                 if self.current_session_id != worker_session_id:
                     return
+                # Text and previews posted earlier belong before this call. Left
+                # in the queue they landed in the next step as a duplicate.
+                bus = getattr(self, "_ui_bus", None)
+                if bus is not None:
+                    bus.flush()
                 c = _card()
                 m = getattr(c, method_name, None)
                 if m:
@@ -698,6 +734,9 @@ class WorkerMixin:
             scroll: bool = False,
             **kwargs,
         ) -> None:
+            # Staleness is judged here, against this worker's own counter. The
+            # card's counter restarts whenever the card is rebuilt or resumed.
+            posted_epoch = kwargs.pop("gen_epoch", None)
             bus = getattr(self, "_ui_bus", None)
             if bus is None:
                 _call_card(method_name, *args, **kwargs)
@@ -708,7 +747,11 @@ class WorkerMixin:
             def _runner() -> None:
                 if self.current_session_id != worker_session_id:
                     return
+                if posted_epoch is not None and posted_epoch != tool_gen_epoch[0]:
+                    return
                 c = _card()
+                if not getattr(c, "is_generating", True):
+                    return
                 m = getattr(c, method_name, None)
                 if m:
                     try:
@@ -767,26 +810,51 @@ class WorkerMixin:
             _clear_live_step_state()
             _call_card("prepare_for_next_turn")
 
+        def _append_to_turn(dest: List[Dict[str, Any]], items: List[Dict[str, Any]]) -> None:
+            """Append to the visible history, but never after a newer message.
+
+            A cancelled turn records its partial text a moment later, when the
+            next message may already be there.
+            """
+            pos = len(dest)
+            own = int(live_state.get("turn_id") or 0)
+            while own > 0:
+                newer = next(
+                    (
+                        i for i, entry in enumerate(dest[:pos])
+                        if isinstance(entry, dict) and int(entry.get("turn_id") or 0) > own
+                    ),
+                    None,
+                )
+                if newer is None:
+                    break
+                pos = newer
+            dest[pos:pos] = items
+
         def _add_message(msg: Dict[str, Any]) -> None:
             worker_messages.append(msg)
             if self.current_session_id == worker_session_id and worker_messages is not self.messages:
                 if not (self.messages and self.messages[-1] == msg):
-                    self.messages.append(msg)
+                    _append_to_turn(self.messages, [msg])
 
         def _add_transcript(item: Dict[str, Any]) -> None:
             worker_transcript.append(item)
             if self.current_session_id == worker_session_id and worker_transcript is not self._transcript:
-                self._transcript.append(item)
+                _append_to_turn(self._transcript, [item])
 
         def _rec_assistant(t_str: str) -> None:
-            self._record_assistant_text(t_str, target_transcript=worker_transcript)
+            new_items: List[Dict[str, Any]] = []
+            self._record_assistant_text(t_str, target_transcript=new_items)
+            worker_transcript.extend(new_items)
             if self.current_session_id == worker_session_id and worker_transcript is not self._transcript:
-                self._record_assistant_text(t_str, target_transcript=self._transcript)
+                _append_to_turn(self._transcript, new_items)
 
         def _rec_tool(t_name: str, t_target: str, t_res: Any) -> None:
-            self._record_tool(t_name, t_target, t_res, target_transcript=worker_transcript)
+            new_items: List[Dict[str, Any]] = []
+            self._record_tool(t_name, t_target, t_res, target_transcript=new_items)
+            worker_transcript.extend(new_items)
             if self.current_session_id == worker_session_id and worker_transcript is not self._transcript:
-                self._record_tool(t_name, t_target, t_res, target_transcript=self._transcript)
+                _append_to_turn(self._transcript, new_items)
 
         current_turn_id = int(getattr(assistant_card, "turn_id", -1) or self._turn_counter or 0)
         if current_turn_id > 0:
@@ -831,6 +899,23 @@ class WorkerMixin:
             if self.current_session_id == worker_session_id:
                 self.call_from_thread(self._scroll_chat_to_end_if_enabled)
 
+        # Reasoning chunks of the current step, joined only when painted.
+        thinking_buf: List[List[str]] = [[]]
+
+        def _close_live_thinking() -> None:
+            """Paint the last unrendered reasoning and collapse the block."""
+            if live_state.get("thinking_finished"):
+                return
+            live_state["thinking_finished"] = True
+            if thinking_buf[0]:
+                live_state["live_thinking"] = "".join(thinking_buf[0])
+                _post_card(
+                    "sync_thinking",
+                    live_state["live_thinking"],
+                    coalesce_key=f"think:{worker_session_id}",
+                )
+            _post_card("finish_thinking", coalesce_key=f"fin_think:{worker_session_id}")
+
         def _on_native_tool_progress(tool_name: str, raw_args: str, call_idx: Optional[int] = None) -> None:
             """Show a native (JSON) tool call while its arguments are streaming.
 
@@ -844,8 +929,7 @@ class WorkerMixin:
             name = _canonical_tool_name(name)
             if self._is_silent_tool_call(name, ""):
                 return
-            live_state["thinking_finished"] = True
-            _post_card("finish_thinking", coalesce_key=f"fin_think:{worker_session_id}")
+            _close_live_thinking()
             args = str(raw_args or "")
 
             target = ""
@@ -1026,6 +1110,13 @@ class WorkerMixin:
         had_api_err = False
         completed_subagent_roles: Dict[str, str] = {}
         tool_call_counts: Dict[str, int] = {}
+        history_cleared_upto = [0]
+
+        def _forget_calls(names: frozenset) -> None:
+            """Let these tools run again with the same arguments."""
+            for sig in [s for s in tool_call_counts if s.split(":", 1)[0].lower() in names]:
+                tool_call_counts.pop(sig, None)
+
         stop_after_subagent_repeat = [False]
         empty_after_tools_nudged = [False]
         consecutive_intent_nudges = [0]
@@ -1151,6 +1242,11 @@ class WorkerMixin:
             step_thinking: List[str] = []
             self._live_step_chunks = step_chunks
             self._live_step_thinking = step_thinking
+            thinking_buf[0] = step_thinking
+            # Recent text only: markers are looked for here, not in the whole
+            # answer again on every token.
+            marker_tail = [""]
+            streamed_chars = [0]
             last_token_render = [0.0]
             step_tool_completed = [False]
             plan_forbidden_aborted = [False]
@@ -1167,31 +1263,40 @@ class WorkerMixin:
                     first_token_time[0] = now_t
                 last_token_time[0] = now_t
                 live_state["loading_msg"] = ""
-                if live_state.get("live_thinking") and not live_state.get("thinking_finished"):
-                    live_state["thinking_finished"] = True
-                    _post_card("finish_thinking", coalesce_key=f"fin_think:{worker_session_id}")
+                if live_state.get("live_thinking"):
+                    _close_live_thinking()
                 if is_worker_aborted() or step_tool_completed[0]:
                     return
                 step_chunks.append(chunk)
-                accumulated = "".join(step_chunks)
+                streamed_chars[0] += len(chunk)
+                recent = marker_tail[0] + chunk
+                # The kept part starts mid-text, so a leading "." stops the
+                # start-of-text anchor from matching there.
+                marker_tail[0] = recent if len(recent) <= 2048 else "." + recent[-2047:]
 
                 if (worker_agent_mode == "plan" or (orch_active and orch_phase == "plan")) and re.search(
                     r"<(?:tool:(?:write|edit|multi_edit|command|subagent|spawn_subagent|task)\b|tool_call[^>]*\b(?:write|edit|multi_edit|command|subagent|spawn_subagent|task)\b)",
-                    accumulated,
+                    recent,
                     re.IGNORECASE,
                 ):
                     plan_forbidden_aborted[0] = True
                     step_tool_completed[0] = True
                     return
 
-                if is_stream_tool_or_turn_complete(accumulated):
+                if is_stream_tool_or_turn_complete(recent):
                     step_tool_completed[0] = True
 
                 now = time.time()
+                # About 30 fps, a little slower for very long answers. The full
+                # text is handed over again when the step ends.
+                paint_gap = min(0.15, 0.033 + streamed_chars[0] / 1_000_000)
+                paint_due = (now - last_token_render[0]) >= paint_gap or step_tool_completed[0]
+                if paint_due:
+                    accumulated = "".join(step_chunks)
                 if server_tool_running[0]:
                     # Any text delta arriving while a server tool is running is the
                     # buffered tail of the sentence before the tool call.
-                    if (now - last_token_render[0]) >= 0.033 or step_tool_completed[0]:
+                    if paint_due:
                         last_token_render[0] = now
                         pre_slice = accumulated[pre_tool_start[0]:]
                         clean_pre = self.agent_runner.strip_xml_tool_calls(pre_slice) if self.agent_runner else pre_slice
@@ -1212,7 +1317,7 @@ class WorkerMixin:
                 # re-scanned the whole buffer and rebuilt the preview. During a
                 # long write that is quadratic and starves the UI thread: the
                 # spinner stops and the card reports a fake 0.2 s.
-                if (now - last_token_render[0]) >= 0.033 or step_tool_completed[0]:
+                if paint_due:
                     last_token_render[0] = now
 
                     if not tool_gen_state["name"]:
@@ -1394,6 +1499,8 @@ class WorkerMixin:
                 if str(name or "").lower() == "question":
                     return
                 live_state["thinking_finished"] = True
+                if phase in ("running", "done", "finished", "failed"):
+                    tool_gen_epoch[0] += 1
                 _call_card("finish_thinking")
                 if phase in ("generating", "running"):
                     accumulated_now = "".join(step_chunks)
@@ -1440,13 +1547,13 @@ class WorkerMixin:
                 if not live_state.get("thinking_started_at"):
                     live_state["thinking_started_at"] = now_t
                 step_thinking.append(chunk)
-                full_think = "".join(step_thinking)
-                live_state["live_thinking"] = full_think
                 if live_state.get("thinking_finished") or step_chunks:
                     return
                 now = time.time()
                 if now - last_thinking_render[0] >= 0.05:
                     last_thinking_render[0] = now
+                    full_think = "".join(step_thinking)
+                    live_state["live_thinking"] = full_think
                     _post_card(
                         "sync_thinking",
                         full_think,
@@ -1465,18 +1572,34 @@ class WorkerMixin:
             # Gdy użytkownik już załączył obraz w prompcie ([image 1]), nie pokazuj w narzędziach
             # <tool:vision>, żeby model nie próbował wywoływać go zamiast od razu opisać obraz.
             tools_vision = has_vision and not has_attached_images
-            sys_content = self._build_base_system_prompt(vision=tools_vision)
             agent_on = self.settings.config.get("agent", {}).get("enabled", True)
+            native_provider = worker_provider not in ("local_gguf", "localllmapi")
+            sys_content = self._build_base_system_prompt(
+                vision=tools_vision, list_tools=not agent_on and not native_provider
+            )
             if agent_on:
                 from ...agent.runner import get_agent_system_prompt
                 try:
                     from ...core.rules import extract_candidate_paths
                     _extra = list(getattr(self, "pinned_files", {}) or {}) + list(getattr(self, "_last_modified_files", []) or [])
-                    _active_paths = extract_candidate_paths(worker_messages, _extra, workdir=worker_workdir)
+                    # Rules stay on once a file made them apply. They used to drop
+                    # out again after a few messages, which lost the rule and
+                    # changed the cached prompt in the middle of the task.
+                    _sticky = getattr(self, "_rule_paths", None)
+                    if not isinstance(_sticky, dict):
+                        _sticky = {}
+                        self._rule_paths = _sticky
+                    _seen_paths = _sticky.setdefault((worker_session_id, worker_workdir), {})
+                    for _p in extract_candidate_paths(worker_messages, _extra, workdir=worker_workdir):
+                        _seen_paths[_p] = True
+                    _active_paths = list(_seen_paths)
                 except Exception:
                     _active_paths = None
                 prompt_mode = "plan" if (orch_active and orch_phase == "plan") else ("code" if orch_active and worker_agent_mode == "code" else worker_agent_mode)
-                sys_content += get_agent_system_prompt(worker_workdir, prompt_mode, vision=tools_vision, active_paths=_active_paths)
+                sys_content += get_agent_system_prompt(
+                    worker_workdir, prompt_mode, vision=tools_vision, active_paths=_active_paths,
+                    native_tools=native_provider, session_key=str(worker_session_id),
+                )
             ss_cache = getattr(self, "_session_start_hook_cache", None)
             if not isinstance(ss_cache, dict):
                 ss_cache = {}
@@ -1629,6 +1752,9 @@ class WorkerMixin:
                 ]
                 last_real_prompt_tokens[0] = 0
                 last_real_prompt_msg_count[0] = 0
+                _forget_calls(_REPEATABLE_READS)
+                from ...agent.runner import refresh_session_repo_map
+                refresh_session_repo_map(str(worker_session_id))
                 if self.current_session_id == worker_session_id:
                     self.messages = list(worker_messages)
                 sum_res = {"success": True, "summary": handoff_content.strip()}
@@ -1640,12 +1766,27 @@ class WorkerMixin:
                     self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                 return True
 
-            est_toks = estimate_token_count([{"role": "system", "content": sys_content}] + worker_messages)
+            self._last_system_content = sys_content
+            from ...core.history_trim import trim_for_request
+            request_messages, cleared_upto = trim_for_request(
+                worker_messages, worker_provider, self.settings.config
+            )
+            if cleared_upto != history_cleared_upto[0]:
+                history_cleared_upto[0] = cleared_upto
+                # The last measured size predates the clearing, and the model may
+                # need to read a cleared file again.
+                last_real_prompt_tokens[0] = 0
+                _forget_calls(_REPEATABLE_READS)
+
+            est_toks = estimate_token_count([{"role": "system", "content": sys_content}] + request_messages)
             effective_toks = est_toks
             if last_real_prompt_tokens[0] > 0:
-                new_tail = worker_messages[last_real_prompt_msg_count[0]:] if last_real_prompt_msg_count[0] < len(worker_messages) else []
+                new_tail = request_messages[last_real_prompt_msg_count[0]:]
                 delta_toks = estimate_token_count(new_tail) if new_tail else 0
-                effective_toks = max(est_toks, last_real_prompt_tokens[0] + delta_toks)
+                measured_toks = last_real_prompt_tokens[0] + delta_toks
+                # Anthropic clears old results on its side, so only the measured
+                # size tells how full the context really is.
+                effective_toks = measured_toks if worker_provider == "anthropic" else max(est_toks, measured_toks)
             try:
                 _sess_cfg = (self.settings.config.get("session") or {}) if getattr(self, "settings", None) else {}
                 _thresh_pct = int(_sess_cfg.get("auto_compact_threshold", 85) or 85)
@@ -1659,6 +1800,9 @@ class WorkerMixin:
                 and len(worker_messages) > 2
             ):
                 _compact_worker_messages(ctx_limit)
+                request_messages, history_cleared_upto[0] = trim_for_request(
+                    worker_messages, worker_provider, self.settings.config
+                )
 
             payload_messages = [{"role": "system", "content": sys_content}]
             from ...core.images import build_multimodal_content
@@ -1674,7 +1818,7 @@ class WorkerMixin:
                     )
                 except Exception:
                     pass
-            for wm in worker_messages:
+            for wm in request_messages:
                 if isinstance(wm, dict) and wm.get("role") == "user" and wm.get("images"):
                     mm_msg = dict(wm)
                     mm_msg["content"] = build_multimodal_content(
@@ -1730,7 +1874,7 @@ class WorkerMixin:
                     "role": "system",
                     "content": (
                         "[PLAN MODE — READ ONLY] write, edit, and command are DISABLED in Plan mode. "
-                        "Do NOT call them. Use only read/ls/glob/search/code_search/git_status/git_diff/web/todo/subagent, "
+                        "Do NOT call them. Use only read/ls/glob/search/code_search/git_status/git_diff/web/todo, "
                         "and output your plan to the user."
                     ),
                 })
@@ -1801,6 +1945,8 @@ class WorkerMixin:
                             timeout=4.0,
                         )
                         step_chunks.clear()
+                        marker_tail[0] = ""
+                        streamed_chars[0] = 0
                         step_rendered[0] = 0
                         _call_card("update_content", "")
                         resp, think = stream_chat_completion(
@@ -1809,7 +1955,7 @@ class WorkerMixin:
                             messages=payload_messages,
                             api_key=self.settings.get_api_key(fb[0]),
                             generation_params=gen_params,
-                            tools=native_tools if fb[0] not in ("local_gguf", "localllmapi") else None,
+                            tools=native_tools,
                             on_token=on_token,
                             on_thinking=on_thinking,
                             is_aborted=is_worker_aborted,
@@ -2063,7 +2209,7 @@ class WorkerMixin:
                     break
 
             if any(kw in step_text.lower() for kw in ["exceed context window", "context_length_exceeded", "maximum context length", "too many tokens"]):
-                compacted_this_turn[0] = True
+                compactions_this_turn[0] += 1
                 state = self._summary_state()
                 init_msg = worker_messages[0] if worker_messages else {"role": "user", "content": ""}
                 last_msg = worker_messages[-1] if len(worker_messages) > 1 else {"role": "user", "content": ""}
@@ -2295,7 +2441,7 @@ class WorkerMixin:
             else:
                 consecutive_intent_nudges[0] = 0
                 live_state["live_tool_gen"] = None
-                _call_card("clear_generating_tool")
+                _call_card("announce_generating_tool")
                 step_native_tcs = list(step_usage.get("native_tool_calls") or [])
                 native_queue: List[Dict[str, Any]] = list(step_native_tcs)
                 if step_native_tcs:
@@ -2326,11 +2472,12 @@ class WorkerMixin:
                 def _add_tool_result_msg(t_name: str, fb_content: str) -> None:
                     tc_id = _pop_native_tc_id(t_name)
                     if tc_id:
+                        from ...agent.runner import strip_tool_result_hint
                         _add_message({
                             "role": "tool",
                             "tool_call_id": tc_id,
                             "name": str(t_name),
-                            "content": fb_content,
+                            "content": strip_tool_result_hint(fb_content),
                         })
                     else:
                         _add_message({"role": "user", "content": fb_content})
@@ -3391,6 +3538,12 @@ class WorkerMixin:
                                         _call_card("preload_tool_code", tool_name, _path, str(_code))
                                 res = self.agent_runner.execute_tool(tool_name, args)
                                 last_tool_failed[0] = bool(res.get("error") or res.get("success") is False) and not bool(res.get("non_fatal") or res.get("skipped"))
+                                # The same test command after an edit is a new check, not
+                                # a repeated step.
+                                if tool_name.lower() in ("write", "edit", "multi_edit") and not last_tool_failed[0]:
+                                    _forget_calls(_REPEATABLE_READS | _REPEATABLE_COMMANDS)
+                                elif tool_name.lower() in _REPEATABLE_COMMANDS:
+                                    _forget_calls(_REPEATABLE_READS)
                                 tool_feedback = self.agent_runner.format_tool_result_for_llm(tool_name, res)
                             except Exception as tool_exc:
                                 res = {"success": False, "error": f"Tool execution exception: {tool_exc}"}
@@ -3427,7 +3580,11 @@ class WorkerMixin:
                                         break
                                 else:
                                     coder_consecutive_errors[0] = 0
-                            self.call_from_thread(self.refresh)
+                            if getattr(self, "is_running", True):
+                                try:
+                                    self.call_from_thread(self.refresh)
+                                except RuntimeError:
+                                    pass
                             idx += 1
 
                 _flush_unanswered_native_tcs()
@@ -3461,7 +3618,7 @@ class WorkerMixin:
                     "odpowiedź końcową dla użytkownika. NIE używaj żadnych tagów XML ani narzędzi (<tool:...>) — "
                     "zwróć wyłącznie czysty tekst odpowiedzi (w formacie Markdown)."
                 )
-                synth_messages = [{"role": "system", "content": self.system_prompt}] + list(worker_messages) + [
+                synth_messages = [{"role": "system", "content": self.system_prompt}] + list(request_messages) + [
                     {"role": "user", "content": synth_prompt}
                 ]
 
@@ -3558,6 +3715,12 @@ class WorkerMixin:
             self.stats["tok_per_sec"] = tok_s
         _clear_live_step_state()
 
+        turn_completed = False
+        # The next turn may start as soon as Done is shown, so take what the
+        # steps below need from the shared state now.
+        turn_files = list(getattr(self, "_last_modified_files", None) or [])
+        turn_diff = dict(getattr(self, "_turn_diff_stats", None) or {})
+
         if is_worker_aborted():
             assistant_card.abort_requested = True
             _call_card("clear_generating_tool")
@@ -3581,10 +3744,86 @@ class WorkerMixin:
                 tokens_out=total_completion_tokens,
             )
 
+            def _release_session() -> None:
+                # Done is on screen: a message typed now starts right away
+                # instead of waiting for the saving below.
+                if _superseded():
+                    return
+                if worker_agent_mode == "code" and turn_files and self.current_session_id == worker_session_id:
+                    self._post_turn_approval_active = True
+                if not self._get_prompt_queue(worker_session_id):
+                    self._active_generation_sessions.discard(worker_session_id)
+
+            self.call_from_thread(_release_session)
+
+            turn_completed = True
+
+        try:
+            saved = False
+            if self.current_session_id == worker_session_id:
+                try:
+                    self.call_from_thread(self._save_current_session)
+                    saved = True
+                except Exception:
+                    saved = False
+            if not saved:
+                self._save_session_data(
+                    session_id=worker_session_id,
+                    messages=worker_messages,
+                    transcript=worker_transcript,
+                    stats=worker_stats,
+                    model_id=worker_model_id,
+                    workdir=worker_workdir,
+                    agent_mode=worker_agent_mode,
+                )
+        except Exception:
+            pass
+        live_state["session_saved"] = True
+
+        if worker_agent_mode == "code" and turn_files and self.current_session_id == worker_session_id:
+            unique_files = list(dict.fromkeys(turn_files))
+            cnt = len(unique_files)
+            adds = turn_diff.get("added", 0)
+            dels = turn_diff.get("deleted", 0)
+            diff_lines_str = f"+{adds} -{dels} lines" if (adds or dels) else ""
+            summary_target = unique_files[0] if cnt == 1 else f"{cnt} files"
+            details = {
+                "action": "edit",
+                "path": summary_target,
+                "file_count": cnt,
+                "diff_info": diff_lines_str,
+                "files": unique_files,
+                "lines_added": adds,
+                "lines_deleted": dels,
+            }
+            try:
+                perm_res = run_permission_hooks(worker_workdir, "edit", details)
+                if perm_res.get("blocked"):
+                    self.call_from_thread(lambda: self._feedback(perm_res.get("reason") or "Denied by PermissionRequest hook.", severity="warning"))
+                    details["hook_denied"] = True
+            except Exception:
+                pass
+            def _show_turn_approval():
+                self._post_turn_approval_active = True
+                try:
+                    bar = self.query_one("#approval-bar", ApprovalBar)
+                    bar.show_request(details)
+                except Exception:
+                    pass
+            self.call_from_thread(_show_turn_approval)
+        elif self.current_session_id == worker_session_id and not is_worker_aborted():
+            # No pending approval: the turn is done, so snapshot it now.
+            # In code mode with file changes the checkpoint waits for the user
+            # to accept the changes (see on_approval_action_selected). The
+            # snapshot runs off the UI thread: it used to freeze the spinner
+            # and delay the next queued prompt by seconds.
+            self._create_turn_checkpoint_async()
+
+        if turn_completed:
             try:
                 summary_msg = f"Turn complete · {total_completion_tokens} tokens ({total_prompt_tokens} in / {total_completion_tokens} out) ({tok_s:.1f} tok/s)"
-                if getattr(self, "_last_modified_files", None):
-                    unique_cnt = len(set(self._last_modified_files))
+                if turn_files:
+                    unique_cnt = len(set(turn_files))
                     summary_msg += f" · Modified {unique_cnt} file(s)"
                 if bool((self.settings.config.get("ui") or {}).get("desktop_notifications", True)):
                     send_desktop_notification("CMDAI CODE", summary_msg)
@@ -3620,69 +3859,8 @@ class WorkerMixin:
         except Exception:
             pass
 
-        try:
-            saved = False
-            if self.current_session_id == worker_session_id:
-                try:
-                    self.call_from_thread(self._save_current_session)
-                    saved = True
-                except Exception:
-                    saved = False
-            if not saved:
-                self._save_session_data(
-                    session_id=worker_session_id,
-                    messages=worker_messages,
-                    transcript=worker_transcript,
-                    stats=worker_stats,
-                    model_id=worker_model_id,
-                    workdir=worker_workdir,
-                    agent_mode=worker_agent_mode,
-                )
-        except Exception:
-            pass
-        live_state["session_saved"] = True
-
-        if worker_agent_mode == "code" and self._last_modified_files and self.current_session_id == worker_session_id:
-            unique_files = list(dict.fromkeys(self._last_modified_files))
-            cnt = len(unique_files)
-            adds = getattr(self, "_turn_diff_stats", {}).get("added", 0)
-            dels = getattr(self, "_turn_diff_stats", {}).get("deleted", 0)
-            diff_lines_str = f"+{adds} -{dels} lines" if (adds or dels) else ""
-            summary_target = unique_files[0] if cnt == 1 else f"{cnt} files"
-            details = {
-                "action": "edit",
-                "path": summary_target,
-                "file_count": cnt,
-                "diff_info": diff_lines_str,
-                "files": unique_files,
-                "lines_added": adds,
-                "lines_deleted": dels,
-            }
-            try:
-                perm_res = run_permission_hooks(worker_workdir, "edit", details)
-                if perm_res.get("blocked"):
-                    self.call_from_thread(lambda: self._feedback(perm_res.get("reason") or "Denied by PermissionRequest hook.", severity="warning"))
-                    details["hook_denied"] = True
-            except Exception:
-                pass
-            def _show_turn_approval():
-                self._post_turn_approval_active = True
-                try:
-                    bar = self.query_one("#approval-bar", ApprovalBar)
-                    bar.show_request(details)
-                except Exception:
-                    pass
-            self.call_from_thread(_show_turn_approval)
-        elif self.current_session_id == worker_session_id and not is_worker_aborted():
-            # No pending approval: the turn is done, so snapshot it now.
-            # In code mode with file changes the checkpoint waits for the user
-            # to accept the changes (see on_approval_action_selected). The
-            # snapshot runs off the UI thread: it used to freeze the spinner
-            # and delay the next queued prompt by seconds.
-            self._create_turn_checkpoint_async()
-
         # Checklist is maintained in self.agent_ctx.todo_list and synced in session state.
 
-        if self.current_session_id == worker_session_id:
+        if self.current_session_id == worker_session_id and not _superseded():
             self.abort_requested = False
 

@@ -20,7 +20,7 @@ mcp_config.json
 .cmdai_code_project/
 .cmdai/
 conversations/
-app/sessions/*.json
+app/sessions/*
 !app/sessions/.gitkeep
 models/
 logs/

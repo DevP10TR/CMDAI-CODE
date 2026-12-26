@@ -7,6 +7,7 @@ from .helpers import (
     is_api_error_message,
     subprocess_run_copy,
 )
+from .step_group import StepGroup
 from .cards import (
     AssistantTurnCard,
     ClickableMessage,
@@ -57,6 +58,7 @@ __all__ = [
     "TimelineDot",
     "TimelineRail",
     "TodoPreviewBar",
+    "StepGroup",
     "ToolBlock",
     "UserMessageCard",
     "build_diff_text_from_details",

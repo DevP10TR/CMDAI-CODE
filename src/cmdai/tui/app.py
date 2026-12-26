@@ -23,6 +23,7 @@ from ..core.branding import (
     CODE_PARTS as _CODE_PARTS,
     LOGO_HERO as _LOGO_HERO,
     get_hero_logo as _get_hero_logo,
+    get_start_logo,
 )
 from ..core.capabilities import (
     ModelCapability,
@@ -69,6 +70,7 @@ from .modals.settings import LoaderModal, SettingsModal
 from .modals.stats import StatsModal
 from .modals.releases import ReleasesModal, UpdateNoticeModal
 from .styles import SWIFT_CSS
+from .widgets.history_window import HistoryWindow
 from .widgets import (
     ApprovalBar,
     ApprovalDiffPreview,
@@ -144,8 +146,30 @@ if _orig_screen_clear_tooltip is not None:
 
 class ChatScroll(VerticalScroll):
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.last_arrangement = None
+        self.history = HistoryWindow(self)
+        self._laid_out_width = 0
+
+    def on_mount(self) -> None:
+        self.set_interval(HistoryWindow.PASS_INTERVAL, self.history.update)
+
+    def on_resize(self, event: events.Resize) -> None:
+        # Text wraps differently at a new width, so stored heights are void.
+        if self._laid_out_width and event.size.width != self._laid_out_width:
+            self.history.thaw_all()
+        self._laid_out_width = event.size.width
+
+    def arrange(self, size, optimal: bool = False):
+        result = super().arrange(size, optimal)
+        if not optimal:
+            self.last_arrangement = result
+        return result
+
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
+        self.history.thaw_near()
         app = getattr(self, "app", None)
         if app is not None and hasattr(app, "_update_timeline_active_on_scroll"):
             app._update_timeline_active_on_scroll(self)
@@ -212,12 +236,7 @@ class ChatScroll(VerticalScroll):
             app._timeline_nav_target_idx = None
             try:
                 if self._is_at_bottom(target):
-                    app.auto_scroll_enabled = True
-                    app._last_user_scroll_time = 0.0
-                    try:
-                        app._set_follow_hint(False)
-                    except Exception:
-                        pass
+                    app._follow_chat_end(self)
                 else:
                     # User is manually working back down: stay manual for a
                     # moment so streaming does not yank the view away.
@@ -299,6 +318,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         Binding("backtab", "cycle_mode", "Cycle Mode", show=False, priority=True),
         Binding("ctrl+t", "cycle_thinking", "Thinking", show=True, priority=True),
         Binding("alt+up", "edit_queued_prompt", "Edit Queued Prompt", show=False, priority=True),
+        Binding("ctrl+o", "toggle_steps", "Fold Steps", show=False, priority=True),
         Binding("alt+t", "toggle_tools", "Toggle Tools", show=False, priority=True),
         Binding("ctrl+b", "send_to_background", "Send to Background", show=False, priority=True),
         Binding("ctrl+t", "open_teams_hub", "Teams & Cross-Team Messages", show=False, priority=True),
@@ -446,6 +466,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self.in_chat_mode: bool = False
         self._active_generation_sessions: set = set()
         self.abort_requested: bool = False
+        # Set while prompt hooks run for a message that is already on screen.
+        self._submit_pending: Optional[object] = None
         # Set while /update's worker thread is pulling. Guards against a second
         # update racing the same working tree.
         self._update_running: bool = False
@@ -508,7 +530,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         yield SessionTabsBar(id="session-tabs-bar")
         with Vertical(id="hero-view"):
             with Vertical(id="hero-card"):
-                yield Static(LOGO_HERO, id="hero-logo")
+                yield Static("", id="hero-logo")
                 with Vertical(id="hero-input-box"):
                     yield VerticalScroll(id="hero-cmd-hints")
                     yield AutoExpandingInput(id="hero-prompt-input")
@@ -645,6 +667,10 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._refresh_hero_version()
         self._refresh_hero_version_live()
         self._refresh_session_tabs()
+        try:
+            self.query_one("#side-chat-pane", SideChatPane).switch_session(self.current_session_id)
+        except Exception:
+            pass
         self.apply_appearance_settings()
         self.set_timer(0.8, self._prefetch_models_background)
         if getattr(self, "_startup_resume_session", ""):
@@ -685,6 +711,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         return res
 
     def pop_screen(self):
+        if len(getattr(self, "_screen_stack", ())) <= 1:
+            return None
         res = super().pop_screen()
         self._sync_modal_visibility()
         self.call_after_refresh(self._sync_modal_visibility)
@@ -828,7 +856,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         curr_sid = str(getattr(self, "current_session_id", "") or "")
         if expected_sid is not None and str(expected_sid) != curr_sid:
             return False
-        if self.is_generating:
+        if self.is_generating or getattr(self, "_submit_pending", None) is not None:
             return False
         if getattr(self, "_compacting", False):
             return False
@@ -841,7 +869,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         next_prompt = q.pop(0)
         self._refresh_queue_bar()
         self._handle_submit(next_prompt, from_hero=False)
-        started = self.is_generating
+        started = self.is_generating or getattr(self, "_submit_pending", None) is not None
         if not started and not self._is_command_prompt(next_prompt):
             # A hook/compaction race stopped the submit; never lose the prompt.
             if next_prompt not in q:
@@ -1007,6 +1035,23 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             return False
         return norm == bound
 
+    def _refresh_hero_logo(self) -> None:
+        """Draw the start-screen logo picked in the settings, if it fits."""
+        ui = self.settings.config.get("ui") or {}
+        logo, rows = get_start_logo(str(ui.get("start_logo") or "classic"), *self.size)
+        for screen in self.screen_stack:  # settings may be open on top of it
+            for widget in screen.query("#hero-logo").results(Static):
+                widget.display = bool(logo)
+                widget.update(logo)
+                # The input box starts at the middle, or lower if the logo needs it.
+                gap = 2 if rows else 0
+                widget.styles.margin = (0, 0, gap, 0)
+                top = self.size.height // 2 - 1 - rows - gap
+                screen.query_one("#hero-card").styles.margin = (max(0, top), 1, 0, 1)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._refresh_hero_logo()
+
     def apply_appearance_settings(self) -> None:
         """Apply live UI appearance preferences from config['ui']."""
         ui = (self.settings.config.get("ui") or {}) if hasattr(self, "settings") else {}
@@ -1034,20 +1079,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             except Exception:
                 pass
 
-        logo_mode = str(ui.get("hero_logo", "full") or "full").lower()
-        try:
-            hl = self.query_one("#hero-logo", Static)
-            if logo_mode == "hidden":
-                hl.update("")
-                hl.display = False
-            elif logo_mode == "compact":
-                hl.display = True
-                hl.update("[b #ffffff]CMDAI[/] [b #8b949e]CODE[/]")
-            else:
-                hl.display = True
-                hl.update(get_hero_logo())
-        except Exception:
-            pass
+        self._refresh_hero_logo()
 
         try:
             self.query_one("#hero-version", Static).display = bool(ui.get("show_hero_version", True))
@@ -1083,6 +1115,10 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                 self._refresh_session_tabs()
         except Exception:
             pass
+
+    def action_help_quit(self) -> None:
+        """Prevent Textual's built-in double Ctrl+C quit from closing the app."""
+        self.action_handle_interrupt()
 
     def action_command_palette(self) -> None:
         self._cmd_help("")

@@ -6,6 +6,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .history_trim import trim_for_request
 from .providers import stream_chat_completion
 
 
@@ -103,6 +104,7 @@ def call_model_step(
     """Invoke a single model turn via completion_fn, local_gguf, or HTTP stream_chat_completion."""
     params = dict(gen_params or {})
     step_usage: Dict[str, Any] = {}
+    messages, _ = trim_for_request(messages, provider_id)
 
     if completion_fn is not None:
         resp_text, think_text = completion_fn(provider_id, model_id, messages)
@@ -218,10 +220,12 @@ def append_tool_turn_messages(
             "content": clean_prose,
             "tool_calls": tcs,
         })
+        from ..agent.runner import strip_tool_result_hint
+
         for idx, (t_name, _t_args, res) in enumerate(tool_results):
             tc_id = str((tcs[idx] or {}).get("id") or f"call_{idx}")
             content_str = (
-                format_fn(t_name, res)
+                strip_tool_result_hint(format_fn(t_name, res))
                 if format_fn
                 else (json.dumps(res, ensure_ascii=False) if isinstance(res, dict) else str(res))
             )

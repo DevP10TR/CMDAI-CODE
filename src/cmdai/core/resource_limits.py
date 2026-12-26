@@ -4,10 +4,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
-try:
-    from gguf import GGUFReader
-except ImportError:
-    GGUFReader = None
+from .cache_file import MergedCache, write_json_atomic
+from .lazy_import import lazy_callable
+
+GGUFReader = lazy_callable("gguf", "GGUFReader")
 
 COMPACTION_THRESHOLD = 0.85
 METADATA_CACHE_FILE = "cache/models_metadata_cache.json"
@@ -46,19 +46,18 @@ def save_model_metadata(
 ) -> None:
     if context_length <= 0:
         return
-    cache = load_model_metadata_cache()
-    key = f"{provider_id}:{model_id}".lower()
     entry = {"context_length": int(context_length), "source": str(source or "provider_api")}
-    cache[key] = entry
-    cache[model_id.lower()] = entry
-    short = model_id.split("/")[-1].lower()
-    cache[short] = entry
-    path = _get_metadata_cache_path()
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(cache, f, indent=2)
-    except Exception:
-        pass
+    _METADATA_CACHE.update({
+        f"{provider_id}:{model_id}".lower(): entry,
+        model_id.lower(): entry,
+        model_id.split("/")[-1].lower(): entry,
+    })
+
+
+_METADATA_CACHE = MergedCache(
+    lambda: load_model_metadata_cache(),
+    lambda cache: write_json_atomic(_get_metadata_cache_path(), cache),
+)
 
 
 _GGUF_META_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -895,6 +894,7 @@ def build_summarization_payload(
     phase: str = "",
     plan_text: str = "",
     next_step: str = "",
+    focus: str = "",
 ) -> List[Dict[str, Any]]:
     if not messages:
         raw_msgs = []
@@ -962,6 +962,9 @@ def build_summarization_payload(
 
     if context_hint:
         user_prompt = f"{' '.join(context_hint)}\n\n{user_prompt}"
+
+    if focus.strip():
+        user_prompt = f"{user_prompt}\n\nThe user asked to focus the summary on: {focus.strip()}"
 
     state_hint: List[str] = []
     if phase:

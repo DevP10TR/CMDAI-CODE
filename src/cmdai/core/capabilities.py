@@ -1,18 +1,17 @@
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import requests
-except ImportError:
-    requests = None
+from .cache_file import MergedCache, write_json_atomic
+from .lazy_import import lazy_callable, lazy_module
 
-try:
-    from gguf import GGUFReader
-except ImportError:
-    GGUFReader = None
+requests = lazy_module("requests")
+
+# gguf pulls in numpy; it is needed only when a local model file is inspected.
+GGUFReader = lazy_callable("gguf", "GGUFReader")
 
 
 @dataclass
@@ -424,11 +423,11 @@ def _save_cache(cache: Dict[str, dict]) -> None:
     payload = {"__version__": CAPABILITIES_CACHE_VERSION}
     payload.update({k: v for k, v in cache.items() if not k.startswith("__")})
     path = _get_cache_path()
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+    write_json_atomic(path, payload)
+
+
+# Lambdas, so replacing _load_cache or _save_cache (tests do) takes effect.
+_CACHE = MergedCache(lambda: _load_cache(), lambda cache: _save_cache(cache))
 
 
 def _field_text(field) -> str:
@@ -1002,9 +1001,7 @@ def _persist(cache_key: str, cap: ModelCapability) -> None:
     _MEM_CACHE[cache_key] = cap
     if cap.source not in PERSISTED_SOURCES:
         return
-    cache = _load_cache()
-    cache[cache_key] = asdict(cap)
-    _save_cache(cache)
+    _CACHE.update({cache_key: asdict(cap)})
 
 
 def forget_uncached_capabilities() -> int:
@@ -1267,6 +1264,33 @@ def _fetch_provider_model_item(
     return None
 
 
+# (requests.get it was read with, fetched at, models). Keyed on the function so a
+# replaced transport is never answered from an older one's catalogue.
+_OPENROUTER_CATALOG: tuple = (None, 0.0, [])
+
+
+def openrouter_catalog(api_key: str = "", timeout: float = 3.0) -> list:
+    """OpenRouter's model list, downloaded at most once per ten minutes.
+
+    Every capability lookup needs the whole list to find one model, so listing
+    the provider used to download it once per model.
+    """
+    global _OPENROUTER_CATALOG
+    getter, at, models = _OPENROUTER_CATALOG
+    if models and getter is requests.get and time.monotonic() - at < 600:
+        return models
+    resp = requests.get(
+        "https://openrouter.ai/api/v1/models",
+        headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        return []
+    models = resp.json().get("data", []) or []
+    _OPENROUTER_CATALOG = (requests.get, time.monotonic(), models)
+    return models
+
+
 def get_model_capability(
     model_id: str,
     provider_id: str = "",
@@ -1293,8 +1317,7 @@ def get_model_capability(
         # that once froze a model on "cannot reason" with nothing to appeal to.
         src = item.get("source", "")
         if not src:
-            cache.pop(cache_key, None)
-            _save_cache(cache)
+            _CACHE.update({cache_key: None})
         elif "confidence" in item and "vision" in item:
             cached_vis = bool(item.get("vision", False))
             # If an older name_heuristic cache entry recorded vision=False
@@ -1312,8 +1335,7 @@ def get_model_capability(
                 item["levels"] = list(item.get("levels") or ["low", "medium", "high"])
                 item["default_level"] = item.get("default_level") or "medium"
                 item["param_style"] = item.get("param_style") if item.get("param_style") not in (None, "", "none") else "chat_template_kwargs"
-                cache[cache_key] = item
-                _save_cache(cache)
+                _CACHE.update({cache_key: item})
             cap = _build_capability(
                 item.get("model_id", model_id),
                 thinking=item.get("thinking", False),
@@ -1378,14 +1400,9 @@ def get_model_capability(
 
     if provider_id == "openrouter" and requests:
         try:
-            resp = requests.get(
-                "https://openrouter.ai/api/v1/models",
-                headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
-                timeout=timeout,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                for m in data.get("data", []):
+            catalog = openrouter_catalog(api_key, timeout=timeout)
+            if catalog:
+                for m in catalog:
                     if m.get("id") == model_id:
                         params = m.get("supported_parameters", [])
                         has_vision = bool(extract_vision_from_payload(m))

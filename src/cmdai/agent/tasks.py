@@ -291,11 +291,13 @@ class BackgroundTaskManager:
         sid_str = str(session_id or "").strip()
         for t in self.tasks.values():
             if t.is_running():
-                if not sid_str or str(getattr(t, "session_id", "") or "") == sid_str:
+                t_sid = str(getattr(t, "session_id", "") or "").strip()
+                if not sid_str or not t_sid or t_sid == sid_str:
                     return True
         for s in self.subagents.values():
             if bool(s.get("background")) and s.get("status") == "running":
-                if not sid_str or str(s.get("session_id") or "") == sid_str:
+                s_sid = str(s.get("session_id") or "").strip()
+                if not sid_str or not s_sid or s_sid == sid_str:
                     return True
         return False
 

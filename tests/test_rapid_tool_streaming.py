@@ -50,8 +50,8 @@ def test_growing_path_on_same_call_idx_does_not_create_phantom_block():
             card.set_generating_tool("read", r"E:\Petra\petra\tools\computer_use.py", "", call_idx=0)
             await pilot.pause()
 
-            assert len(card.tool_blocks) == 0
-            assert card.generating_tool_target == r"E:\Petra\petra\tools\computer_use.py"
+            # The row is there from the start and follows the growing path.
+            assert [b.target for b in card.tool_blocks] == [r"E:\Petra\petra\tools\computer_use.py"]
 
             card.add_tool("read", r"E:\Petra\petra\tools\computer_use.py")
             await pilot.pause()
@@ -83,8 +83,8 @@ def test_rapid_multi_tool_calls_do_not_duplicate_pre_tool_text():
             card.set_generating_tool("read", r"E:\Petra\petra\runner.py", "", call_idx=2)
             await pilot.pause()
 
-            # idx 0 and idx 1 materialized; idx 2 is currently live
-            assert len(card.tool_blocks) == 2
+            # Every announced call has its row at once
+            assert len(card.tool_blocks) == 3
 
             # Calling update_last_body after tools were materialized must update
             # the pre-tool body in place instead of appending a duplicate below tools.
