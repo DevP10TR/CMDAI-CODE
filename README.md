@@ -50,8 +50,7 @@ cd path/to/your-project
 cmdai code
 ```
 
-<details>
-<summary>Other ways to install: npx, npm, pip, pipx, Git</summary>
+### Other ways to install
 
 ```bash
 # try it without installing
@@ -73,8 +72,6 @@ git clone https://github.com/DevP10TR/CMDAI-CODE.git
 cd CMDAI-CODE
 .\install.bat
 ```
-
-</details>
 
 ## Why CMDAI CODE
 
