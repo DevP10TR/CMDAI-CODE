@@ -182,12 +182,12 @@ def print_web_install_screen(comp, app_root: str, channel: str = "stable") -> No
             ("Size", "one release build, cached after the first time"),
         ])
         _section("Install it", [
-            ("cmdai code web install", "install the web UI (recommended)"),
-            ("cmdai update --component web", "install / update the web UI only"),
+            ("cmdai code --web install", "install the web UI (recommended)"),
+            ("cmdai code --update --component web", "install / update the web UI only"),
             ("Settings -> System -> Web UI", "same action inside the TUI"),
         ])
         _section("Then start it", [
-            ("cmdai code web", "launch the web UI in your browser"),
+            ("cmdai code --web", "launch the web UI in your browser"),
         ])
         cargo = find_cargo()
         if cargo:
@@ -201,7 +201,7 @@ def print_web_install_screen(comp, app_root: str, channel: str = "stable") -> No
     except Exception:
         print("\n  CMDAI CODE Web UI is not installed.")
         print(f"  Branch: {branch}")
-        print("  Install it with: cmdai code web install\n")
+        print("  Install it with: cmdai code --web install\n")
 
 
 COMPONENTS: Dict[str, Component] = {
@@ -426,7 +426,7 @@ def ensure_installed(
 
     This is the single entry point the app calls before using a component.
     When the component is present it returns immediately and does no work at
-    all - that is what keeps `cmdai code web` from rebuilding Rust on every
+    all - that is what keeps `cmdai code --web` from rebuilding Rust on every
     launch.
     """
     comp = get_component(name)

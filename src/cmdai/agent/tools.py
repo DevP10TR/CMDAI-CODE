@@ -8,11 +8,12 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import requests
-
+from ..core.lazy_import import lazy_module
 from ..core.path_utils import display_path, normalize_separators
 from .verifier import verify_code_syntax
 from .test_runner import run_project_tests
+
+requests = lazy_module("requests")
 
 
 class AgentContext:
@@ -262,10 +263,26 @@ def _build_diff_entries(
     return diff_entries
 
 
+def _read_bytes_or_none(path: str) -> Optional[bytes]:
+    """Current file content, or None when the file does not exist yet."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _restore_file(path: str, previous: Optional[bytes]) -> None:
+    """Undo a rejected change: put the old bytes back, or remove a new file."""
+    if previous is None:
+        os.remove(path)
+        return
+    with open(path, "wb") as f:
+        f.write(previous)
+
+
 def _finalize_file_edit(
     ctx: AgentContext,
     full_path: str,
-    prev_content: str,
     new_content: str,
     diff_entries: List[Tuple[int, str, str]],
 ) -> Dict[str, Any]:
@@ -275,13 +292,13 @@ def _finalize_file_edit(
         except Exception:
             pass
 
+    previous = _read_bytes_or_none(full_path)
     with open(full_path, "w", encoding="utf-8") as f:
         f.write(new_content)
 
     is_valid, verify_err = verify_code_syntax(full_path, new_content)
     if not is_valid:
-        with open(full_path, "w", encoding="utf-8") as f:
-            f.write(prev_content)
+        _restore_file(full_path, previous)
         return {
             "success": False,
             "error": f"Syntax verification failed: {verify_err}",
@@ -334,7 +351,7 @@ def tool_edit(
 
         new_content, start_line_num, matched_old = match_res
         diff_entries = _build_diff_entries(content.splitlines(), start_line_num, matched_old, new)
-        return _finalize_file_edit(ctx, full_path, content, new_content, diff_entries)
+        return _finalize_file_edit(ctx, full_path, new_content, diff_entries)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -370,7 +387,7 @@ def tool_multi_edit(
             all_diffs.extend(_build_diff_entries(working.splitlines(), start_line_num, matched_old, new_str))
             working = next_working
 
-        res = _finalize_file_edit(ctx, full_path, orig_content, working, all_diffs)
+        res = _finalize_file_edit(ctx, full_path, working, all_diffs)
         if res.get("success"):
             res["edits_applied"] = len(edits)
         return res
@@ -387,11 +404,13 @@ def tool_write(ctx: AgentContext, path: str, content: str) -> Dict[str, Any]:
             except Exception:
                 pass
         os.makedirs(os.path.dirname(full_path) or ".", exist_ok=True)
+        previous = _read_bytes_or_none(full_path)
         with open(full_path, "w", encoding="utf-8") as f:
             f.write(content)
 
         is_valid, verify_err = verify_code_syntax(full_path, content)
         if not is_valid:
+            _restore_file(full_path, previous)
             return {
                 "success": False,
                 "error": f"Syntax verification failed: {verify_err}",
@@ -694,7 +713,11 @@ def tool_command(
                 out = _decode_log_bytes(log_file.read())
                 log_file.close()
                 return {"success": False, "cmd": cmd, "error": f"Command timed out after {timeout}s", "stdout": out}
-            time.sleep(0.1)
+            try:
+                # Returns the moment the command ends, unlike a fixed sleep.
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
 
         log_file.flush()
         log_file.seek(0)
@@ -1260,7 +1283,9 @@ def tool_scratch(
                     item["text"] = new_text
                     break
     elif action_lower in ("done", "complete"):
-        target_idx = index if index is not None else 0
+        # Without an index the note names the step. Falling back to 0 first
+        # always ticked off the first step, whichever one was finished.
+        target_idx = index if index is not None else (-1 if note else 0)
         if 0 <= target_idx < len(ctx.todo_list):
             ctx.todo_list[target_idx]["done"] = True
         elif note:

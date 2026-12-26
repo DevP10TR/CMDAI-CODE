@@ -1,7 +1,7 @@
 """SessionRuntime for CMDAI CODE.
 
 Encapsulates autonomous agent session state, message history, transcripts,
-tool execution loop, and provides headless execution (e.g. `cmdai run <prompt>`)
+tool execution loop, and provides headless execution (e.g. `cmdai code --run <prompt>`)
 independent of the Textual UI.
 """
 
@@ -9,14 +9,22 @@ import os
 import sys
 import time
 import json
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .settings import SettingsManager
 from ..agent.tools import AgentContext
-from ..agent.runner import AgentRunner, _strip_xml_tool_calls_clean, get_agent_system_prompt
+from ..agent.runner import (
+    AgentRunner,
+    _strip_xml_tool_calls_clean,
+    get_agent_system_prompt,
+    strip_tool_result_hint,
+)
 from ..agent.tool_specs import get_native_tool_schemas
 from .agent_loop import append_tool_turn_messages, execute_tool_batch
+from .history_trim import trim_for_request
 from .providers import stream_chat_completion
+from .system_prompts import with_active_prompt
 
 
 class SessionRuntime:
@@ -44,11 +52,15 @@ class SessionRuntime:
         self.messages: List[Dict[str, Any]] = []
         self.transcript: List[Dict[str, Any]] = []
         self.abort_requested = False
+        self._rule_paths: Dict[str, bool] = {}
+        self._prompt_key = uuid.uuid4().hex
 
         self.agent_ctx = AgentContext(workdir=self.workdir)
         self.agent_ctx.mode = self.mode
         self.agent_ctx.permissions = cfg.get("permissions")
 
+        # Set by hosts whose chat draws ![caption](path) as a picture.
+        self.shows_images = False
         self.agent_runner = AgentRunner(
             ctx=self.agent_ctx,
             ask_handler=ask_handler,
@@ -76,6 +88,7 @@ class SessionRuntime:
         on_tool_stream: Optional[Callable[[str, str, int, str], None]] = None,
         on_subagent_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_shot_captured: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_context: Optional[Callable[[int], None]] = None,
         max_steps: int = 15,
         images: Optional[List[str]] = None,
     ) -> str:
@@ -129,6 +142,15 @@ class SessionRuntime:
             if self.abort_requested:
                 break
 
+            if on_context:
+                # What the conversation takes before this request, results included.
+                from .resource_limits import estimate_token_count
+                on_context(estimate_token_count(self.messages))
+            native_provider = self.current_provider not in ("local_gguf", "localllmapi")
+            request_messages, _ = trim_for_request(
+                self.messages, self.current_provider, self.settings.config
+            )
+
             # Build system prompt with tools, AGENTS.md rules, and inline vision handling
             has_attached_images = any(
                 isinstance(m, dict) and bool(m.get("images"))
@@ -136,7 +158,9 @@ class SessionRuntime:
             )
             try:
                 from .rules import extract_candidate_paths
-                _active_paths = extract_candidate_paths(self.messages, workdir=self.workdir)
+                for _p in extract_candidate_paths(self.messages, workdir=self.workdir):
+                    self._rule_paths[_p] = True
+                _active_paths = list(self._rule_paths)
             except Exception:
                 _active_paths = None
             sys_prompt = get_agent_system_prompt(
@@ -144,7 +168,18 @@ class SessionRuntime:
                 mode=self.mode,
                 vision=not has_attached_images,
                 active_paths=_active_paths,
+                native_tools=native_provider,
+                session_key=self._prompt_key,
             )
+            sys_prompt = with_active_prompt(self.settings.config, sys_prompt)
+            if self.shows_images:
+                sys_prompt += (
+                    "\n\nSHOWING IMAGES:\n"
+                    "The user's chat shows pictures. To show one (a screenshot, a chart, a design or any image file "
+                    "in the project), write it in your reply on a line of its own: ![short caption](path/to/image.png). "
+                    "Do this when the picture is the result or proves it, not for every screenshot you take to check "
+                    "your own work. Only local image files work, and the file must already exist."
+                )
             if self._session_start_hook_ctx:
                 sys_prompt += f"\n\n[SESSION START HOOK CONTEXT]\n{self._session_start_hook_ctx}"
             if has_attached_images:
@@ -162,7 +197,7 @@ class SessionRuntime:
                 from .images import build_multimodal_content
 
                 img_max_dim = 1024 if self.current_provider in ("localllmapi", "local_gguf") else 1600
-                for wm in self.messages:
+                for wm in request_messages:
                     if isinstance(wm, dict) and wm.get("role") == "user" and wm.get("images"):
                         mm_msg = dict(wm)
                         img_list = list(wm.get("images") or [])
@@ -178,9 +213,9 @@ class SessionRuntime:
                     else:
                         payload_messages.append(wm)
             else:
-                payload_messages.extend(self.messages)
+                payload_messages.extend(request_messages)
 
-            native_tools = get_native_tool_schemas(mode=self.mode) if self.current_provider != "local_gguf" else None
+            native_tools = get_native_tool_schemas(mode=self.mode) if native_provider else None
 
             step_chunks: List[str] = []
             import re as _re
@@ -276,7 +311,7 @@ class SessionRuntime:
                             messages=payload_messages,
                             api_key=self.settings.get_api_key(fb[0]) or "",
                             generation_params=gen_params,
-                            tools=native_tools if fb[0] not in ("local_gguf", "localllmapi") else None,
+                            tools=native_tools,
                             on_token=_step_token,
                             on_thinking=on_thinking,
                             on_usage=step_usage.update,
@@ -342,7 +377,31 @@ class SessionRuntime:
                     format_fn=self.agent_runner.format_tool_result_for_llm,
                 )
             else:
-                self.messages.append({"role": "assistant", "content": full_resp})
+                native_tcs = list(step_usage.get("native_tool_calls") or [])
+                if len(native_tcs) == len(tool_calls):
+                    self.messages.append({
+                        "role": "assistant",
+                        "content": _strip_xml_tool_calls_clean(full_resp).strip(),
+                        "tool_calls": native_tcs,
+                    })
+                else:
+                    native_tcs = []
+                    self.messages.append({"role": "assistant", "content": full_resp})
+
+                def _add_result(name: str, text: str, first: int, count: int = 1) -> None:
+                    """Store the result of calls first..first+count-1 (a subagent batch shares one)."""
+                    if not native_tcs:
+                        self.messages.append({"role": "user", "content": text})
+                        return
+                    for pos in range(first, first + count):
+                        self.messages.append({
+                            "role": "tool",
+                            "tool_call_id": str(native_tcs[pos].get("id") or f"call_{pos}"),
+                            "name": name,
+                            "content": strip_tool_result_hint(text) if pos == first
+                            else "Included in the combined result above.",
+                        })
+
                 idx_tc = 0
                 while idx_tc < len(tool_calls):
                     if self.abort_requested:
@@ -356,7 +415,7 @@ class SessionRuntime:
                         while j_tc < len(tool_calls) and tool_calls[j_tc][0] == "subagent":
                             batch.append(tool_calls[j_tc][1])
                             j_tc += 1
-                        idx_tc = j_tc
+                        first_tc, idx_tc = idx_tc, j_tc
 
                         from ..agent.tasks import BackgroundTaskManager
                         from ..agent.runner import expand_subagent_calls
@@ -531,7 +590,7 @@ class SessionRuntime:
                             on_tool_finish("subagent", roles_lbl, tool_res)
 
                         formatted_res = self.agent_runner.format_tool_result_for_llm("subagent", tool_res)
-                        self.messages.append({"role": "user", "content": formatted_res})
+                        _add_result("subagent", formatted_res, first_tc, j_tc - first_tc)
                         self.transcript.append({"kind": "tool_result", "name": "subagent", "result": tool_res})
                         continue
 
@@ -545,7 +604,7 @@ class SessionRuntime:
                         on_tool_finish(t_name, str(t_args), tool_res)
 
                     formatted_res = self.agent_runner.format_tool_result_for_llm(t_name, tool_res)
-                    self.messages.append({"role": "user", "content": formatted_res})
+                    _add_result(t_name, formatted_res, idx_tc - 1)
                     self.transcript.append({"kind": "tool_result", "name": t_name, "result": tool_res})
 
         try:

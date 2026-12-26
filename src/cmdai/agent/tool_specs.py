@@ -157,6 +157,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {"type": "string", "enum": ["add", "done", "set"], "description": "Action type"},
                 "note": {"type": "string", "description": "Checklist step description"},
+                "index": {"type": "integer", "description": "Step number for 'done', counted from 0"},
                 "todos": {"type": "string", "description": "Pipe-separated steps for 'set' action, e.g. 'step1|step2'"},
             },
             "required": ["action"],
@@ -165,31 +166,30 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "subagent",
         "description": (
-            "Spawn one or more autonomous subagents for parallel or isolated task delegation. "
-            "Pass 'name' and 'task' for a single subagent, OR pass 'subagents' (an array of subagent objects) "
-            "to launch multiple subagents at once in a single tool call."
+            "Delegate a task to a subagent with its own context. Pass 'name' and 'task', "
+            "or 'subagents' to launch several at once."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Short role for a single subagent (e.g. 'Tester')"},
-                "system": {"type": "string", "description": "System instructions for a single subagent"},
-                "task": {"type": "string", "description": "Task description to execute for a single subagent"},
-                "background": {"type": "boolean", "description": "Optional: set true to run the subagent(s) in the background"},
-                "worktree": {"type": "boolean", "description": "Optional: run the subagent(s) in an isolated git worktree branch under .cmdaicode/worktrees/"},
-                "team": {"type": "string", "description": "Optional (API models only): named team/group (e.g. 'Backend', 'UI') so these subagents collaborate via #general, private DMs, and reactive wakeup."},
+                "name": {"type": "string", "description": "Short role, e.g. 'Tester'"},
+                "system": {"type": "string", "description": "Instructions for the subagent"},
+                "task": {"type": "string", "description": "The task"},
+                "background": {"type": "boolean", "description": "Run in the background"},
+                "worktree": {"type": "boolean", "description": "Run in an isolated git worktree"},
+                "team": {"type": "string", "description": "Team name; subagents of one team can message each other"},
                 "subagents": {
                     "type": "array",
-                    "description": "Optional: list of subagents to spawn in parallel in a single tool call.",
+                    "description": "Several subagents to run in parallel",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "description": "Short role for the subagent (e.g. 'Core', 'Adapters', 'UI')"},
-                            "system": {"type": "string", "description": "Optional system instructions for the subagent"},
-                            "task": {"type": "string", "description": "Task description to execute"},
-                            "background": {"type": "boolean", "description": "Optional: set true to run this subagent in the background"},
-                            "worktree": {"type": "boolean", "description": "Optional: run this subagent in an isolated git worktree"},
-                            "team": {"type": "string", "description": "Optional: override team/group name for this subagent"},
+                            "name": {"type": "string"},
+                            "system": {"type": "string"},
+                            "task": {"type": "string"},
+                            "background": {"type": "boolean"},
+                            "worktree": {"type": "boolean"},
+                            "team": {"type": "string"},
                         },
                         "required": ["name", "task"],
                     },
@@ -223,31 +223,31 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "screenshot",
         "description": (
-            "Quick 1-image screenshot (opens in Web Screenshot Viewer). Loads ANY external https:// URL, local HTML file ('index.html', 'src/index.html'), specific UI section ('selector'), or Windows OS window ('VS Code', 'list_windows', 'screen') directly—never needs 'browser'."
+            "Take one screenshot of a URL, a local HTML file, a page section or an OS window. Does not need 'browser'."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "description": "What to capture: URL ('https://...'), local HTML file ('index.html', 'src/index.html'), 'auto', 'browser', OS window title ('VS Code', 'Chrome', 'Antigravity'), 'list_windows', or 'screen'.",
+                    "description": "URL, local HTML path, OS window title, 'screen', 'list_windows', 'browser' or 'auto'",
                 },
                 "selector": {
                     "type": "string",
-                    "description": "Optional CSS selector ('#pomodoro-card', 'form') OR section/feature name ('Transactions') to crop to that container.",
+                    "description": "CSS selector or section name to crop to",
                 },
                 "click": {
                     "type": "string",
-                    "description": "Optional CSS selector or button/tab label to click before capturing (e.g. '#tab-settings' or 'Settings').",
+                    "description": "CSS selector or button label to click first",
                 },
                 "device": {
                     "type": "string",
                     "enum": ["desktop", "mobile", "tablet"],
-                    "description": "Optional web viewport ('mobile'=390x844, 'tablet'=768x1024, 'desktop'=1280x800).",
+                    "description": "Viewport",
                 },
                 "full_page": {
                     "type": "boolean",
-                    "description": "Optional: capture the entire scrollable height of the page (default false).",
+                    "description": "Capture the whole scrollable page",
                 },
             },
         },
@@ -255,27 +255,27 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "shots",
         "description": (
-            "Launch the isolated autonomous Shots Subagent (works like 'browser' in a separate context, but specialized in capturing and saving crisp 2x PNG screenshots). Opens any https:// URL OR local HTML file (e.g. 'src/index.html', auto-served on a random free local port), navigates/clicks/switches viewports to fulfill the task, and saves every requested screenshot into ONE grouped 'Shots' card."
+            "Launch a subagent that opens a URL or local HTML file, clicks through it and saves several screenshots."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "Target URL (e.g. https://spbb.pl, http://127.0.0.1:1010) OR local file path inside workspace (e.g. src/index.html, index.html)",
+                    "description": "URL or local HTML path",
                 },
                 "task": {
                     "type": "string",
-                    "description": "Complete instructions for the Shots Subagent (which pages, tabs, modals, sections, or mobile/desktop views to visit and capture)",
+                    "description": "Which pages, tabs, sections and views to capture",
                 },
                 "device": {
                     "type": "string",
                     "enum": ["mobile", "tablet"],
-                    "description": "Optional starting viewport ('mobile'=390x844, 'tablet'=768x1024); omit for desktop.",
+                    "description": "Starting viewport; omit for desktop",
                 },
                 "max_captures": {
                     "type": "integer",
-                    "description": "Optional maximum number of screenshots to save (default 8, max 12).",
+                    "description": "Default 8, max 12",
                 },
             },
             "required": ["url", "task"],
@@ -314,14 +314,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser",
-        "description": "Launch the isolated autonomous Browser Subagent (separate context, unlimited steps until browser_stop) to open a URL OR a local static HTML file path (e.g. 'src/index.html' — auto-served on a random free local port, no backend needed!), click through every requested section, check JS console errors, visually inspect screenshots, and return ONE complete report.",
+        "description": "Launch a subagent that opens a URL or a local HTML file (served automatically), clicks through it, checks console errors and returns one report.",
         "parameters": {
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Target URL (e.g. http://127.0.0.1:1010) OR local file path inside workspace (e.g. src/index.html, index.html)"},
-                "task": {"type": "string", "description": "Complete instructions for the Browser Subagent (everything to click, test, and evaluate)"},
-                "port": {"type": "integer", "description": "Optional preferred local port when serving a static HTML file (omit to automatically pick a random unused local port)"},
-                "device": {"type": "string", "enum": ["mobile", "tablet"], "description": "ONLY set this when testing a mobile/tablet view ('mobile' = 390x844 smartphone with touch, 'tablet' = 768x1024). Omit completely for normal PC/desktop view."},
+                "url": {"type": "string", "description": "URL or local HTML path"},
+                "task": {"type": "string", "description": "Everything to click, test and evaluate"},
+                "port": {"type": "integer", "description": "Preferred local port for a static HTML file"},
+                "device": {"type": "string", "enum": ["mobile", "tablet"], "description": "Only for a mobile/tablet view; omit for desktop"},
             },
             "required": ["url", "task"],
         },
@@ -382,6 +382,46 @@ _TINY_CORE_TOOLS = frozenset({
 })
 
 
+_DISABLED_ALIASES = {
+    "web": "fetch",
+    "multi_edit": "edit",
+    "code_search": "search",
+    "scratch": "todo",
+}
+
+
+def is_tool_disabled(name: str, disabled: Any) -> bool:
+    """True when `name`, or the /tools entry it belongs to, is switched off."""
+    return name in disabled or _DISABLED_ALIASES.get(name, name) in disabled
+
+
+def text_tool_instructions(tools: List[Dict[str, Any]]) -> str:
+    """Describe native tool schemas as text tags.
+
+    Used when a provider rejects the `tools` field: the prompt written for native
+    tools has no tag list, so without this the model would have no tools at all.
+    """
+    lines = [
+        "Native function calling is unavailable. To use a tool, write its tag in your reply "
+        "exactly as shown; the result comes back in the next message:"
+    ]
+    for tool in tools or []:
+        fn = (tool.get("function") if isinstance(tool, dict) else None) or {}
+        name = str(fn.get("name") or "")
+        if not name:
+            continue
+        if name == "multi_edit":
+            lines.append('- <tool:multi_edit path="...">[{"old": "...", "new": "..."}]</tool:multi_edit>')
+            continue
+        if name == "todo":
+            lines.append('- <tool:todo action="set" todos="step one|step two" /> (or action="add|done" note="step")')
+            continue
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        args = {key: "..." for key in props if key not in ("subagents", "background", "worktree", "team")}
+        lines.append("- " + format_tool_call_as_xml(name, args))
+    return "\n".join(lines)
+
+
 def get_native_tool_schemas(mode: str = "auto", profile: str = "full", vision: Optional[bool] = None) -> List[Dict[str, Any]]:
     """Return list of standard JSON Schema tool objects formatted for OpenAI/OpenRouter/Anthropic API calls.
 
@@ -392,9 +432,12 @@ def get_native_tool_schemas(mode: str = "auto", profile: str = "full", vision: O
     prof_l = str(profile or "full").strip().lower()
     is_plan = mode_l in ("plan", "orchestrator_plan")
     browser_on = False
+    disabled: set = set()
     try:
         from ..core.settings import get_settings
-        browser_on = bool((get_settings().config.get("browser") or {}).get("enabled", False))
+        cfg = get_settings().config
+        browser_on = bool((cfg.get("browser") or {}).get("enabled", False))
+        disabled = {str(t).strip().lower() for t in (cfg.get("disabled_tools") or []) if str(t).strip()}
     except Exception:
         pass
     schemas = []
@@ -411,6 +454,8 @@ def get_native_tool_schemas(mode: str = "auto", profile: str = "full", vision: O
         if is_plan and tname in _PLAN_DISABLED_TOOLS:
             continue
         if tname == "browser" and not browser_on:
+            continue
+        if disabled and is_tool_disabled(tname, disabled):
             continue
         schemas.append({
             "type": "function",
@@ -461,7 +506,9 @@ def format_tool_call_as_xml(tool_name: str, args: Dict[str, Any]) -> str:
             return f'<tool:todo action="set" todos="{todos}" />'
         elif action == "done":
             note = _esc_attr(args.get("note", ""))
-            return f'<tool:todo action="done" note="{note}" />'
+            idx = args.get("index")
+            idx_attr = f' index="{_esc_attr(str(idx))}"' if idx not in (None, "") else ""
+            return f'<tool:todo action="done" note="{note}"{idx_attr} />'
         else:
             note = _esc_attr(args.get("note", ""))
             return f'<tool:todo action="add" note="{note}" />'

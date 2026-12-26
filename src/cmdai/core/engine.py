@@ -4,22 +4,6 @@ import threading
 import time
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
-try:
-    from llama_cpp import Llama, llama_log_set
-    import ctypes
-
-    def _null_log_callback(level, text, user_data):
-        pass
-
-    _C_LOG_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)(_null_log_callback)
-    try:
-        llama_log_set(_C_LOG_CALLBACK, None)
-    except Exception:
-        pass
-except ImportError:
-    Llama = None
-
-
 import json
 import subprocess
 

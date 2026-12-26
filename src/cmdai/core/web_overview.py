@@ -3,6 +3,7 @@ Settings management, and Voice WAV transcription."""
 
 import ast
 import base64
+import importlib.util
 import os
 import re
 import subprocess
@@ -212,10 +213,21 @@ def build_ast_overview(workdir: str, max_files: int = 90) -> Dict[str, Any]:
     }
 
 
-def get_settings_payload() -> Dict[str, Any]:
+def _fresh_settings():
+    """The shared settings object, re-read from disk.
+
+    Other bridge endpoints save config.json through their own SettingsManager,
+    so writing the cached copy back would silently undo their changes.
+    """
     s = get_settings()
+    s.config = s._load_config()
+    s._load_cmdai_settings()
+    return s
+
+
+def get_settings_payload() -> Dict[str, Any]:
+    s = _fresh_settings()
     cfg = s.config
-    gguf = cfg.get("gguf") or {}
     voice = cfg.get("voice") or {}
 
     providers_keys = []
@@ -240,39 +252,44 @@ def get_settings_payload() -> Dict[str, Any]:
         })
 
     return {
-        "loader": str(cfg.get("loader") or gguf.get("loader") or "VULKAN").upper(),
-        "flash_attn": bool(gguf.get("flash_attn", True)),
-        "kv_cache_type": str(gguf.get("kv_cache_type") or "auto"),
-        "use_system_keyring": bool(cfg.get("use_system_keyring", False)),
+        "loader": str(cfg.get("active_loader") or "cpu").upper(),
+        "flash_attn": bool(cfg.get("flash_attn", True)),
+        "kv_cache_type": str(cfg.get("kv_cache_type") or "auto"),
+        "use_system_keyring": bool((cfg.get("settings") or {}).get("use_system_keyring", False)),
         "voice_provider": str(voice.get("provider") or "local"),
         "voice_model": str(voice.get("model") or "large-v3-turbo"),
         "voice_language": str(voice.get("language") or "auto"),
+        "voice_mode": "recording" if voice.get("web_mode") == "recording" else "live",
         "providers_keys": providers_keys,
     }
 
 
 def update_settings_payload(updates: Dict[str, Any]) -> Dict[str, Any]:
-    s = get_settings()
+    # These must be the keys the engine and the TUI read (see core/engine.py).
+    s = _fresh_settings()
     cfg = s.config
-    gguf = cfg.setdefault("gguf", {})
     voice = cfg.setdefault("voice", {})
 
     if "loader" in updates and str(updates["loader"]).upper() in ("VULKAN", "CUDA", "CPU"):
-        val = str(updates["loader"]).upper()
-        cfg["loader"] = val
-        gguf["loader"] = val
+        cfg["active_loader"] = str(updates["loader"]).lower()
     if "flash_attn" in updates:
-        gguf["flash_attn"] = bool(updates["flash_attn"])
+        cfg["flash_attn"] = bool(updates["flash_attn"])
     if "kv_cache_type" in updates and str(updates["kv_cache_type"]) in ("auto", "f16", "q8_0", "q4_0"):
-        gguf["kv_cache_type"] = str(updates["kv_cache_type"])
+        cfg["kv_cache_type"] = str(updates["kv_cache_type"])
     if "use_system_keyring" in updates:
-        cfg["use_system_keyring"] = bool(updates["use_system_keyring"])
+        want_on = bool(updates["use_system_keyring"])
+        if want_on and importlib.util.find_spec("keyring") is None:
+            return {**get_settings_payload(), "error": "Package 'keyring' is not installed (pip install keyring)."}
+        cfg.setdefault("settings", {})["use_system_keyring"] = want_on
     if "voice_provider" in updates:
         voice["provider"] = str(updates["voice_provider"])
     if "voice_model" in updates:
         voice["model"] = str(updates["voice_model"])
     if "voice_language" in updates:
         voice["language"] = str(updates["voice_language"])
+    if updates.get("voice_mode") in ("recording", "live"):
+        # Own key: the web defaults to live transcription, whatever the CLI uses.
+        voice["web_mode"] = updates["voice_mode"]
 
     if "set_api_key" in updates and isinstance(updates["set_api_key"], dict):
         pid = str(updates["set_api_key"].get("provider_id") or "").strip()

@@ -1,25 +1,77 @@
 #!/usr/bin/env node
+// npm/npx launcher: runs cmdai.py from this package with the caller's working
+// directory and arguments. Status messages go to stderr so that stdout stays
+// clean for `cmdai -p ... --output-format json` and `cmdai acp`.
 
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
+const isWin = process.platform === 'win32';
 const rootDir = path.resolve(__dirname, '..');
-const localBat = path.join(rootDir, 'cmdai.bat');
+const venvDir = path.join(rootDir, '.venv');
+const venvPython = isWin
+    ? path.join(venvDir, 'Scripts', 'python.exe')
+    : path.join(venvDir, 'bin', 'python');
 
-if (fs.existsSync(localBat)) {
-    // Running from local repository or cloned folder
-    const child = spawn('cmd.exe', ['/c', localBat, ...process.argv.slice(2)], {
-        stdio: 'inherit',
-        cwd: process.cwd()
-    });
-    child.on('exit', (code) => process.exit(code || 0));
-} else {
-    // Running via npx / remote npm
-    const psCmd = 'irm https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.ps1 | iex';
-    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
-        stdio: 'inherit',
-        cwd: process.cwd()
-    });
-    child.on('exit', (code) => process.exit(code || 0));
+const VERSION_CHECK = 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)';
+const DEPS_CHECK = 'import textual, rich, requests, pydantic, psutil, gguf, fastapi, uvicorn, websockets';
+
+function fail(message) {
+    console.error(`[!] ${message}`);
+    process.exit(1);
 }
+
+// A Python is [executable, ...leading args], because `py` needs `-3`.
+function pythonRuns(py, code) {
+    const res = spawnSync(py[0], [...py.slice(1), '-c', code], { stdio: 'ignore', windowsHide: true });
+    return !res.error && res.status === 0;
+}
+
+function runSetup(py, args, what) {
+    // Child stdout is sent to our stderr (fd 2).
+    const res = spawnSync(py[0], [...py.slice(1), ...args], { stdio: ['ignore', 2, 2] });
+    if (res.error || res.status !== 0) {
+        fail(`${what} failed${res.error ? `: ${res.error.message}` : ` (exit code ${res.status})`}. Folder: ${rootDir}`);
+    }
+}
+
+function resolvePython() {
+    const venv = [venvPython];
+    const venvUsable = fs.existsSync(venvPython) && pythonRuns(venv, VERSION_CHECK);
+    if (venvUsable && pythonRuns(venv, DEPS_CHECK)) return venv;
+
+    const candidates = isWin ? [['python'], ['py', '-3']] : [['python3'], ['python']];
+    const system = candidates.find((py) => pythonRuns(py, VERSION_CHECK));
+    if (system && pythonRuns(system, DEPS_CHECK)) return system;
+
+    if (!venvUsable) {
+        if (!system) {
+            fail('Python 3.10 or newer is required. Install it from https://www.python.org/downloads/ and make sure it is on PATH.');
+        }
+        console.error('[>] First run: creating a Python environment...');
+        runSetup(system, ['-m', 'venv', venvDir], 'Creating the Python environment');
+    }
+    console.error('[>] Installing Python dependencies (this can take a few minutes)...');
+    runSetup(
+        venv,
+        ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-r', path.join(rootDir, 'requirements.txt')],
+        'Installing Python dependencies'
+    );
+    return venv;
+}
+
+const python = resolvePython();
+const child = spawn(
+    python[0],
+    [...python.slice(1), path.join(rootDir, 'cmdai.py'), ...process.argv.slice(2)],
+    { stdio: 'inherit' }
+);
+
+// Ctrl+C belongs to the app: it reaches the child through the terminal, and
+// this wrapper must stay alive until the child decides to exit.
+process.on('SIGINT', () => {});
+process.on('SIGTERM', () => child.kill('SIGTERM'));
+
+child.on('error', (err) => fail(`Could not start Python: ${err.message}`));
+child.on('exit', (code) => process.exit(code === null ? 1 : code));

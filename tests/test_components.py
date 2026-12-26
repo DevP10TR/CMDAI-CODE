@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -164,3 +165,44 @@ def test_updates_group_has_all_rows():
         "sys_update_check_now",
         "sys_update_run",
     ]
+
+
+def _git(cwd, *args):
+    out = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
+                         check=True, capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def test_web_update_never_replaces_local_edits(tmp_path, monkeypatch):
+    from cmdai.core import updater
+
+    origin, app = tmp_path / "origin", tmp_path / "app"
+    page = origin / "web" / "ui" / "app.js"
+    page.parent.mkdir(parents=True)
+    page.write_text("v1")
+    (origin / "web" / "Cargo.toml").write_text("x")
+    _git(origin, "init", "-q", "-b", "web")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "v1")
+    _git(tmp_path, "clone", "-q", str(origin), str(app))
+    comp = comps.get_component("web_ui")
+    binary = app / comp.binary
+    binary.parent.mkdir(parents=True)
+    binary.write_text("exe")
+    (app / "notes.txt").write_text("mine")
+    comps._write_stamp(comp, str(app), _git(app, "rev-parse", "HEAD"))
+    monkeypatch.setattr(updater, "resolve_app_root", lambda root=None: str(app))
+    monkeypatch.setattr(comps, "_run_cargo_build", lambda *a, **k: (True, ""))
+    local = app / "web" / "ui" / "app.js"
+
+    def publish(text):
+        page.write_text(text)
+        _git(origin, "commit", "-qam", text)
+        return updater.update_component("web_ui", str(app))
+
+    assert publish("v2") == (True, "updated")
+    assert local.read_text() == "v2"
+    local.write_text("my edit")
+    assert publish("v3") == (True, "updated")
+    assert local.read_text() == "my edit"
+    assert (app / "notes.txt").read_text() == "mine" and _git(app, "stash", "list") == ""

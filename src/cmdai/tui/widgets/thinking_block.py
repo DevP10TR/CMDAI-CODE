@@ -13,6 +13,7 @@ from textual.widgets import Static
 
 from ...agent.render import strip_internal_markup
 from .helpers import SPINNER_INTERVAL, SPINNER_FRAMES
+from .streaming_markdown import SelectableMarkdownStatic, _normalize_status_emojis
 
 
 class LoadingBlock(Vertical):
@@ -97,7 +98,7 @@ class ThinkingBlock(Vertical):
         self._timer = None
 
         self.header_widget = Static("", classes="thinking-header")
-        self.body_widget = Static("", classes="thinking-body")
+        self.body_widget = SelectableMarkdownStatic("", classes="thinking-body")
 
     def compose(self):
         yield self.header_widget
@@ -112,7 +113,12 @@ class ThinkingBlock(Vertical):
             self.update_header(live=False)
 
     def _update_body(self, force_markdown: bool = False) -> None:
-        clean = strip_internal_markup(self.thinking_text, keep_thinking=False).strip()
+        source = self.thinking_text
+        if not self.is_finished and not force_markdown and len(source) > 6000:
+            # While it streams only the end is watched; repainting everything on
+            # each update got slower with every token. Finishing shows it all.
+            source = "…\n" + source[-5000:].split("\n", 1)[-1]
+        clean = strip_internal_markup(source, keep_thinking=False).strip()
         if not clean:
             return
         self._last_body_render_ts = time.time()
@@ -120,7 +126,7 @@ class ThinkingBlock(Vertical):
             self.body_widget.update(Text(clean, style="#8b949e"))
             return
         try:
-            self.body_widget.update(Markdown(clean))
+            self.body_widget.set_markdown(_normalize_status_emojis(clean))
         except Exception:
             self.body_widget.update(Text(clean, style="#8b949e"))
 
@@ -168,9 +174,11 @@ class ThinkingBlock(Vertical):
         elif getattr(self, "elapsed", 0.0) <= 0.0:
             self.elapsed = max(0.001, time.time() - self.start_time)
         self.update_header(live=False)
-        self._update_body(force_markdown=True)
         if not self._user_toggled:
+            # Expanding it later renders the full text.
             self.set_expanded(False)
+        else:
+            self._update_body(force_markdown=True)
 
     def update_header(self, live: bool = False) -> None:
         if not live and not self.thinking_text.strip() and self.elapsed <= 0.0:

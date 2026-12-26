@@ -135,6 +135,7 @@ class AskModal(ModalScreen[Any]):
         self.answers: Dict[int, str] = {}
         self.is_custom_mode: bool = False
         self.is_summary_mode: bool = start_in_summary
+        self._dismissed: bool = False
         self._hidden_input_card: Any = None
         self._prev_input_display: Any = None
 
@@ -310,7 +311,24 @@ class AskModal(ModalScreen[Any]):
                 f"[#8b949e]1-{max_key}[/] [#6e7681]Pick[/]{nav_hint}"
             )
 
+    def _safe_dismiss(self, result: Any) -> None:
+        if getattr(self, "_dismissed", False):
+            return
+        self._dismissed = True
+        app = getattr(self, "app", None)
+        if app is None:
+            return
+        stack = getattr(app, "screen_stack", None)
+        if stack is not None and (len(stack) <= 1 or self not in stack):
+            return
+        try:
+            self.dismiss(result)
+        except Exception:
+            pass
+
     def _submit_answer(self, ans: str) -> None:
+        if getattr(self, "_dismissed", False):
+            return
         self.answers[self.current_idx] = ans
         if self.current_idx + 1 < len(self.questions):
             self.current_idx += 1
@@ -322,17 +340,21 @@ class AskModal(ModalScreen[Any]):
             self._finish_and_dismiss()
 
     def _finish_and_dismiss(self) -> None:
+        if getattr(self, "_dismissed", False):
+            return
         result_list = []
         for idx, q in enumerate(self.questions):
             ans = self.answers.get(idx, q.get("options", ["Approved"])[0])
             result_list.append({"question": q.get("question", ""), "answer": ans})
 
         if len(self.questions) == 1:
-            self.dismiss(result_list[0]["answer"])
+            self._safe_dismiss(result_list[0]["answer"])
         else:
-            self.dismiss(result_list)
+            self._safe_dismiss(result_list)
 
     def _pick_index(self, idx: int) -> None:
+        if getattr(self, "_dismissed", False):
+            return
         if self.is_summary_mode:
             if idx == 0:
                 self._finish_and_dismiss()
@@ -418,9 +440,11 @@ class AskModal(ModalScreen[Any]):
             self._refresh_view()
             return
 
-        self.dismiss("" if len(self.questions) == 1 else [])
+        self._safe_dismiss("" if len(self.questions) == 1 else [])
 
     def action_select_or_submit(self) -> None:
+        if getattr(self, "_dismissed", False):
+            return
         if self.is_custom_mode:
             custom_input = self.query_one("#ask-custom-input", Input)
             val = custom_input.value.strip()
@@ -434,14 +458,20 @@ class AskModal(ModalScreen[Any]):
             if self.is_summary_mode:
                 self._finish_and_dismiss()
             else:
-                self.dismiss("" if len(self.questions) == 1 else [])
+                self._safe_dismiss("" if len(self.questions) == 1 else [])
 
     @on(OptionList.OptionSelected)
     def on_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if getattr(self, "_dismissed", False):
+            return
         self._pick_index(event.option_index)
 
     @on(Input.Submitted, "#ask-custom-input")
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        if getattr(self, "_dismissed", False):
+            return
         val = event.value.strip()
         self._submit_answer(val if val else "Custom response")
 

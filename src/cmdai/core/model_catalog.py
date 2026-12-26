@@ -29,10 +29,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import requests
-except ImportError:
-    requests = None
+from .lazy_import import lazy_module
+
+requests = lazy_module("requests")
 
 
 CATALOG_URL = "https://models.dev/catalog.json"
@@ -277,6 +276,11 @@ def _meta_path() -> str:
 
 def _slim(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Keep only the fields we read, so the cache stays small."""
+    # catalog.json now nests the providers next to a flat `models` map. Read as
+    # the old flat layout it yields nothing, and refresh() reports a failure.
+    nested = (payload or {}).get("providers")
+    if isinstance(nested, dict) and "models" not in nested:
+        payload = nested
     out: Dict[str, Any] = {}
     for provider_id, provider in (payload or {}).items():
         if not isinstance(provider, dict):

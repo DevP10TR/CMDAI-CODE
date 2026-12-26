@@ -216,6 +216,19 @@ class EditInspectModal(ModalScreen[str]):
         ))
 
     def action_handle_interrupt(self) -> None:
+        try:
+            sel = self.get_selected_text() if hasattr(self, "get_selected_text") else ""
+            if sel:
+                from ..widgets.helpers import copy_text_to_clipboard
+                if copy_text_to_clipboard(sel):
+                    try:
+                        self.clear_selection()
+                    except Exception:
+                        pass
+                    self.app.notify(f"Copied selection to clipboard ({len(sel)} chars)", title="Clipboard", timeout=2.0)
+                    return
+        except Exception:
+            pass
         self.action_reject()
 
     def action_action_allow(self) -> None:

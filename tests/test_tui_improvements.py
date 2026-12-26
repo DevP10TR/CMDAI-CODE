@@ -494,18 +494,18 @@ def test_rapid_sequential_tools_materialize_immediately_and_deduplicate():
         async with app.run_test(size=(80, 24)) as pilot:
             card.set_generating_tool("read", "a.py", "a.py")
             await pilot.pause()
-            assert len(card.tool_blocks) == 0
+            assert len(card.tool_blocks) == 1, "the row is there from the start"
 
-            # Rapidly switching to b.py materializes a.py immediately
+            # Rapidly switching to b.py keeps a.py and adds its own row
             card.set_generating_tool("read", "b.py", "b.py")
             await pilot.pause()
-            assert len(card.tool_blocks) == 1
+            assert len(card.tool_blocks) == 2
             assert card.tool_blocks[0].target.endswith("a.py")
 
-            # Rapidly switching to c.py materializes b.py immediately
+            # The same for c.py
             card.set_generating_tool("read", "c.py", "c.py")
             await pilot.pause()
-            assert len(card.tool_blocks) == 2
+            assert len(card.tool_blocks) == 3
             assert card.tool_blocks[1].target.endswith("b.py")
 
             # Subsequent execution of a.py and b.py deduplicates without creating extra rows
@@ -614,5 +614,172 @@ def test_voice_modal_shows_installing_indicator_next_to_downloading_model():
             await pilot.pause()
             opt_after = ol.get_option("voice_local_large-v3-turbo")
             assert "installing..." not in str(opt_after.prompt)
+
+    asyncio.run(_run())
+
+
+def test_ctrl_c_copies_screen_selection_without_cancelling_or_exiting():
+    from unittest.mock import patch
+    from cmdai.tui.app import CMDAICodeTUI
+
+    async def _run() -> None:
+        app = CMDAICodeTUI()
+        async with app.run_test(size=(100, 30)) as pilot:
+            app.is_generating = True
+            copied = []
+            with patch.object(app.screen, "get_selected_text", return_value="Model answer snippet"), \
+                 patch.object(app.screen, "clear_selection") as mock_clear, \
+                 patch("cmdai.tui.app_parts.ui_mixin.copy_text_to_clipboard", side_effect=lambda t: copied.append(t) or True):
+                app.action_handle_interrupt()
+                app.action_help_quit()
+                await pilot.pause()
+
+            assert copied == ["Model answer snippet", "Model answer snippet"]
+            assert mock_clear.call_count == 2
+            assert app.is_generating is True
+            assert app.is_running is True
+
+    asyncio.run(_run())
+
+
+def test_context_inspector_modal_omits_workspace_files_tree(tmp_path):
+    from cmdai.tui.modals.context import ContextDirectoryTree
+
+    class _CtxHostApp(App):
+        def compose(self) -> ComposeResult:
+            return []
+
+    async def _run() -> None:
+        app = _CtxHostApp()
+        async with app.run_test(size=(100, 30)) as pilot:
+            modal = ContextInspectorModal(
+                model_id="test-model",
+                system_prompt="sys",
+                messages=[{"role": "user", "content": "hi"}],
+                max_context=10000,
+                workdir=str(tmp_path),
+            )
+            app.push_screen(modal)
+            await pilot.pause()
+
+            assert list(modal.query(ContextDirectoryTree)) == []
+            assert list(modal.query("#context-tree-container")) == []
+            title_txt = str(modal.query_one("#modal-title").render())
+            assert "Workspace Picker" not in title_txt
+            assert "Context Window Inspector" in title_txt
+
+    asyncio.run(_run())
+
+
+def test_selectable_markdown_and_emoji_normalization():
+    from textual.geometry import Offset
+    from textual.selection import Selection
+    from cmdai.tui.widgets.streaming_markdown import (
+        SelectableMarkdownStatic,
+        StreamingMarkdownView,
+        _normalize_status_emojis,
+    )
+
+    assert _normalize_status_emojis("✅ Done ❌ Fail ⚠️ Warn") == "✓ Done ✗ Fail ▲ Warn"
+
+    class _MdHostApp(App):
+        def compose(self) -> ComposeResult:
+            yield StreamingMarkdownView("Hello **world** ✅")
+
+    async def _run() -> None:
+        app = _MdHostApp()
+        async with app.run_test(size=(60, 12)) as pilot:
+            await pilot.pause()
+            w = app.query_one(SelectableMarkdownStatic)
+            from textual.content import Content
+            assert isinstance(w._render(), Content)
+            sel = w.get_selection(Selection(Offset(0, 0), Offset(20, 0)))
+            assert sel is not None
+            assert "Hello world" in sel[0]
+            assert "✓" in sel[0]
+
+    asyncio.run(_run())
+
+
+def test_context_inspector_top_heaviest_shows_tool_names_and_targets(tmp_path):
+    modal = ContextInspectorModal(
+        model_id="test-model",
+        system_prompt="sys",
+        messages=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {
+                            "name": "write",
+                            "arguments": '{"path": "E:/Downloads/EV/src/subtitles.rs", "content": "' + ("x" * 2000) + '"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "ok " * 600,
+            },
+        ],
+        max_context=10000,
+        workdir=str(tmp_path),
+    )
+    info = modal._render_info_content()
+    assert "write src/subtitles.rs" in info
+    assert "Tool call #" not in info
+
+
+def test_background_task_manager_matches_empty_session_id():
+    from cmdai.agent.tasks import BackgroundTaskManager
+
+    mgr = BackgroundTaskManager.get_instance()
+    prev_tasks = dict(mgr.tasks)
+    try:
+        class _FakeProc:
+            pid = 99999
+            def poll(self):
+                return None
+        mgr.tasks.clear()
+        mgr.adopt("cargo watch", _FakeProc(), "fake.log", session_id="", cwd=".")
+        assert mgr.has_active_background(session_id="session_123") is True
+    finally:
+        mgr.tasks.clear()
+        mgr.tasks.update(prev_tasks)
+
+
+def test_assistant_commentary_selectable_across_all_blocks():
+    from textual.content import Content
+    from textual.geometry import Offset
+    from textual.selection import Selection
+    from cmdai.tui.widgets.cards import AssistantTurnCard
+    from cmdai.tui.widgets.streaming_markdown import SelectableMarkdownStatic
+
+    class _CardHostApp(App):
+        def compose(self) -> ComposeResult:
+            yield AssistantTurnCard("test-model", has_thinking=False)
+
+    async def _run() -> None:
+        app = _CardHostApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            card = app.query_one(AssistantTurnCard)
+            card.update_content("Pre-tool commentary")
+            card.add_tool("read", "main.py")
+            card.finish_tool({"success": True, "content": "ok"}, "read", "main.py")
+            card.update_pre_tool_content("Pre-tool commentary updated")
+            card.append_text_block("Mid-turn commentary between tools")
+            await pilot.pause()
+
+            selectables = list(card.query(SelectableMarkdownStatic))
+            assert len(selectables) >= 2
+            for w in selectables:
+                assert isinstance(w._render(), Content)
+            last_w = selectables[-1]
+            sel = last_w.get_selection(Selection(Offset(0, 0), Offset(18, 0)))
+            assert sel is not None
+            assert "Mid-turn" in sel[0]
 
     asyncio.run(_run())

@@ -129,20 +129,16 @@ class CommandsMixin:
             if self._dispatch_command(prompt):
                 return
 
-        try:
-            from ...core.custom_extensions import run_user_prompt_hooks
-            up_res = run_user_prompt_hooks(self.workdir, prompt)
-            if up_res.get("blocked"):
-                self._feedback(up_res.get("reason") or "Prompt blocked by UserPromptSubmit hook.", title="Hook", severity="warning")
-                return
-            if up_res.get("context"):
-                prompt = f"{prompt}\n\n[USER PROMPT HOOK CONTEXT]\n{up_res['context']}"
-        except Exception:
-            pass
-
-        if self.is_generating:
+        if self.is_generating or getattr(self, "_submit_pending", None) is not None:
             self._hide_hints()
-            self._get_prompt_queue().append(prompt)
+            queue = self._get_prompt_queue()
+            if self.is_generating and self.abort_requested:
+                # The current turn is already being stopped, so this is the next
+                # message. Older queued prompts keep waiting for the user.
+                queue.insert(0, prompt)
+                self._queue_send_now_sid = self._queue_worker_sid()
+            else:
+                queue.append(prompt)
             self._refresh_queue_bar()
             return
 
@@ -174,6 +170,86 @@ class CommandsMixin:
 
         pending_imgs = list(getattr(self, "_pending_user_images", None) or [])
         self._pending_user_images = []
+
+        # Hooks are external programs and may take seconds. The message is
+        # already on screen; they run off the UI thread and the turn follows.
+        try:
+            from ...core.custom_extensions import load_hooks
+            has_hooks = bool(load_hooks(self.workdir).get("UserPromptSubmit"))
+        except Exception:
+            has_hooks = False
+        if not has_hooks:
+            self._begin_user_turn(prompt, "", pending_imgs, now_str, now_ts)
+            return
+
+        token = object()
+        self._submit_pending = token
+        sid, turn_id, workdir = self.current_session_id, self._turn_counter, self.workdir
+
+        def _done(res: Dict[str, Any]) -> None:
+            if self._submit_pending is not token:
+                return
+            self._submit_pending = None
+            if self.current_session_id != sid:
+                # The user moved to another session: keep the message there.
+                self._get_prompt_queue(sid).insert(0, prompt)
+                self.notify("Message kept in the queue of the previous session.", title="Queue")
+                return
+            if res.get("blocked"):
+                self._take_back_user_message(prompt, turn_id)
+                self._feedback(
+                    res.get("reason") or "Prompt blocked by UserPromptSubmit hook.",
+                    title="Hook",
+                    severity="warning",
+                )
+                return
+            self._begin_user_turn(prompt, str(res.get("context") or ""), pending_imgs, now_str, now_ts)
+
+        def _run() -> None:
+            res: Dict[str, Any] = {}
+            try:
+                from ...core.custom_extensions import run_user_prompt_hooks
+                res = run_user_prompt_hooks(workdir, prompt) or {}
+            except Exception:
+                pass
+            try:
+                self.call_from_thread(_done, res)
+            except Exception:
+                pass
+
+        threading.Thread(target=_run, daemon=True, name="cmdai-prompt-hooks").start()
+
+
+    def _take_back_user_message(self, prompt: str, turn_id: int) -> None:
+        """Undo a message that never started a turn and return its text."""
+        try:
+            for child in list(self.query_one("#chat-scroll", VerticalScroll).children):
+                if isinstance(child, UserMessageCard) and getattr(child, "turn_id", -1) == turn_id:
+                    child._pruning = True
+                    child.remove()
+        except Exception:
+            pass
+        if self._turn_counter == turn_id:
+            self._turn_counter -= 1
+        try:
+            inp = self.query_one("#prompt-input", AutoExpandingInput)
+            # Never overwrite something typed in the meantime.
+            inp.text = f"{prompt}\n{inp.text}" if inp.text.strip() else prompt
+            inp._update_auto_height()
+        except Exception:
+            self._get_prompt_queue().insert(0, prompt)
+            self._refresh_queue_bar()
+
+
+    def _begin_user_turn(
+        self,
+        prompt: str,
+        hook_context: str,
+        pending_imgs: List[str],
+        now_str: str,
+        now_ts: float,
+    ) -> None:
+        """Record a message that is already on screen and start the answer."""
         if pending_imgs and self.current_provider == "local_gguf":
             from ...core.model_paths import resolve_model_file
             from ...core.model_worker import find_matching_mmproj
@@ -187,13 +263,15 @@ class CommandsMixin:
                 )
 
         model_prompt = prompt
+        if hook_context:
+            model_prompt = f"{prompt}\n\n[USER PROMPT HOOK CONTEXT]\n{hook_context}"
         if re.search(r"(?:^|\s)#side\b", prompt, re.IGNORECASE):
             try:
                 side_pane = self.query_one("#side-chat-pane")
                 if hasattr(side_pane, "format_transcript_for_main"):
                     side_ctx = side_pane.format_transcript_for_main()
                     if side_ctx:
-                        model_prompt = f"{prompt}\n\n{side_ctx}"
+                        model_prompt = f"{model_prompt}\n\n{side_ctx}"
             except Exception:
                 pass
 
@@ -266,8 +344,8 @@ class CommandsMixin:
             "/params": self._cmd_params,
             "/settings": self._cmd_settings,
             "/sleep": self._cmd_sleep,
-            "/summarizing": self._cmd_summarize,
             "/summarize": self._cmd_summarize,
+            "/system": self._cmd_system,
             "/ctx": self._cmd_context,
             "/map": self._cmd_map,
             "/stats": self._cmd_stats,
@@ -748,6 +826,10 @@ class CommandsMixin:
         self._orch_phase = "plan" if self.current_provider == "orchestrator" else ""
         self._active_plan_text = ""
         self.current_session_id = f"session_{int(time.time())}"
+        try:
+            self.query_one("#side-chat-pane").switch_session(self.current_session_id)
+        except Exception:
+            pass
         self.session_title = ""
         self._session_named_by_model = False
         self.stats = {
@@ -873,7 +955,7 @@ class CommandsMixin:
         except Exception:
             pass
         self.notify(
-            "Web UI is not installed - run: cmdai code web install",
+            "Web UI is not installed - run: cmdai code --web install",
             title=cmd,
             severity="warning",
             timeout=8.0,
@@ -1328,7 +1410,26 @@ class CommandsMixin:
             return
         if not self.in_chat_mode:
             self._switch_to_chat()
-        self.trigger_summarize()
+        self.trigger_summarize(focus=arg)
+
+
+    def _cmd_system(self, arg: str = "") -> None:
+        """/system - pick or create a system prompt; /system reset - built-in one."""
+        from ...core.system_prompts import DEFAULT_PROMPT_NAME, active_prompt_name
+
+        wanted = arg.strip()
+        if wanted.lower() in ("reset", "default"):
+            self._on_prompt_selected({"name": DEFAULT_PROMPT_NAME})
+            return
+        modal = SystemPromptModal(active_name=active_prompt_name(self.settings.config))
+        if wanted:
+            match = next((p for p in modal.prompts if p["name"].lower() == wanted.lower()), None)
+            if match is None:
+                self.notify(f"No system prompt named: {wanted}", title="System Prompt", severity="warning", timeout=3.0)
+                return
+            self._on_prompt_selected(match)
+            return
+        self.push_screen(modal, self._on_prompt_selected)
 
 
     def _cmd_stats(self, arg: str = "") -> None:
@@ -1525,7 +1626,7 @@ class CommandsMixin:
 
 
     def _cmd_update(self, arg: str = "") -> None:
-        """/update -> the same update `cmdai code update` runs.
+        """/update -> the same update `cmdai code --update` runs.
 
         Both go through core.updater.run_update, so they cannot drift apart.
         The only difference is who draws the steps: the terminal animator on the
@@ -1769,7 +1870,7 @@ class CommandsMixin:
     def _maybe_show_update_notice(self) -> None:
         """Show what changed, once, on the first launch after the version moved.
 
-        Two ways in. The flag written by `cmdai code update` is authoritative:
+        Two ways in. The flag written by `cmdai code --update` is authoritative:
         it proves an update actually ran. The version comparison catches
         everything the flag misses - a `git pull` by hand, a tag switch, another
         installer - because it only compares against the last recorded launch.
@@ -1805,7 +1906,21 @@ class CommandsMixin:
             pass
 
 
-    def _build_base_system_prompt(self, vision: Optional[bool] = None) -> str:
+    def _build_base_system_prompt(self, vision: Optional[bool] = None, list_tools: bool = False) -> str:
+        """Introduction of the system prompt: the user's own (/system) or the built-in one.
+
+        list_tools adds the text-tag tool list. The agent instructions carry their
+        own list, so it is needed only when those are switched off.
+        """
+        from ...core.system_prompts import get_active_system_prompt
+
+        intro = (
+            get_active_system_prompt(self.settings.config)
+            or "You are CMDAI CODE, an AI coding assistant running on Windows."
+        )
+        head = f"{intro}\nCurrent working directory: {getattr(self, 'workdir', '.')}\n"
+        if not list_tools:
+            return head
         if vision is None:
             vision = self._model_supports_vision()
         try:
@@ -1838,13 +1953,7 @@ class CommandsMixin:
 
         tools_str = "\n".join(tools_list)
 
-        workdir_val = getattr(self, "workdir", ".")
-        return (
-            "You are CMDAI CODE, an AI coding assistant running on Windows.\n"
-            f"Current working directory: {workdir_val}\n\n"
-            "AVAILABLE XML TOOLS:\n"
-            f"{tools_str}\n"
-        )
+        return f"{head}\nAVAILABLE XML TOOLS:\n{tools_str}\n"
 
 
     def _active_cap_model(self) -> Tuple[str, str]:
@@ -2019,22 +2128,68 @@ class CommandsMixin:
                     self.current_provider, self.current_model_id, self.settings, prefer=pref
                 )
 
-            api_key = ""
-            try:
-                api_key = self.settings.get_api_key(prov) if prov else ""
-            except Exception:
+            def _lookup() -> Tuple[int, bool, str]:
                 api_key = ""
-            m_dir = getattr(getattr(self, "gguf_loader", None), "models_dir", "models")
-            return resolve_context_limit(
-                mod,
-                prov,
-                model_path=self._find_model_file(mod) or None,
-                api_key=api_key,
-                models_dir=m_dir,
-                workdir=getattr(self, "workdir", ""),
-            )
+                try:
+                    api_key = self.settings.get_api_key(prov) if prov else ""
+                except Exception:
+                    api_key = ""
+                m_dir = getattr(getattr(self, "gguf_loader", None), "models_dir", "models")
+                return resolve_context_limit(
+                    mod,
+                    prov,
+                    model_path=self._find_model_file(mod) or None,
+                    api_key=api_key,
+                    models_dir=m_dir,
+                    workdir=getattr(self, "workdir", ""),
+                )
+
+            key = (str(prov), str(mod))
+            if threading.get_ident() != getattr(self, "_ui_thread_id", None):
+                # Asking again right after a failed lookup only delays the turn.
+                known, stamp = getattr(self, "_context_limit_cache", {}).get(key, (None, 0.0))
+                if known and not known[1] and time.monotonic() - stamp <= self._CONTEXT_LIMIT_TTL:
+                    return known
+                return _lookup()
+            return self._context_limit_for_ui(key, _lookup)
         except Exception:
             return 8192, False, "fallback"
+
+
+    _CONTEXT_LIMIT_TTL = 60.0
+
+    def _context_limit_for_ui(self, key: Tuple[str, str], lookup: Any) -> Tuple[int, bool, str]:
+        """The last known window; a missing or old one is refreshed in the background.
+
+        The lookup asks the provider over the network. The status bar needs this
+        number several times a second, so doing that here froze the whole
+        interface while a custom provider was selected.
+        """
+        cache = self.__dict__.setdefault("_context_limit_cache", {})
+        pending = self.__dict__.setdefault("_context_limit_pending", set())
+        known, stamp = cache.get(key, (None, 0.0))
+        if (known is None or time.monotonic() - stamp > self._CONTEXT_LIMIT_TTL) and key not in pending:
+            pending.add(key)
+
+            def _store(result: Tuple[int, bool, str]) -> None:
+                pending.discard(key)
+                cache[key] = (result, time.monotonic())
+                if known is None or known[0] != result[0]:
+                    self._tok_max_ctx_cache = None
+                    self._update_bottom_token_bar(force=True)
+
+            def _run() -> None:
+                try:
+                    result = lookup()
+                except Exception:
+                    result = known or (8192, False, "fallback")
+                try:
+                    self.call_from_thread(_store, result)
+                except Exception:
+                    pending.discard(key)
+
+            threading.Thread(target=_run, daemon=True, name="cmdai-context-limit").start()
+        return known or (128000, False, "pending")
 
 
     def _dynamic_limit(self, prefer: Optional[str] = None) -> int:
@@ -2750,7 +2905,7 @@ class CommandsMixin:
         self.push_screen(
             ContextInspectorModal(
                 model_id=mod,
-                system_prompt=self.system_prompt,
+                system_prompt=getattr(self, "_last_system_content", "") or self.system_prompt,
                 messages=self.messages,
                 pinned_files=dict(self.pinned_files),
                 max_context=max_ctx,
@@ -3106,44 +3261,14 @@ class CommandsMixin:
 
 
     def _on_prompt_selected(self, result: Any) -> None:
-        if not result:
+        """Remember the chosen prompt; it applies from the next message on."""
+        if not isinstance(result, dict) or not result.get("name"):
             return
-        if isinstance(result, dict):
-            p_text = result.get("text") or result.get("prompt", "")
-            p_name = result.get("name", "Custom")
-        else:
-            p_text = str(result)
-            p_name = "Custom"
+        from ...core.system_prompts import DEFAULT_PROMPT_NAME
 
-        if p_text:
-            if "<tool:" not in p_text:
-                self.system_prompt = (
-                    f"{p_text}\n\n"
-                    f"Current working directory: {self.workdir}\n\n"
-                    "CRITICAL INSTRUCTIONS FOR CODE AGENT BEHAVIOR:\n"
-                    "1. You are an AUTONOMOUS CODE AGENT. NEVER tell the user to inspect files, run commands, or check directory structure themselves. YOU MUST DO IT YOURSELF using the XML tools immediately.\n"
-                    "2. When the user asks you to check, build, edit, or debug a project, DO NOT ask permission or tell the user to prepare the project — immediately run <tool:ls path=\".\" /> or <tool:read path=\"file\" /> to inspect it.\n"
-                    "3. Answer in the same language as the user.\n"
-                    "4. When you emit a tool call, the system will execute it and return the result inside <tool_response name=\"...\">...</tool_response>. You will then see the output and continue working until the task is complete.\n"
-                    "5. If a tool call fails (e.g. <tool:edit> fails with \"don't match\"), DO NOT GIVE UP or stop! You MUST immediately inspect the file using <tool:read>, locate the exact content, and retry <tool:edit> or use <tool:write>. The turn is only complete when all changes are properly applied.\n\n"
-                    "AVAILABLE XML TOOLS:\n"
-                    "- <tool:ls path=\".\" /> : List files in directory\n"
-                    "- <tool:read path=\"file.py\" lines=\"1-50\" /> : Read file contents\n"
-                    "- <tool:glob pattern=\"*.py\" dir=\".\" /> : Find files matching glob\n"
-                    "- <tool:search query=\"text\" path=\".\" /> : Search text across files\n"
-                    "- <tool:write path=\"file.py\">content</tool:write> : Create or overwrite file\n"
-                    "- <tool:edit path=\"file.py\"><old>exact_code</old><new>replacement_code</new></tool:edit> : Edit code\n"
-                    "- <tool:command>shell_command</tool:command> : Run terminal command\n"
-                    "- <tool:web>url_or_query</tool:web> : Web fetch or search\n"
-                    "- <tool:scratch action=\"add|done|clear\">step note</tool:scratch> : Update TODO queue\n"
-                    "- <tool:subagent name=\"Code Reviewer\" system=\"Inspect project files using ls and read, then provide a detailed evaluation.\">task description</tool:subagent> : Spawn an autonomous subagent\n"
-                    "- <tool:ask question=\"Question to user\" options=\"Option 1|Option 2|Option 3\" /> : Prompt user for choice/confirmation\n"
-                )
-            else:
-                self.system_prompt = p_text
-
-            self.settings.config["active_system_prompt"] = p_name
-            self.settings.save_config()
-
-            self.notify(f"Active system prompt: {p_name}", title="System Prompt", timeout=2.5)
-
+        name = str(result["name"])
+        self.settings.config["active_system_prompt"] = "default" if name == DEFAULT_PROMPT_NAME else name
+        self.settings.save_config()
+        self.system_prompt = self._build_base_system_prompt()
+        self._last_system_content = ""
+        self.notify(f"Active system prompt: {name}", title="System Prompt", timeout=2.5)

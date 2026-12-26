@@ -31,7 +31,7 @@ function Install-WebComponent {
     $cargo = Get-Command cargo -ErrorAction SilentlyContinue
     if (-not $cargo) {
         Write-Host "  [!] Rust/cargo not found. Install Rust to build the Web UI," -ForegroundColor Yellow
-        Write-Host "      or run: cmdai code web  (it prints the exact command)." -ForegroundColor Yellow
+        Write-Host "      or run: cmdai code --web  (it prints the exact command)." -ForegroundColor Yellow
         return $false
     }
     # The web branch holds only the web code: pull it into web/, leaving the

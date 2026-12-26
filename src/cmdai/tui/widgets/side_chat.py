@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 from textual import events, on
@@ -14,7 +15,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static, TextArea
 
-from .cards import AssistantTurnCard, UserMessageCard
+from .cards import AssistantTurnCard, ToolBlock, UserMessageCard
 from .input_box import AutoExpandingInput
 
 _SIDE_BLOCKED_TOOLS = frozenset({
@@ -50,8 +51,76 @@ def _tool_target_preview(args: Dict[str, Any], tool_name: str = "") -> str:
     return ""
 
 
+class SideChatScroll(VerticalScroll):
+    """Scroll container for Side Chat that pauses auto-scroll when the user scrolls up."""
+
+    def _scroll_target_y(self) -> float:
+        try:
+            t = getattr(self, "scroll_target_y", None)
+            if t is not None:
+                return float(t)
+        except Exception:
+            pass
+        try:
+            return float(self.scroll_y)
+        except Exception:
+            return 0.0
+
+    def _is_at_bottom(self, target_y: Optional[float] = None) -> bool:
+        try:
+            y = float(target_y) if target_y is not None else self._scroll_target_y()
+            return bool(y >= (float(self.max_scroll_y) - 2)) or bool(
+                getattr(self, "is_vertical_scroll_end", False)
+            )
+        except Exception:
+            return False
+
+    def _parent_pane(self) -> Optional["SideChatPane"]:
+        for anc in self.ancestors:
+            if isinstance(anc, SideChatPane):
+                return anc
+        return None
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        pane = self._parent_pane()
+        if pane is not None:
+            pane._auto_scroll_enabled = False
+            pane._last_user_scroll_time = time.time()
+        try:
+            target = max(0.0, self._scroll_target_y() - 3)
+            self.scroll_to(y=target, animate=False, immediate=True)
+        except Exception:
+            try:
+                self.scroll_relative(y=-3, animate=False, immediate=True)
+            except TypeError:
+                self.scroll_relative(y=-3, animate=False)
+        if pane is not None:
+            pane._refresh_follow_hint()
+        event.prevent_default()
+        event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        target: Optional[float] = None
+        try:
+            target = min(float(self.max_scroll_y), self._scroll_target_y() + 3)
+            self.scroll_to(y=target, animate=False, immediate=True)
+        except Exception:
+            try:
+                self.scroll_relative(y=3, animate=False, immediate=True)
+            except TypeError:
+                self.scroll_relative(y=3, animate=False)
+        pane = self._parent_pane()
+        if pane is not None:
+            pane._mark_scrolled_down(self, target)
+            pane._refresh_follow_hint()
+        event.prevent_default()
+        event.stop()
+
+
 class SideChatPane(Vertical):
     """Independent right-hand read-only Side Chat pane with tools and main-chat context."""
+
+    _MAX_CACHED_SESSIONS = 20
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -65,10 +134,21 @@ class SideChatPane(Vertical):
         self._context_tokens: int = 0
         self._spinner_idx: int = 0
         self._spinner_timer = None
+        self._auto_scroll_enabled: bool = True
+        self._last_user_scroll_time: float = 0.0
+        self._last_auto_scroll_time: float = 0.0
+        self._scroll_after_refresh_pending: bool = False
+        self._follow_hint_visible: bool = False
+        self._session_id: str = ""
+        self._session_states: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._active_workers: Dict[str, threading.Event] = {}
 
     def compose(self) -> ComposeResult:
-        yield VerticalScroll(id="side-chat-scroll")
+        yield SideChatScroll(id="side-chat-scroll")
         with Vertical(id="side-bottom-dock"):
+            with Horizontal(id="side-jump-bar"):
+                yield Static("", id="side-jump-spacer")
+                yield Static("", id="side-jump-to-new")
             with Vertical(id="side-input-card"):
                 yield VerticalScroll(id="side-cmd-hints")
                 yield AutoExpandingInput(id="side-prompt-input")
@@ -341,6 +421,8 @@ class SideChatPane(Vertical):
         elif wid == "side-meta-mic" and hasattr(app, "action_toggle_voice_dictation"):
             app._voice_target_input_id = "side-prompt-input"
             app.action_toggle_voice_dictation()
+        elif wid == "side-jump-to-new":
+            self._scroll_to_end_if_enabled(force=True)
 
     @on(TextArea.Changed, "#side-prompt-input")
     def _on_side_input_changed(self, event: TextArea.Changed) -> None:
@@ -500,12 +582,265 @@ class SideChatPane(Vertical):
         self.refresh_meta()
         return True
 
-    def _scroll_end(self) -> None:
+    def _set_follow_hint(self, visible: bool) -> None:
+        if visible == getattr(self, "_follow_hint_visible", False):
+            return
+        self._follow_hint_visible = visible
         try:
-            sc = self.query_one("#side-chat-scroll", VerticalScroll)
-            sc.scroll_end(animate=False)
+            jump_bar = self.query_one("#side-jump-bar")
+            jump_bar.styles.display = "block" if visible else "none"
+            self.query_one("#side-jump-to-new", Static).update(
+                "[b #58a6ff]more below[/] [b #58a6ff]↓[/]" if visible else ""
+            )
+            self.query_one("#side-bottom-dock").set_class(visible, "jump-visible")
         except Exception:
             pass
+
+    def _refresh_follow_hint(self) -> None:
+        try:
+            sc = self.query_one("#side-chat-scroll", SideChatScroll)
+            self._set_follow_hint(not sc._is_at_bottom())
+        except Exception:
+            pass
+
+    def _mark_scrolled_down(self, sc: SideChatScroll, target_y: Optional[float] = None) -> None:
+        try:
+            if sc._is_at_bottom(target_y):
+                self._auto_scroll_enabled = True
+                self._last_user_scroll_time = 0.0
+                self._set_follow_hint(False)
+                try:
+                    self.call_after_refresh(lambda: self._scroll_to_end_if_enabled(force=True))
+                except Exception:
+                    pass
+            else:
+                self._auto_scroll_enabled = False
+                self._last_user_scroll_time = time.time()
+        except Exception:
+            pass
+
+    def _scroll_to_end_if_enabled(self, force: bool = False) -> None:
+        try:
+            sc = self.query_one("#side-chat-scroll", SideChatScroll)
+            if force:
+                self._auto_scroll_enabled = True
+                self._last_user_scroll_time = 0.0
+                self._last_auto_scroll_time = time.time()
+                self._set_follow_hint(False)
+                try:
+                    sc.scroll_end(animate=False, immediate=True)
+                except TypeError:
+                    sc.scroll_end(animate=False)
+                return
+
+            if not getattr(self, "_auto_scroll_enabled", True):
+                if not sc._is_at_bottom():
+                    self._set_follow_hint(True)
+                return
+
+            if getattr(sc, "is_vertical_scrollbar_grabbed", False):
+                self._auto_scroll_enabled = False
+                return
+
+            if time.time() - getattr(self, "_last_user_scroll_time", 0.0) < 2.0:
+                if not sc._is_at_bottom():
+                    self._set_follow_hint(True)
+                return
+
+            now = time.time()
+            if now - getattr(self, "_last_auto_scroll_time", 0.0) < 0.08:
+                return
+            self._last_auto_scroll_time = now
+            self._set_follow_hint(False)
+
+            def _do_scroll_end() -> None:
+                self._scroll_after_refresh_pending = False
+                if not getattr(self, "_auto_scroll_enabled", True):
+                    return
+                if getattr(sc, "is_vertical_scrollbar_grabbed", False):
+                    return
+                if time.time() - getattr(self, "_last_user_scroll_time", 0.0) < 2.0:
+                    return
+                try:
+                    sc.scroll_end(animate=False, immediate=True)
+                except TypeError:
+                    sc.scroll_end(animate=False)
+
+            if not getattr(self, "_scroll_after_refresh_pending", False):
+                self._scroll_after_refresh_pending = True
+                self.call_after_refresh(_do_scroll_end)
+        except Exception:
+            pass
+
+    def _snapshot_current_state(self) -> Dict[str, Any]:
+        turns: List[Dict[str, Any]] = []
+        for u_card, a_card in self._turn_cards:
+            tb = getattr(a_card, "thinking_block", None)
+            thinking = str(getattr(tb, "thinking_text", "") or "").strip() if tb else ""
+            tools_data: List[Dict[str, Any]] = []
+            try:
+                blocks = list(a_card.flow_container.query(ToolBlock)) or list(getattr(a_card, "tool_blocks", []) or [])
+            except Exception:
+                blocks = list(getattr(a_card, "tool_blocks", []) or [])
+            for blk in blocks:
+                tools_data.append({
+                    "tool": str(getattr(blk, "tool_name", "") or "tool"),
+                    "target": str(getattr(blk, "target", "") or ""),
+                    "result": dict(blk.result_data) if isinstance(getattr(blk, "result_data", None), dict) else {"success": not bool(getattr(blk, "has_error", False))},
+                })
+            body_parts = [
+                str(getattr(bw, "_raw_markdown", "") or "").strip()
+                for bw in (getattr(a_card, "body_widgets", []) or [])
+                if str(getattr(bw, "_raw_markdown", "") or "").strip()
+            ]
+            text = "\n\n".join(body_parts) if body_parts else str(
+                getattr(a_card, "raw_text", "") or getattr(a_card, "_last_finalized_text", "") or ""
+            ).strip()
+            turns.append({
+                "prompt": str(getattr(u_card, "prompt", "") or ""),
+                "model": str(getattr(a_card, "model_name", "") or "model"),
+                "has_thinking": bool(tb is not None),
+                "thinking": thinking,
+                "tools": tools_data,
+                "text": text,
+                "elapsed": float(getattr(a_card, "elapsed", 0.0) or 0.0),
+            })
+        draft = ""
+        try:
+            draft = str(self.query_one("#side-prompt-input", AutoExpandingInput).text or "")
+        except Exception:
+            pass
+        scroll_y: Optional[float] = None
+        try:
+            sc = self.query_one("#side-chat-scroll", SideChatScroll)
+            scroll_y = float(sc.scroll_y)
+        except Exception:
+            pass
+        return {
+            "messages": [dict(m) for m in self._messages],
+            "turns": turns,
+            "context_tokens": int(self._context_tokens or 0),
+            "thinking_level": self.thinking_level,
+            "draft_input": draft,
+            "scroll_y": scroll_y,
+            "auto_scroll_enabled": bool(self._auto_scroll_enabled),
+        }
+
+    def _save_session_snapshot(self, sid: str, snap: Dict[str, Any]) -> None:
+        if not sid:
+            return
+        has_content = bool(
+            snap.get("messages")
+            or snap.get("turns")
+            or snap.get("draft_input")
+            or snap.get("thinking_level") is not None
+        )
+        if not has_content:
+            self._session_states.pop(sid, None)
+            return
+        self._session_states[sid] = snap
+        self._session_states.move_to_end(sid)
+        while len(self._session_states) > self._MAX_CACHED_SESSIONS:
+            self._session_states.popitem(last=False)
+
+    def switch_session(self, session_id: str) -> None:
+        """Switch Side Chat to another session's in-memory state (never persisted to disk)."""
+        target_sid = str(session_id or "").strip()
+        if target_sid == self._session_id:
+            return
+        if self._session_id:
+            self._save_session_snapshot(self._session_id, self._snapshot_current_state())
+
+        try:
+            sc = self.query_one("#side-chat-scroll", SideChatScroll)
+            for child in list(sc.children):
+                try:
+                    child.remove()
+                except Exception:
+                    pass
+        except Exception:
+            sc = None
+
+        self._turn_cards = []
+        self._current_card = None
+        self._messages = []
+        self._context_tokens = 0
+        self.thinking_level = None
+        self._auto_scroll_enabled = True
+        self._last_user_scroll_time = 0.0
+        self._set_follow_hint(False)
+        self._session_id = target_sid
+
+        active_ev = self._active_workers.get(target_sid)
+        if active_ev is not None and not active_ev.is_set():
+            self._abort_event = active_ev
+            self._is_generating = True
+            self._start_meta_spinner()
+        else:
+            self._abort_event = threading.Event()
+            self._is_generating = False
+            self._stop_meta_spinner()
+
+        snap = self._session_states.get(target_sid)
+        if snap is not None:
+            self._session_states.move_to_end(target_sid)
+            self._messages = [dict(m) for m in (snap.get("messages") or [])]
+            self._context_tokens = int(snap.get("context_tokens") or 0)
+            self.thinking_level = snap.get("thinking_level")
+            self._auto_scroll_enabled = bool(snap.get("auto_scroll_enabled", True))
+            if sc is not None:
+                for idx, t in enumerate(snap.get("turns") or []):
+                    u_card = UserMessageCard(str(t.get("prompt") or ""), turn_id=idx)
+                    a_card = AssistantTurnCard(
+                        str(t.get("model") or "model"),
+                        has_thinking=bool(t.get("has_thinking", False)),
+                        turn_id=idx,
+                    )
+                    self._turn_cards.append((u_card, a_card))
+                    sc.mount(u_card)
+                    sc.mount(a_card)
+                    if t.get("thinking"):
+                        a_card.sync_thinking(str(t["thinking"]))
+                        a_card.finish_thinking()
+                    for tl in (t.get("tools") or []):
+                        t_name = str(tl.get("tool") or "tool")
+                        t_tgt = str(tl.get("target") or "")
+                        a_card.add_tool(t_name, t_tgt)
+                        a_card.finish_tool(tl.get("result") or {"success": True}, t_name, t_tgt)
+                    if t.get("text"):
+                        a_card.update_content(str(t["text"]))
+                    a_card.finish(float(t.get("elapsed") or 0.0))
+            try:
+                inp = self.query_one("#side-prompt-input", AutoExpandingInput)
+                inp.text = str(snap.get("draft_input") or "")
+            except Exception:
+                pass
+            if sc is not None:
+                saved_y = snap.get("scroll_y")
+                if self._auto_scroll_enabled or saved_y is None:
+                    self._scroll_end(force=True)
+                else:
+                    def _restore_y(y_val: float = float(saved_y)) -> None:
+                        try:
+                            sc.scroll_to(y=y_val, animate=False, immediate=True)
+                        except TypeError:
+                            sc.scroll_to(y=y_val, animate=False)
+                        self._refresh_follow_hint()
+                    try:
+                        self.call_after_refresh(_restore_y)
+                    except Exception:
+                        pass
+        else:
+            try:
+                inp = self.query_one("#side-prompt-input", AutoExpandingInput)
+                inp.text = ""
+            except Exception:
+                pass
+
+        self.refresh_meta()
+
+    def _scroll_end(self, force: bool = False) -> None:
+        self._scroll_to_end_if_enabled(force=force)
 
     def submit_prompt(self, text: str) -> None:
         clean = str(text or "").strip()
@@ -540,7 +875,7 @@ class SideChatPane(Vertical):
             user_msg["images"] = submitted_images
         self._messages.append(user_msg)
 
-        scroll = self.query_one("#side-chat-scroll", VerticalScroll)
+        scroll = self.query_one("#side-chat-scroll", SideChatScroll)
         turn_idx = len(self._turn_cards)
         user_card = UserMessageCard(clean, turn_id=turn_idx)
         card = AssistantTurnCard(display_model, has_thinking=has_thinking, turn_id=turn_idx)
@@ -548,10 +883,13 @@ class SideChatPane(Vertical):
         self._current_card = card
         scroll.mount(user_card)
         scroll.mount(card)
-        self._scroll_end()
+        self._scroll_end(force=True)
 
+        target_sid = self._session_id
         self._abort_event = threading.Event()
         abort_ev = self._abort_event
+        if target_sid:
+            self._active_workers[target_sid] = abort_ev
         self._is_generating = True
         self._start_meta_spinner()
         self.refresh_meta()
@@ -568,7 +906,10 @@ class SideChatPane(Vertical):
         try:
             from ...agent.runner import get_agent_system_prompt
 
-            sys_prompt = get_agent_system_prompt(workdir=workdir, mode="side")
+            sys_prompt = get_agent_system_prompt(
+                workdir=workdir, mode="side",
+                native_tools=provider_id not in ("local_gguf", "localllmapi"),
+            )
         except Exception:
             sys_prompt = (
                 "You are a concise, read-only Side Chat assistant. "
@@ -609,7 +950,7 @@ class SideChatPane(Vertical):
             err_msg = ""
 
             def _ui(fn, *args) -> None:
-                if app is None:
+                if app is None or self._session_id != target_sid:
                     return
                 try:
                     app.call_from_thread(fn, *args)
@@ -703,8 +1044,12 @@ class SideChatPane(Vertical):
                             + int(step_usage.get("completion_tokens") or step_usage.get("output_tokens") or 0))
                         or 0
                     )
-                    self._context_tokens = max(self._context_tokens, est_ctx, usage_tot)
-                    _ui(self._refresh_bottom_row)
+                    if self._session_id == target_sid:
+                        self._context_tokens = max(self._context_tokens, est_ctx, usage_tot)
+                        _ui(self._refresh_bottom_row)
+                    elif target_sid in self._session_states:
+                        st = self._session_states[target_sid]
+                        st["context_tokens"] = max(int(st.get("context_tokens") or 0), est_ctx, usage_tot)
 
                     xml_calls: List[Tuple[str, Dict[str, Any]]] = []
                     if runner is not None and hasattr(runner, "parse_xml_tool_calls"):
@@ -827,8 +1172,12 @@ class SideChatPane(Vertical):
                     f_req_chars = sum(len(str(m.get("content", "") or "")) for m in req_messages)
                     f_est = (f_req_chars + len(final_text)) // 4
                     f_tot = int(final_usage.get("total_tokens") or 0)
-                    self._context_tokens = max(self._context_tokens, f_est, f_tot)
-                    _ui(self._refresh_bottom_row)
+                    if self._session_id == target_sid:
+                        self._context_tokens = max(self._context_tokens, f_est, f_tot)
+                        _ui(self._refresh_bottom_row)
+                    elif target_sid in self._session_states:
+                        st = self._session_states[target_sid]
+                        st["context_tokens"] = max(int(st.get("context_tokens") or 0), f_est, f_tot)
 
             except Exception as exc:
                 err_msg = str(exc)
@@ -838,12 +1187,23 @@ class SideChatPane(Vertical):
                 if err_msg and not final_text:
                     final_text = f"**Error**: {err_msg}"
                     _ui(card.update_content, final_text)
-                if final_text:
-                    self._messages.append({"role": "assistant", "content": final_text})
-                _ui(card.finish_thinking)
-                _ui(card.finish, elapsed)
-                _ui(self._scroll_end)
-            if self._abort_event is abort_ev:
+                if self._session_id == target_sid:
+                    if final_text:
+                        self._messages.append({"role": "assistant", "content": final_text})
+                    _ui(card.finish_thinking)
+                    _ui(card.finish, elapsed)
+                    _ui(self._scroll_end)
+                elif target_sid in self._session_states:
+                    st = self._session_states[target_sid]
+                    if final_text:
+                        st.setdefault("messages", []).append({"role": "assistant", "content": final_text})
+                    turns_list = st.setdefault("turns", [])
+                    if turns_list:
+                        turns_list[-1]["text"] = final_text
+                        turns_list[-1]["elapsed"] = elapsed
+            if target_sid and self._active_workers.get(target_sid) is abort_ev:
+                self._active_workers.pop(target_sid, None)
+            if self._session_id == target_sid and self._abort_event is abort_ev:
                 self._is_generating = False
                 _ui(self._stop_meta_spinner)
                 _ui(self.refresh_meta)

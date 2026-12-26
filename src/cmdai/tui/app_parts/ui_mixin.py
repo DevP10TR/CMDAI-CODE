@@ -78,6 +78,7 @@ from ..widgets import (
     QueueBar,
     ThinkingBlock,
     TodoPreviewBar,
+    StepGroup,
     ToolBlock,
     UserMessageCard,
     SessionTabsBar,
@@ -122,7 +123,7 @@ class UIMixin:
             ver = get_display_version()
             if ver and not ver.lower().startswith("v"):
                 ver = f"v{ver}"
-            self.query_one("#hero-logo", Static).update(get_hero_logo())
+            self._refresh_hero_logo()
             try:
                 self.query_one("#hero-version", Static).update(self._format_hero_version_markup(ver))
             except Exception:
@@ -211,7 +212,11 @@ class UIMixin:
                 task_cnt = sum(
                     1 for t in mgr.list_tasks()
                     if str(t.get("status") or "").lower() == "running"
-                    and (not curr_sid or str(t.get("session_id") or "") == curr_sid)
+                    and (
+                        not curr_sid
+                        or not str(t.get("session_id") or "").strip()
+                        or str(t.get("session_id") or "").strip() == curr_sid
+                    )
                 )
                 bg_teams = set()
                 standalone_subs = 0
@@ -220,7 +225,8 @@ class UIMixin:
                         continue
                     if not bool(s.get("background", False)):
                         continue
-                    if curr_sid and str(s.get("session_id") or "") != curr_sid:
+                    s_sid = str(s.get("session_id") or "").strip()
+                    if curr_sid and s_sid and s_sid != curr_sid:
                         continue
                     team_name = str(s.get("team") or s.get("team_name") or "").strip().lower()
                     if team_name:
@@ -472,7 +478,9 @@ class UIMixin:
             pass
         self._update_bottom_token_bar()
         try:
-            self.query_one("#side-chat-pane").refresh_meta()
+            side = self.query_one("#side-chat-pane")
+            if side.display:
+                side.refresh_meta()
         except Exception:
             pass
 
@@ -1224,16 +1232,35 @@ class UIMixin:
         except Exception:
             pass
 
+    def _follow_chat_end(self, cs=None) -> None:
+        """Go to the end of the chat and keep following it.
+
+        The known end can be out of date: text added since the last layout is
+        not measured yet, and hiding the jump bar changes the height too. So
+        the position is checked again once the new layout is in place.
+        """
+        try:
+            cs = cs if cs is not None else self.query_one("#chat-scroll", VerticalScroll)
+        except Exception:
+            return
+        self.auto_scroll_enabled = True
+        self._last_user_scroll_time = 0.0
+        self._set_follow_hint(False)
+
+        def _settle(left: int) -> None:
+            # Scrolling up in the meantime switches following off.
+            if not self.auto_scroll_enabled or getattr(cs, "is_vertical_scrollbar_grabbed", False):
+                return
+            cs.scroll_end(animate=False, immediate=True)
+            if left > 0:
+                self.call_after_refresh(_settle, left - 1)
+
+        _settle(2)
+
     def _mark_scrolled_down(self, cs, target_y: Optional[float] = None) -> None:
         try:
             if self._chat_is_at_bottom(cs, target_y):
-                self.auto_scroll_enabled = True
-                self._last_user_scroll_time = 0.0
-                self._set_follow_hint(False)
-                try:
-                    self.call_after_refresh(self._scroll_chat_end_immediate)
-                except Exception:
-                    pass
+                self._follow_chat_end(cs)
             else:
                 self.auto_scroll_enabled = False
                 self._last_user_scroll_time = time.time()
@@ -1251,8 +1278,6 @@ class UIMixin:
             self.query_one("#jump-to-new", Static).update(
                 "[b #58a6ff]more below[/] [b #58a6ff]↓[/]" if visible else ""
             )
-            # Pull the dock up by one row while the hint is visible, so the
-            # hint occupies the existing gap instead of adding a second line.
             self.query_one("#bottom-dock").set_class(visible, "jump-visible")
             if not visible and getattr(self, "auto_scroll_enabled", False):
                 self.call_after_refresh(self._scroll_chat_end_immediate)
@@ -1264,14 +1289,8 @@ class UIMixin:
         try:
             cs = self.query_one("#chat-scroll", VerticalScroll)
             if force:
-                self.auto_scroll_enabled = True
-                self._last_user_scroll_time = 0.0
                 self._last_auto_scroll_time = time.time()
-                self._set_follow_hint(False)
-                try:
-                    cs.scroll_end(animate=False, immediate=True)
-                except TypeError:
-                    cs.scroll_end(animate=False)
+                self._follow_chat_end(cs)
                 return
 
             if not getattr(self, "auto_scroll_enabled", True):
@@ -1426,14 +1445,7 @@ class UIMixin:
             target("end")
             return
         try:
-            cs = self.query_one("#chat-scroll", VerticalScroll)
-            try:
-                cs.scroll_end(animate=False, immediate=True)
-            except TypeError:
-                cs.scroll_end(animate=False)
-            self.auto_scroll_enabled = True
-            self._last_user_scroll_time = 0.0
-            self._set_follow_hint(False)
+            self._follow_chat_end()
         except Exception:
             pass
 
@@ -1505,12 +1517,39 @@ class UIMixin:
             blocks = list(self.query(ToolBlock))
             if not blocks:
                 return
-            any_expanded = any(b.is_expanded for b in blocks if not b.tool_running)
+            history = getattr(self.query_one("#chat-scroll"), "history", None)
+            if history is not None:
+                history.thaw_all()
+            hidden = any(b.has_class("-folded") for b in blocks)
+            any_expanded = not hidden and any(b.is_expanded for b in blocks if not b.tool_running)
+            if hidden:
+                self._set_steps_folded(False)
             for b in blocks:
                 if not b.tool_running:
                     b.set_expanded(not any_expanded)
         except Exception:
             pass
+
+
+    def action_toggle_steps(self) -> None:
+        """Ctrl+O: fold every group of tool rows in the chat, or open them all."""
+        groups = [g for g in self.query(StepGroup) if g.rows]
+        if groups:
+            self._set_steps_folded(any(not g.folded for g in groups))
+
+
+    def _set_steps_folded(self, folded: Optional[bool]) -> None:
+        """Redraw every turn; None goes back to the choice from the settings."""
+        self.steps_folded = folded
+        # The app's own query only sees the top screen, which is the settings
+        # window when the choice is made there.
+        for screen in self.screen_stack:
+            for chat in screen.query("#chat-scroll"):
+                history = getattr(chat, "history", None)
+                if history is not None:
+                    history.thaw_all()
+            for card in screen.query(AssistantTurnCard):
+                card.sync_step_groups(reset=True)
 
 
     def action_send_to_background(self) -> None:
@@ -1661,22 +1700,14 @@ class UIMixin:
         except Exception:
             pass
 
-            if self._current_assistant_card:
-                self._current_assistant_card.abort_requested = True
-                try:
-                    w_timer = getattr(self._current_assistant_card, "_waiting_spin_timer", None)
-                    if w_timer is not None:
-                        w_timer.stop()
-                        self._current_assistant_card._waiting_spin_timer = None
-                except Exception:
-                    pass
-                try:
-                    self._current_assistant_card.abort()
-                except Exception:
-                    try:
-                        self.call_from_thread(self._current_assistant_card.abort)
-                    except Exception:
-                        pass
+        # Say "Cancelled" at once. A card that already shows Done keeps it.
+        card = getattr(self, "_current_assistant_card", None)
+        if card is not None and getattr(card, "is_generating", False):
+            card.abort_requested = True
+            try:
+                card.abort()
+            except Exception:
+                pass
 
         # Close any active headless browser / CDP session so it doesn't keep running
         try:
@@ -1716,6 +1747,42 @@ class UIMixin:
 
     def action_handle_interrupt(self) -> None:
         try:
+            # Always prioritize copying selected text (mouse selection on chat/side-chat
+            # or text selection in a focused input) without cancelling generation or exiting.
+            try:
+                scr = getattr(self, "screen", None)
+                if scr is not None and hasattr(scr, "get_selected_text"):
+                    screen_sel = scr.get_selected_text()
+                    if screen_sel:
+                        if copy_text_to_clipboard(screen_sel):
+                            try:
+                                if hasattr(scr, "clear_selection"):
+                                    scr.clear_selection()
+                            except Exception:
+                                pass
+                            self.notify(
+                                f"Copied selection to clipboard ({len(screen_sel)} chars)",
+                                title="Clipboard",
+                                timeout=2.0,
+                            )
+                            return
+            except Exception:
+                pass
+
+            try:
+                focused = getattr(self, "focused", None)
+                sel_text = getattr(focused, "selected_text", "") if focused else ""
+                if sel_text:
+                    if copy_text_to_clipboard(sel_text):
+                        self.notify(
+                            f"Copied selection to clipboard ({len(sel_text)} chars)",
+                            title="Clipboard",
+                            timeout=2.0,
+                        )
+                        return
+            except Exception:
+                pass
+
             curr_sid = str(getattr(self, "current_session_id", "") or "")
             has_bg = False
             try:
@@ -1743,17 +1810,7 @@ class UIMixin:
                 return
 
             try:
-                focused = getattr(self, "focused", None)
-                sel_text = getattr(focused, "selected_text", "") if focused else ""
-                if sel_text:
-                    if copy_text_to_clipboard(sel_text):
-                        self.notify(f"Copied selection to clipboard ({len(sel_text)} chars)", title="Clipboard", timeout=2.0)
-                        return
-            except Exception:
-                pass
-
-            try:
-                expanded_tools = [b for b in self.query(ToolBlock) if getattr(b, "is_expanded", False)]
+                expanded_tools = [b for b in self.query(ToolBlock) if getattr(b, "is_expanded", False) and not b.has_class("-folded")]
                 if expanded_tools:
                     target_tool = expanded_tools[-1]
                     content_to_copy = ""
@@ -1785,7 +1842,7 @@ class UIMixin:
                 pass
 
             try:
-                expanded_thinking = [tb for tb in self.query(ThinkingBlock) if getattr(tb, "is_expanded", False)]
+                expanded_thinking = [tb for tb in self.query(ThinkingBlock) if getattr(tb, "is_expanded", False) and not tb.has_class("-folded")]
                 if expanded_thinking:
                     content_to_copy = getattr(expanded_thinking[-1], "thinking_text", "")
                     if content_to_copy:
@@ -2767,7 +2824,7 @@ class UIMixin:
                 self._voice_dirty_audio = True
             elif not getattr(self, "_voice_live_busy", False):
                 self._voice_silence_elapsed = float(getattr(self, "_voice_silence_elapsed", 0.0)) + dt
-                if self._voice_silence_elapsed >= 5.0:
+                if self._voice_silence_elapsed >= 3.0:
                     self._auto_stop_voice_on_silence()
                     return
 
