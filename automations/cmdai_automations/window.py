@@ -1244,9 +1244,8 @@ class _DetailModal(_Page):
             with Vertical(id="automations-footer"):
                 yield Static("", id="automations-help")
                 with Horizontal(id="automations-buttons"):
-                    for key in ("run", "edit", "pause"):
+                    for key in ("run", "edit", "pause", "delete"):
                         yield _Button(key)
-                yield _Button("delete", wide=True)
                 yield Static("", id="automations-hints")
 
     def on_mount(self) -> None:

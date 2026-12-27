@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo-light.svg" alt="CMDAI CODE logo" width="140">
+  <img src="assets/logo-light.svg" alt="CMDAI CODE Automations logo" width="165">
 </picture>
 
 <h1>CMDAI CODE Automations</h1>
