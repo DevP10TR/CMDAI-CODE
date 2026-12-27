@@ -632,7 +632,7 @@ export function start(app) {
   async function moveToGithub(id, account) {
     const stays = () => toast("It stays where it was. You can change that in Edit.");
     try {
-      account = account || (await connectGithub(choices));
+      account = account || (await connectGithub(choices.new_token));
       if (!account) return stays();
       toast("Checking the files...");
       const plan = await ask("preview", { id, account });
@@ -655,66 +655,13 @@ export function start(app) {
   const ABOUT_GITHUB = `<details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p></details>`;
 
   /** Everyone signs in to their own account. Gives its name, or "" when nothing was connected. */
-  async function connectGithub(how) {
-    const repo = how.login ? await signInWithCode() : await signInWithToken(how.new_token);
-    if (!repo) return "";
-    toast(`Connected. Automations will use ${repo}.`, "ok");
-    return repo.split("/")[0];
-  }
-
-  /** The user types the short code on GitHub, and this window waits for the answer. */
-  async function signInWithCode() {
-    const { id, code, page } = await ask("login");
-    let repo = "";
-    let timer = 0;
-    await dialog("Connect your GitHub account", `
-      <ol class="au-steps">
-        <li><a href="${esc(page)}" target="_blank" rel="noopener">Open GitHub</a> and sign in to your account.</li>
-        <li>Paste the code there and press <b>Continue</b>.</li>
-        <li>Press <b>Authorize</b>. Everything that is needed is already selected.</li>
-      </ol>
-      <div class="np-field"><span>Your code</span><div class="au-code"><b>${esc(code)}</b><button type="button" class="ed-action-btn" data-copy>Copy</button></div></div>
-      <p class="au-wait" role="status">Waiting for GitHub...</p>${ABOUT_GITHUB}`,
-      [{ key: "", label: "Cancel" }, { key: "open", label: "Copy code and open GitHub", look: "primary" }],
-      (overlay, close) => {
-        const open = overlay.querySelector("[data-key=open]");
-        const copyButton = overlay.querySelector("[data-copy]");
-        const wait = overlay.querySelector(".au-wait");
-        const copy = () => navigator.clipboard.writeText(code).then(() => (copyButton.textContent = "Copied"));
-        copyButton.addEventListener("click", () => copy().catch(() => toast("Select the code and copy it yourself.", "error")));
-        // Stays open: the answer comes from GitHub.
-        open.addEventListener("click", (e) => {
-          e.stopImmediatePropagation();
-          copy().catch(() => {});
-          window.open(page, "_blank", "noopener");
-        }, true);
-        const check = async () => {
-          if (!overlay.isConnected) return;
-          try {
-            repo = (await ask("login-check", { id })).repo;
-          } catch (err) {
-            wait.textContent = err.message;
-            wait.classList.add("failed");
-            open.disabled = true;
-            return;
-          }
-          if (repo) close("done");
-          else timer = setTimeout(check, 1500);
-        };
-        timer = setTimeout(check, 1500);
-        requestAnimationFrame(() => open.focus());
-      });
-    clearTimeout(timer);
-    return repo;
-  }
-
-  async function signInWithToken(newToken) {
+  async function connectGithub(newToken) {
     let token = "";
     const key = await dialog("Connect your GitHub account", `
       <ol class="au-steps">
         <li><a href="${esc(newToken)}" target="_blank" rel="noopener">Open GitHub</a> and sign in to your account.</li>
-        <li>Press <b>Generate token</b> at the bottom of that page and copy the token.</li>
-        <li>Paste it here.</li>
+        <li>The permissions are already selected. Under <b>Expiration</b> choose how long it should work.</li>
+        <li>Press <b>Generate token</b> at the bottom, copy the token and paste it here.</li>
       </ol>
       <label class="np-field"><span>Access token</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" placeholder="ghp_..." /></label>${ABOUT_GITHUB}`,
       [{ key: "", label: "Cancel" }, { key: "yes", label: "Connect", look: "primary" }],
@@ -730,7 +677,9 @@ export function start(app) {
       });
     if (key !== "yes") return "";
     toast("Connecting...");
-    return (await ask("connect", { token })).repo;
+    const { repo } = await ask("connect", { token });
+    toast(`Connected. Automations will use ${repo}.`, "ok");
+    return repo.split("/")[0];
   }
 
   /** Its automations come back to this computer first. */
@@ -844,7 +793,7 @@ export function start(app) {
       check.checked = done ? done.on : !check.checked;
     });
     on("connect", async (b) => {
-      await busy(b, "", () => connectGithub(data));
+      await busy(b, "", () => connectGithub(data.new_token));
       again();
     }, box);
     on("folder", (b) => busy(b, "", () => ask("folder")), box);

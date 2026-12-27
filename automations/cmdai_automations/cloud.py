@@ -24,19 +24,13 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import automations as au
 from .sealed import seal
 
 API_URL = "https://api.github.com"
 GIT_URL = "https://github.com"
-# The app registered on GitHub for CMDAI CODE, with device flow on. The id is public
-# by design. Without it people sign in with an access token.
-_OWN_CLIENT_ID = ""
-CLIENT_ID = os.environ.get("CMDAI_GITHUB_CLIENT_ID", "").strip() or _OWN_CLIENT_ID
-SCOPES = "repo workflow"
-
 _REPO_NAME = "cmdai-code-cloud"
 # The description tells our repository from one of the user's own.
 _REPO_MARK = "Automations of CMDAI CODE. They run here, also when the computer is off."
@@ -104,80 +98,6 @@ def last_error(login: str) -> str:
 # ------------------------------------------------------------------- login
 
 
-def start_browser_login() -> Dict[str, Any]:
-    """Ask GitHub for a one-time code to type in the browser."""
-    import requests
-
-    if not CLIENT_ID:
-        raise CloudError("Browser login is not set up in this version of CMDAI CODE.")
-    try:
-        data = requests.post(f"{GIT_URL}/login/device/code", headers={"Accept": "application/json"},
-                             data={"client_id": CLIENT_ID, "scope": SCOPES}, timeout=20).json()
-    except (requests.RequestException, ValueError) as exc:
-        raise CloudError(f"GitHub did not answer: {exc}") from exc
-    if not data.get("device_code"):
-        raise CloudError(str(data.get("error_description") or "GitHub refused the login."))
-    return data
-
-
-def wait_for_browser_login(data: Dict[str, Any], cancelled: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
-    import requests
-
-    wait = max(1, int(data.get("interval") or 5))
-    deadline = time.monotonic() + int(data.get("expires_in") or 900)
-    while time.monotonic() < deadline and not cancelled():
-        time.sleep(wait)
-        try:
-            answer = requests.post(
-                f"{GIT_URL}/login/oauth/access_token", headers={"Accept": "application/json"}, timeout=20,
-                data={"client_id": CLIENT_ID, "device_code": data["device_code"],
-                      "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}).json()
-        except (requests.RequestException, ValueError):
-            continue
-        if answer.get("access_token"):
-            return answer
-        if answer.get("error") == "slow_down":
-            wait += 5
-        elif answer.get("error") != "authorization_pending":
-            raise CloudError(str(answer.get("error_description") or "GitHub refused the login."))
-    raise CloudError("The login was not finished in time.")
-
-
-def _login_text(answer: Dict[str, Any]) -> str:
-    """A login as it is stored: only the token, or with what renews it when it expires."""
-    if not answer.get("refresh_token"):
-        return str(answer["access_token"])
-    return json.dumps({"token": answer["access_token"], "refresh": answer["refresh_token"],
-                       "until": int(time.time() + int(answer.get("expires_in") or 28800))})
-
-
-def _renewed(login: str) -> str:
-    """The token of this account. One that is about to expire is replaced first."""
-    import keyring
-
-    def stored() -> Dict[str, Any]:
-        text = keyring.get_password(*_login_store(login)) or keyring.get_password(*_KEYRING) or ""
-        return json.loads(text) if text.startswith("{") else {"token": text}
-
-    known = stored()
-    if known.get("until", time.time() + 9999) - time.time() > 600:
-        return str(known["token"])
-    with au._lock(".login", wait=60.0, stale=120.0):
-        known = stored()  # Another window may have renewed it: the old one works only once.
-        if known["until"] - time.time() > 600:
-            return str(known["token"])
-        import requests
-        try:
-            answer = requests.post(f"{GIT_URL}/login/oauth/access_token", headers={"Accept": "application/json"}, timeout=20, data={
-                "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": known["refresh"]}).json()
-        except (requests.RequestException, ValueError) as exc:
-            raise CloudError(f"No connection to GitHub: {type(exc).__name__}") from exc
-        if not answer.get("access_token"):
-            raise CloudError("GitHub login has expired. Connect GitHub again in /automations.")
-        keyring.set_password(*_login_store(login), _login_text(answer))
-        return str(answer["access_token"])
-
-
 class GitHub:
     """The few GitHub calls this needs."""
 
@@ -217,18 +137,16 @@ def _client(login: str) -> Tuple[GitHub, str]:
     if not account:
         raise CloudError("GitHub is not connected.")
     try:
-        token = _renewed(login)
-    except CloudError:
-        raise
+        import keyring
+        token = keyring.get_password(*_login_store(login)) or keyring.get_password(*_KEYRING) or ""
     except Exception as exc:
         raise CloudError(f"The system password store is not available: {exc}") from exc
     return GitHub(token), str(account["repo"])
 
 
-def connect(answer: Union[str, Dict[str, Any]]) -> str:
+def connect(token: str) -> str:
     """Check the login of the user's own account, find or create the private repository, remember both."""
-    answer = {"access_token": answer} if isinstance(answer, str) else answer
-    github = GitHub(str(answer["access_token"]))
+    github = GitHub(token)
     who = github.call("GET", "/user")
     scopes = who.headers.get("X-OAuth-Scopes")
     if scopes:
@@ -256,7 +174,7 @@ def connect(answer: Union[str, Dict[str, Any]]) -> str:
 
     try:
         import keyring
-        keyring.set_password(*_login_store(login), _login_text(answer))
+        keyring.set_password(*_login_store(login), token)
     except Exception as exc:
         raise CloudError(f"The login could not be stored safely: {exc}") from exc
     with au._lock(".cloud", wait=30.0, stale=2400.0):

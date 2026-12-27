@@ -68,7 +68,7 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 
 On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should start. You can switch it off.
 
-On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. Everyone signs in to their own account, and you can connect several. You sign in on github.com with a short code. The login of Git on the computer is not used. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
+On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. Everyone signs in to their own account, and you can connect several. You sign in with an access token that you create on github.com. The link to that page already has the needed permissions selected. The login of Git on the computer is not used. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
 
 ## How it works
 

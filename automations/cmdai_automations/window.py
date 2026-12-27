@@ -1641,12 +1641,8 @@ class AutomationFormModal(_Page):
 
     def _choose_connection(self) -> None:
         ways = {}
-        notes = {"github-browser": "Opens github.com. There you paste a short code.",
-                 "github-token": "Your own account. The page to create its access token opens in the browser."}
-        if cloud.CLIENT_ID:
-            ways["github-browser"] = "Connect a GitHub account"
-        else:
-            ways["github-token"] = "Connect a GitHub account"
+        notes = {"github-token": "Your own account. The page to create its access token opens in the browser."}
+        ways["github-token"] = "Connect a GitHub account"
         for login, account in cloud.accounts().items():
             ways[f"off:{login}"] = f"Sign out of {login}"
             notes[f"off:{login}"] = f"Uses {account['repo']}. Its automations come back to this computer."
@@ -1660,12 +1656,9 @@ class AutomationFormModal(_Page):
         def _agreed(yes: Optional[bool]) -> None:
             if not yes:
                 return
-            if how == "github-token":
-                webbrowser.open(cloud.NEW_TOKEN_URL)
-                self._ask(_TokenScreen("GitHub access token"), lambda token: token and self._in_background(
-                    "Connecting…", lambda: cloud.connect(token), self._connected))
-            else:
-                self._in_background("Asking GitHub for a code…", cloud.start_browser_login, self._show_code)
+            webbrowser.open(cloud.NEW_TOKEN_URL)
+            self._ask(_TokenScreen("GitHub access token"), lambda token: token and self._in_background(
+                "Connecting…", lambda: cloud.connect(token), self._connected))
 
         self._ask(_QuestionModal(
             "Connect your GitHub account",
@@ -1700,13 +1693,6 @@ class AutomationFormModal(_Page):
         except cloud.CloudError as exc:
             return str(exc)
         return ""
-
-    def _show_code(self, data: Dict[str, Any]) -> None:
-        webbrowser.open(str(data.get("verification_uri") or f"{cloud.GIT_URL}/login/device"))
-        self._in_background(
-            f"Enter the code {data.get('user_code')} at {data.get('verification_uri')}",
-            lambda: cloud.connect(cloud.wait_for_browser_login(data, lambda: not self.is_attached)),
-            self._connected)
 
     def _connected(self, repo: str) -> None:
         self.say(f"Connected. Automations will use {repo}.")
