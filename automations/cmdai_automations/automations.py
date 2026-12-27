@@ -1120,7 +1120,7 @@ def outlook(automation: Automation, running: bool = False, background: bool = Fa
     if not automation.next_run_at and running:
         return "Working now"
     if not automation.next_run_at:
-        return "Will not start by itself, because its date has passed" if automation.schedule.startswith("once ") \
+        return "Its date has passed. Choose a new one in Edit to start it again" if automation.schedule.startswith("once ") \
             else "Starts only when you press Run now"
     left = automation.next_run_at - current
     if left <= 0:
@@ -1135,18 +1135,26 @@ def outlook(automation: Automation, running: bool = False, background: bool = Fa
 
 
 def time_left(automation: Automation, now: Optional[float] = None) -> str:
-    """The countdown to the next start, empty when none is planned."""
-    if not automation.enabled or not automation.next_run_at:
+    """The countdown to the next start, or how long ago the only one was. Empty when there is none."""
+    current = time.time() if now is None else now
+    if not automation.enabled:
         return ""
-    left = int(automation.next_run_at - (time.time() if now is None else now))
-    if left <= 0:
-        return "starts in a moment"
-    days, hours, minutes, seconds = left // 86400, left // 3600 % 24, left // 60 % 60, left % 60
+    if automation.next_run_at:
+        left = int(automation.next_run_at - current)
+        return f"in {_long_duration(left)}" if left > 0 else "starts in a moment"
+    if automation.schedule.startswith("once "):
+        gone = int(current - time.mktime(time.strptime(automation.schedule[5:], "%Y-%m-%d %H:%M")))
+        return f"{_long_duration(gone)} ago" if gone > 0 else ""
+    return ""
+
+
+def _long_duration(total: int) -> str:
+    days, hours, minutes, seconds = total // 86400, total // 3600 % 24, total // 60 % 60, total % 60
     if days:
-        return f"in {days} day{'' if days == 1 else 's'} {hours} h {minutes} min"
+        return f"{days} day{'' if days == 1 else 's'} {hours} h {minutes} min"
     if hours:
-        return f"in {hours} h {minutes} min {seconds} s"
-    return f"in {minutes} min {seconds} s" if minutes else f"in {seconds} s"
+        return f"{hours} h {minutes} min {seconds} s"
+    return f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
 
 
 def outcome_text(run: Run) -> str:

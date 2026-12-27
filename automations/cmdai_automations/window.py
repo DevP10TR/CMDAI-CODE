@@ -1262,7 +1262,7 @@ class _DetailModal(_Page):
             state.append(f"   {left}", style=_DIM)
         if working:
             state.append(f"\n{_running_text(working[0])}", style=_DIM)
-        elif not left or a.queued or a.where == "local" and not os.path.isdir(a.workdir):
+        elif not a.next_run_at or a.queued or not a.enabled or a.where == "local" and not os.path.isdir(a.workdir):
             state.append(f"\n{au.outlook(a, False, True)}", style=_DIM)
         elif a.where == "local" and not background.enabled():
             state.append("\nStarts only if CMDAI CODE is open then. You can change that in /settings, System, Automations."
