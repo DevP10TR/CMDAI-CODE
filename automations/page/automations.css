@@ -3,8 +3,6 @@
 #view-automations.active { display: flex; flex: 1; }
 
 .au-list { margin-top: 18px; }
-.au-background { margin-top: 22px; }
-.au-background label { cursor: pointer; }
 
 .au-row { width: 100%; display: flex; align-items: center; gap: 12px; padding: 13px 16px; text-align: left; color: var(--text-primary); }
 .au-row + .au-row { border-top: 1px solid var(--border-hairline); }
@@ -25,20 +23,14 @@ button.au-row:focus-visible { outline: 2px solid var(--accent-blue); outline-off
 .au-report { max-height: 340px; overflow-y: auto; padding: 16px 18px; font-size: 14px; overflow-wrap: anywhere; }
 .au-report-foot { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border-hairline); }
 .au-report-foot a { text-decoration: none; }
-.au-wide { width: 100%; justify-content: center; margin-top: 26px; height: 34px; }
+.au-wide { width: 100%; justify-content: center; margin-top: 26px; }
 
 .au-form { display: flex; flex-direction: column; }
 .au-form > .mx-h2 { margin: 24px 0 8px; }
 .au-form > .mx-h2:first-child { margin-top: 0; }
 .au-form > .glass-input { width: 100%; padding: 10px 12px; font-size: 14px; }
-.au-form textarea { resize: vertical; min-height: 110px; line-height: 1.5; font-family: inherit; }
-.au-improve { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
-.au-improve small { font-size: 12px; color: var(--text-muted); }
-.au-improve .hidden { display: none; }
 .au-form .ag-card-row > div:first-child { flex: 1 1 240px; }
 .au-days { display: flex; flex-wrap: wrap; gap: 5px; }
-.au-folder { max-width: 320px; }
-.au-folder span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .au-form button:disabled, .au-one button:disabled, .au-dialog button:disabled { opacity: 0.5; cursor: default; }
 
 .au-dialog-body { min-height: 0; overflow-y: auto; font-size: 13.5px; line-height: 1.55; color: var(--text-secondary); }
@@ -54,13 +46,55 @@ button.au-row:focus-visible { outline: 2px solid var(--accent-blue); outline-off
 .au-sticky { position: sticky; top: 0; z-index: 2; padding: 10px 0; background: var(--bg-stage); }
 #automations-page .review-file:not(.open) .review-file-diff { display: none; }
 
+#run-pane-body { display: flex; flex-direction: column; overflow: hidden; }
+#view-run.active { animation: au-slide 180ms ease-out; }
+@keyframes au-slide { from { opacity: 0; transform: translateX(28px); } }
+@media (prefers-reduced-motion: reduce) { #view-run.active { animation: none; } }
+.au-chat { flex: 1; min-height: 0; overflow-y: auto; }
 .au-chat .msg-assistant-turn { max-width: none; }
-.au-task { position: sticky; bottom: 0; margin-top: 24px; padding: 14px 18px; border: 1px solid var(--border-hairline); border-radius: var(--r-md); background: var(--bg-card); }
-.au-task div { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--text-muted); }
+.au-task { flex-shrink: 0; margin-top: 16px; padding: 14px 18px; border: 1px solid var(--border-hairline); border-radius: var(--r-md); background: var(--bg-card); }
+.au-task b { font-size: 12.5px; color: var(--text-muted); }
 .au-task p { max-height: 110px; margin-top: 6px; overflow-y: auto; font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Buttons of this page are bigger than the small ones in the panels. */
+#automations-page .ed-action-btn, .au-dialog .ed-action-btn, .au-settings .ed-action-btn { height: 36px; padding: 0 16px; gap: 7px; font-size: 13.5px; white-space: nowrap; }
+#automations-page .ed-action-btn svg { flex-shrink: 0; }
+.au-open > svg:first-child { color: var(--text-secondary); }
+.au-report + .au-open { border-top: 1px solid var(--border-hairline); }
+.au-link { color: var(--accent-blue); font-size: inherit; }
+.au-link:hover { text-decoration: underline; }
+.au-dialog a { color: var(--accent-blue); }
+
+.au-prompt { border: 1px solid var(--border-hairline); border-radius: var(--r-md); background: var(--bg-input, var(--bg-stage)); overflow: hidden; }
+.au-prompt:focus-within { border-color: var(--border-strong); }
+.au-prompt textarea { display: block; width: 100%; min-height: 120px; padding: 12px 14px; border: 0; outline: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 14px; line-height: 1.5; resize: vertical; }
+.au-prompt textarea::placeholder { color: var(--text-muted); }
+.au-improve { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 8px 8px 14px; }
+.au-improve small { flex: 1 1 180px; font-size: 12px; color: var(--text-muted); }
+.au-improve .hidden { display: none; }
+.au-improve [data-au=improve] svg { color: var(--accent-blue); }
+
+.au-calendar { width: 292px; padding: 12px; }
+.au-month { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.au-month b { font-size: 14px; font-weight: 600; }
+.au-month button { width: 32px; height: 32px; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--text-secondary); }
+.au-week, .au-month-days { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; }
+.au-week span, .au-clock-heads span { padding: 4px 0; font-size: 11.5px; color: var(--text-muted); }
+.au-month-days button { height: 36px; border-radius: var(--r-sm); font-size: 13px; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.au-month button:hover, .au-month-days button:hover, .au-hours button:hover { background: var(--bg-hover); }
+.au-month button:focus-visible, .au-month-days button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+.au-month-days .today { color: var(--accent-blue); font-weight: 600; }
+.au-month-days .on, .au-month-days .on:hover, .au-hours .on, .au-hours .on:hover { background: var(--accent-blue); color: #ffffff; }
+.au-month button:disabled, .au-month-days button:disabled { opacity: 0.3; cursor: default; background: none; }
+.au-clock { width: 184px; padding: 12px; }
+.au-clock input { width: 100%; height: 36px; text-align: center; font-size: 15px; font-variant-numeric: tabular-nums; }
+.au-clock input.bad { border-color: var(--accent-red); }
+.au-clock-heads, .au-clock-lists { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; text-align: center; }
+.au-clock-heads { margin-top: 8px; }
+.au-hours { height: 168px; overflow-y: auto; scrollbar-width: none; }
+.au-hours button { display: block; width: 100%; height: 34px; border-radius: var(--r-sm); font-size: 13.5px; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 
 @media (max-width: 820px) {
   .au-row i { max-width: 38%; text-align: right; }
   .au-left { display: block; margin-left: 0; }
-  .au-folder { max-width: 100%; }
 }

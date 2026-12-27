@@ -25,7 +25,7 @@ In the terminal and in the browser, on your computer or on GitHub.</p>
 
 </div>
 
-![An automation in the browser, with its next start, changes and last report](assets/screenshots/web.png)
+![An automation in the browser, with the chat of its last run beside it](assets/screenshots/web.png)
 
 > [!NOTE]
 > This branch holds only the automations, an optional part of CMDAI CODE. The agent and the terminal app are on [`main`](https://github.com/DevP10TR/CMDAI-CODE/tree/main), the web UI is on [`web`](https://github.com/DevP10TR/CMDAI-CODE/tree/web).
@@ -40,7 +40,7 @@ cmdai code --automations update      get the newest version
 cmdai code --automations remove      take them away, the automations you made stay
 ```
 
-You can also install them in **Settings → System → Automations**, or in the browser under **Automations**.
+You can also install them in the terminal in `/settings` → **System** → **Automations**, or in the web UI in **Settings** → **Automations**. The start in the background, the GitHub account, updates and removal are there too.
 
 Then open `/automations` in the terminal, or **Automations** in the web UI. Both show the same automations.
 
@@ -51,7 +51,7 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 - **Nothing changes behind your back.** The agent works on a copy of the project. You see the differences, then save or reject them, and you can undo a save.
 - **Own settings for each.** Model, project folder, what it may do and what happens when it finishes.
 - **Countdown.** See how much time is left until the next start.
-- **Report and chat.** Read what was done, or open the whole run step by step.
+- **Report and chat.** Read what was done, or open the whole run step by step in a panel beside it.
 - **Messages.** Windows tells you when a run is done, and CMDAI CODE shows what happened while you were away.
 
 <p align="center">
@@ -68,7 +68,7 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 
 On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should start. You can switch it off.
 
-On GitHub the automations run in one private repository of your own, `CMDAI-Code-Cloud`. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
+On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. You connect the account yourself, and you see its name before anything is created. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
 
 ## How it works
 

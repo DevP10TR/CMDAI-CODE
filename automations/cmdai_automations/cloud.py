@@ -35,10 +35,10 @@ GIT_URL = "https://github.com"
 CLIENT_ID = os.environ.get("CMDAI_GITHUB_CLIENT_ID", "").strip()
 SCOPES = "repo workflow"
 
-_REPO_NAME = "CMDAI-Code-Cloud"
+_REPO_NAME = "cmdai-code-cloud"
 # The description tells our repository from one of the user's own.
 _REPO_MARK = "Automations of CMDAI CODE. They run here, also when the computer is off."
-_OLD_REPO_NAME, _OLD_REPO_MARK = "cmdai-cloud", "CMDAI CODE automations"
+NEW_TOKEN_URL = "https://github.com/settings/tokens/new?scopes=repo,workflow&description=CMDAI%20CODE%20automations"
 _KEYRING = ("CMDAI_CODE", "github_automations")
 _LOCAL_PROVIDERS = {"local_gguf", "localllmapi", "ollama", "lmstudio", "vllm", "orchestrator"}
 _QUIET_SECONDS = 120.0
@@ -186,18 +186,18 @@ def _client() -> GitHub:
         raise CloudError(f"The system password store is not available: {exc}") from exc
 
 
-def _is_old(repo: str) -> bool:
-    return repo.rpartition("/")[2].startswith(_OLD_REPO_NAME)
+def account(token: str) -> str:
+    """The name of the GitHub account a login belongs to."""
+    return str(GitHub(token).call("GET", "/user").json()["login"])
 
 
-def _rename(github: GitHub, repo: str) -> str:
-    """Give a repository made by an older version its present name.
-
-    GitHub forwards the old address, and runs, secrets and branches stay.
-    """
-    new = _REPO_NAME + repo.rpartition("/")[2][len(_OLD_REPO_NAME):]
-    reply = github.call("PATCH", f"/repos/{repo}", ok=(403, 422), json={"name": new, "description": _REPO_MARK})
-    return str(reply.json()["full_name"]) if reply.status_code < 300 else repo  # The name is taken: keep the old one.
+def git_account() -> str:
+    """The account Git on this computer is signed in to, or nothing. Never asks the user."""
+    token = git_login_token()
+    try:
+        return account(token) if token else ""
+    except CloudError:
+        return ""
 
 
 def connect(token: str, login_by: str) -> str:
@@ -211,17 +211,8 @@ def connect(token: str, login_by: str) -> str:
             raise CloudError(f"This login lacks the permission: {', '.join(sorted(missing))}.")
     login = str(who.json()["login"])
 
-    repo = former = ""
+    repo = ""
     for number in range(1, 6):
-        old = f"{login}/{_OLD_REPO_NAME}" + (f"-{number}" if number > 1 else "")
-        found = github.call("GET", f"/repos/{old}", ok=(404,))
-        if found.status_code < 300 and found.json().get("private") and found.json().get("description") == _OLD_REPO_MARK:
-            former = str(found.json()["full_name"])
-            repo = _rename(github, former)
-            break
-    for number in range(1, 6):
-        if repo:
-            break
         name = _REPO_NAME if number == 1 else f"{_REPO_NAME}-{number}"
         found = github.call("GET", f"/repos/{login}/{name}", ok=(404,))
         if found.status_code == 404:
@@ -245,7 +236,7 @@ def connect(token: str, login_by: str) -> str:
             raise CloudError(f"The login could not be stored safely: {exc}") from exc
     with au._lock(".cloud", wait=30.0, stale=2400.0):
         old = load_state()
-        state = old if old.get("repo") in (repo, former or repo) else {"sent": {}, "keys": {}}
+        state = old if old.get("repo") == repo else {"sent": {}, "keys": {}}
         state.update(repo=repo, login_by=login_by, error="")
         _save_state(state)
     return repo
@@ -656,13 +647,11 @@ def sync(now: str = "") -> bool:
         store: Optional[_Store] = None
 
         def online() -> Tuple[GitHub, _Store]:
-            nonlocal github, store, repo
+            nonlocal github, store
             if github is None or store is None:
                 github = _client()
                 if not github.call("GET", f"/repos/{repo}").json().get("private"):
                     raise CloudError(f"{repo} is no longer private, so nothing is sent there.")
-                if _is_old(repo):
-                    repo = state["repo"] = _rename(github, repo)
                 store = _Store(repo, github.token)
             return github, store
 

@@ -1632,13 +1632,13 @@ class AutomationFormModal(_Page):
                              notes={**VALUE_HELP["where"], "connect": "Set up a new place to run."}), _chosen)
 
     def _choose_connection(self) -> None:
-        ways = {"github-git": "GitHub, with your Git login"}
-        notes = {"github-git": "Uses the login Git already has. The browser opens if there is none.",
+        ways = {"github-git": "GitHub, with the account Git uses"}
+        notes = {"github-git": "Shows you which account that is first. The browser opens if there is none.",
                  "github-browser": "Shows a code to type on github.com.",
-                 "github-token": "A classic token with the permissions repo and workflow."}
+                 "github-token": "For any account of yours. The page to create the token opens in the browser."}
         if cloud.CLIENT_ID:
             ways["github-browser"] = "GitHub, with a code in the browser"
-        ways["github-token"] = "GitHub, with an access token"
+        ways["github-token"] = "GitHub, with another account"
         if cloud.connected_repo():
             ways["github-off"] = "Disconnect GitHub"
             notes["github-off"] = f"Now connected: {cloud.connected_repo()}"
@@ -1652,6 +1652,8 @@ class AutomationFormModal(_Page):
         def _agreed(yes: Optional[bool]) -> None:
             if not yes:
                 return
+            if how == "github-token":
+                webbrowser.open(cloud.NEW_TOKEN_URL)
             if how == "github-git":
                 self._in_background("Waiting for the GitHub login…",
                                     lambda: cloud.connect(cloud.git_login_token(interactive=True), "git"), self._connected)
@@ -1661,12 +1663,20 @@ class AutomationFormModal(_Page):
             else:
                 self._in_background("Asking GitHub for a code…", cloud.start_browser_login, self._show_code)
 
-        self._ask(_QuestionModal(
-            "Connect GitHub",
-            "CMDAI CODE will create one private repository, CMDAI-Code-Cloud, for all your automations.\n\n"
-            "GitHub has no narrower permission for this, so the login could also reach your other repositories. "
-            "CMDAI CODE does not use them, and the login is stored only on this computer.",
-            "Connect"), _agreed)
+        def _question(name: str) -> None:
+            whose = f"the GitHub account {name}" if name else "your own GitHub account"
+            self._ask(_QuestionModal(
+                "Connect GitHub",
+                f"CMDAI CODE will use {whose}. It creates one private repository there, cmdai-code-cloud, "
+                "for all your automations.\n\n"
+                "GitHub has no narrower permission for this, so the login could also reach your other repositories. "
+                "CMDAI CODE does not use them, and the login is stored only on this computer.",
+                "Connect"), _agreed)
+
+        if how == "github-git":
+            self._in_background("Looking which account Git uses…", cloud.git_account, _question)
+        else:
+            _question("")
 
     def _show_code(self, data: Dict[str, Any]) -> None:
         webbrowser.open(str(data.get("verification_uri") or f"{cloud.GIT_URL}/login/device"))

@@ -16,6 +16,17 @@ const HELP = {
 const ICON_BACK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6l6 6"/></svg>`;
 const ICON_NEXT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6l-6 6"/></svg>`;
 
+const ICONS = {
+  edit: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5 -10.5a2.8 2.8 0 1 0 -4 -4l-10.5 10.5v4"/><path d="M13.5 6.5l4 4"/></svg>`,
+  pause: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6v12"/><path d="M15 6v12"/></svg>`,
+  run: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16l13 -8z"/></svg>`,
+  stop: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10h-10z"/></svg>`,
+  improve: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4l1.8 5.2l5.2 1.8l-5.2 1.8l-1.8 5.2l-1.8 -5.2l-5.2 -1.8l5.2 -1.8z"/><path d="M18 15l.8 2.2l2.2 .8l-2.2 .8l-.8 2.2l-.8 -2.2l-2.2 -.8l2.2 -.8z"/></svg>`,
+  chat: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-7l-5 4v-4a2 2 0 0 1 -2 -2z"/><path d="M8 9h8"/><path d="M8 12h5"/></svg>`,
+  calendar: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z"/><path d="M16 3v4"/><path d="M8 3v4"/><path d="M4 11h16"/></svg>`,
+  clock: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 7v5l3 3"/></svg>`,
+};
+
 export function start(app) {
   const { host, toast, formatMd } = app;
   const esc = (text) => app.escapeHtml(text).replace(/"/g, "&quot;");
@@ -42,8 +53,8 @@ export function start(app) {
 
   /** Do one thing for a button: no second click meanwhile, and a message when it fails. */
   async function busy(button, label, work) {
-    const before = button.textContent;
-    button.disabled = true;
+    const before = button?.innerHTML;
+    if (button) button.disabled = true;
     if (label) button.textContent = label;
     try {
       return await work();
@@ -51,8 +62,8 @@ export function start(app) {
       toast(err.message, "error");
       return undefined;
     } finally {
-      button.disabled = false;
-      if (label && button.textContent === label) button.textContent = before;
+      if (button) button.disabled = false;
+      if (label && button.textContent === label) button.innerHTML = before;
     }
   }
 
@@ -143,8 +154,7 @@ export function start(app) {
     const mine = page(`
       <div class="pj-top"><h1 class="mx-title">Automations</h1><button type="button" class="ed-action-btn primary" data-au="new">New automation</button></div>
       <p class="mx-sub">Tasks the agent does for you on schedule.</p>
-      <div class="au-list"></div>
-      <div class="au-background"></div>`);
+      <div class="au-list"></div>`);
     on("new", () => app.openView("new"));
     const list = host.querySelector(".au-list");
     let last = "";
@@ -169,21 +179,6 @@ export function start(app) {
         list.querySelectorAll("[data-id]").forEach((row) => {
           row.addEventListener("click", () => app.openView("show", row.dataset.id));
           if (row.dataset.id === focused) row.focus();
-        });
-      }
-      const box = host.querySelector(".au-background");
-      if (data.background.supported && !box.childElementCount) {
-        box.innerHTML = `<div class="ag-card-group"><label class="ag-card-row"><div><div class="ag-row-title">Start when CMDAI CODE is closed</div><div class="ag-row-desc">Windows looks once a minute whether something should start. The computer must be on.</div></div><input type="checkbox" class="toggle-check"${data.background.on ? " checked" : ""} /></label></div>`;
-        const check = box.querySelector("input");
-        check.addEventListener("change", async () => {
-          check.disabled = true;
-          try {
-            check.checked = (await ask("background", { on: check.checked })).on;
-          } catch (err) {
-            check.checked = !check.checked;
-            toast(err.message, "error");
-          }
-          check.disabled = false;
         });
       }
     };
@@ -227,19 +222,18 @@ export function start(app) {
         <div class="pj-top">
           <h1 class="mx-title">${esc(a.values.name)}</h1>
           <div class="pj-actions">
-            <button type="button" class="ed-action-btn" data-au="edit">Edit</button>
-            <button type="button" class="ed-action-btn" data-au="${a.enabled ? "pause" : "resume"}" title="${a.enabled ? "It stops starting by itself until you press Resume." : "It starts by itself again at its time."}">${a.enabled ? "Pause" : "Resume"}</button>
-            ${a.running ? `<button type="button" class="ed-action-btn" data-au="stop" title="Stops after the step it is doing.">Stop</button>` : `<button type="button" class="ed-action-btn primary" data-au="run" title="Starts it right now, without waiting for its time.">Run now</button>`}
+            <button type="button" class="ed-action-btn" data-au="edit">${ICONS.edit}Edit</button>
+            <button type="button" class="ed-action-btn" data-au="${a.enabled ? "pause" : "resume"}" title="${a.enabled ? "It stops starting by itself until you press Resume." : "It starts by itself again at its time."}">${a.enabled ? `${ICONS.pause}Pause` : `${ICONS.run}Resume`}</button>
+            ${a.running ? `<button type="button" class="ed-action-btn" data-au="stop" title="Stops after the step it is doing.">${ICONS.stop}Stop</button>` : `<button type="button" class="ed-action-btn primary" data-au="run" title="Starts it right now, without waiting for its time.">${ICONS.run}Run now</button>`}
           </div>
         </div>
         <p class="au-when">${esc(a.when)} <span class="au-left"></span></p>
-        ${a.running ? `<p class="mx-sub au-running"></p>` : a.note ? `<p class="mx-sub">${esc(a.note)}</p>` : ""}
+        ${a.running ? `<p class="mx-sub au-running"></p>` : a.note ? `<p class="mx-sub">${esc(a.note)}${a.note.startsWith("Starts only if") ? ` <button type="button" class="au-link" data-au="settings">Change in Settings</button>` : ""}</p>` : ""}
         ${a.problem ? `<p class="au-problem">GitHub: ${esc(a.problem)}</p>` : ""}
         ${a.waiting ? `<h2 class="mx-h2 mx-h2-gap">Waiting for you</h2><div class="ag-card-group"><button type="button" class="au-row" data-au="view"><span><b>View changes</b><small>Look at them, then save or reject.</small></span><i>${plural(a.waiting.files, "file")}</i>${ICON_NEXT}</button></div>` : ""}
-        ${r ? `<h2 class="mx-h2 mx-h2-gap">Last report</h2><div class="ag-card-group"><div class="au-report assistant-md">${formatMd(report)}</div><div class="au-report-foot">
-          <button type="button" class="ed-action-btn" data-au="chat">Open chat</button>
+        ${r ? `<h2 class="mx-h2 mx-h2-gap">Last report</h2><div class="ag-card-group"><div class="au-report assistant-md">${formatMd(report)}</div><button type="button" class="au-row au-open" data-au="chat">${ICONS.chat}<span><b>Open chat</b><small>See step by step what the agent did.</small></span>${ICON_NEXT}</button>${r.can_undo || r.web ? `<div class="au-report-foot">
           ${r.can_undo ? `<button type="button" class="ed-action-btn" data-au="undo" title="Takes these changes out of your project again.">Undo changes</button>` : ""}
-          ${/^https:\/\//.test(r.web) ? `<a class="ed-action-btn" href="${esc(r.web)}" target="_blank" rel="noopener">Open on GitHub</a>` : ""}</div></div>` : ""}
+          ${/^https:\/\//.test(r.web) ? `<a class="ed-action-btn" href="${esc(r.web)}" target="_blank" rel="noopener">Open on GitHub</a>` : ""}</div>` : ""}</div>` : ""}
         ${a.runs.length ? `<h2 class="mx-h2 mx-h2-gap">History</h2><div class="ag-card-group">${a.runs.map((x) => `<div class="au-row"><span><b>${esc(x.when)}</b><small>${esc(x.outcome)}</small></span><i>${esc(x.result)}</i></div>`).join("")}</div>` : ""}
         <button type="button" class="ed-action-btn danger-soft au-wide" data-au="delete">Delete</button>`;
       on("edit", () => app.openView("edit", id), box);
@@ -248,7 +242,8 @@ export function start(app) {
       on("pause", act("pause"), box);
       on("resume", act("resume"), box);
       on("view", () => app.openView("changes", a.waiting.id), box);
-      on("chat", () => app.openView("chat", r.id), box);
+      on("chat", (button) => openChat(r.id, button), box);
+      on("settings", () => app.openSettings(), box);
       on("undo", act("undo", { id: r?.id }, "Undone. Your project is as it was before."), box);
       on("delete", async (button) => {
         const sure = await dialog("Delete this automation?", `<p>${esc(a.values.name)} and its results will be deleted. Your project stays as it is.${a.waiting ? " The changes still waiting for you are lost." : ""}</p>`,
@@ -299,7 +294,7 @@ export function start(app) {
     const c = choices;
     const now = app.current();
     const v = structuredClone(saved || unfinished || {
-      name: "", prompt: "", ...now, model: now.provider === "orchestrator" ? "" : now.model, access: "full", apply: "ask", notify: true, where: "local", when: c.when,
+      name: "", prompt: "", ...now, workdir: same(now.workdir, c.home) ? "" : now.workdir, model: now.provider === "orchestrator" ? "" : now.model, access: "full", apply: "ask", notify: true, where: "local", when: c.when,
     });
     if (isNew) unfinished = v; // still here after a look at another page
 
@@ -314,8 +309,8 @@ export function start(app) {
         <label class="mx-h2" for="au-name">Name</label>
         <input id="au-name" class="glass-input" maxlength="60" autocomplete="off" placeholder="For example: Weekly app update" />
         <label class="mx-h2" for="au-prompt">What should it do</label>
-        <textarea id="au-prompt" class="glass-input" rows="5" placeholder="For example: Update the packages, run the tests and fix what breaks" aria-describedby="au-prompt-help"></textarea>
-        <div class="au-improve"><button type="button" class="ed-action-btn" data-au="improve">Improve with CMDAI CODE</button><button type="button" class="ed-action-btn hidden" data-au="original">Use my text again</button><small id="au-prompt-help">${HELP.prompt}</small></div>
+        <div class="au-prompt"><textarea id="au-prompt" rows="5" placeholder="For example: Update the packages, run the tests and fix what breaks" aria-describedby="au-prompt-help"></textarea>
+          <div class="au-improve"><small id="au-prompt-help">${HELP.prompt}</small><button type="button" class="ed-action-btn hidden" data-au="original">Use my text again</button><button type="button" class="ed-action-btn" data-au="improve" title="Makes the text and the name clearer for the agent.">${ICONS.improve}Improve with CMDAI CODE</button></div></div>
         <h2 class="mx-h2">When should it run</h2>
         <div class="ag-card-group" data-part="when"></div>
         <h2 class="mx-h2">Settings</h2>
@@ -345,13 +340,16 @@ export function start(app) {
       const repeats = { ...c.repeat, ...(c.old_repeat[w.repeat] ? { [w.repeat]: c.old_repeat[w.repeat] } : {}) };
       const days = Object.fromEntries(Array.from({ length: 31 }, (_, i) => [i + 1, String(i + 1)]));
       const rows = [row("repeat", "How often", note("repeat", w.repeat), pick("repeat", repeats, w.repeat, "How often"))];
-      if (w.repeat === "once") rows.push(row("date", "Date", HELP.date, `<input type="date" class="glass-input" data-set="date" value="${esc(w.date)}" aria-label="Date" />`));
+      if (w.repeat === "once") rows.push(row("date", "Date", HELP.date, `<button type="button" class="sel-btn" data-pick="date" aria-haspopup="dialog"><span>${esc(dayName(w.date))}</span>${ICONS.calendar}</button>`));
       if (w.repeat === "weekly") rows.push(row("weekday", "Day of the week", HELP.weekday, pick("weekday", c.week, w.days[0], "Day of the week")));
       if (w.repeat === "days") rows.push(row("days", "Days of the week", "It runs on these days every week.", `<span class="au-days">${Object.entries(c.week).map(([k, text]) => `<button type="button" class="ed-action-btn${w.days.includes(k) ? " primary" : ""}" data-day="${k}" aria-pressed="${w.days.includes(k)}">${esc(text.slice(0, 3))}</button>`).join("")}</span>`));
       if (w.repeat === "monthly") rows.push(row("day", "Day of the month", HELP.day, pick("day", days, w.day, "Day of the month")));
       if (w.repeat === "interval") rows.push(row("every", "Every", HELP.every, pick("every", { [w.every]: w.every, ...c.every }, w.every, "Every")));
-      if (!["manual", "interval", "cron"].includes(w.repeat)) rows.push(row("time", "Time", HELP.time, `<input type="time" class="glass-input" data-set="time" value="${esc(w.time)}" aria-label="Time" />`));
+      if (!["manual", "interval", "cron"].includes(w.repeat)) rows.push(row("time", "Time", HELP.time, `<button type="button" class="sel-btn" data-pick="time" aria-haspopup="dialog"><span>${esc(w.time)}</span>${ICONS.clock}</button>`));
       fill("when", rows);
+      const part = form.querySelector('[data-part="when"]');
+      part.querySelector("[data-pick=date]")?.addEventListener("click", (e) => pickDate(e.currentTarget, w.date, (day) => set("date", day)));
+      part.querySelector("[data-pick=time]")?.addEventListener("click", (e) => pickTime(e.currentTarget, w.time, (time) => set("time", time)));
     };
 
     const drawHow = () => {
@@ -359,8 +357,10 @@ export function start(app) {
       const key = (m) => `${m.provider}\n${m.model}`;
       const options = Object.fromEntries(models.map((m) => [key(m), m.name]));
       if (!options[key(v)]) options[key(v)] = v.model ? v.model.split("/").pop() : "The one set in the app";
+      const folders = app.projects().filter((p) => p.path && !same(p.path, c.home)).map((p) => ({ name: p.name, path: same(p.path, v.workdir) ? v.workdir : p.path }));
+      if (!folders.some((p) => p.path === v.workdir)) folders.unshift({ name: v.workdir ? folderName(v.workdir) : "Choose a folder", path: v.workdir });
       const rows = [
-        row("workdir", "Project folder", v.workdir || HELP.workdir, `<button type="button" class="ed-action-btn au-folder" data-au="folder" aria-label="Choose the project folder"><span>${esc(v.workdir.split(/[\\/]/).filter(Boolean).pop() || "Choose")}</span></button>`),
+        row("workdir", "Project folder", shownPath(v.workdir) || HELP.workdir, `<select data-folder aria-label="Project folder">${folders.map((p) => `<option value="${esc(p.path)}"${p.path === v.workdir ? " selected" : ""}>${esc(p.name)}</option>`).join("")}<option value="?">Another folder...</option></select>`),
         row("where", "Where it runs", note("where", v.where), pick("where", c.where, v.where, "Where it runs")),
         row("model", "AI model", HELP.model, pick("model", options, key(v), "AI model")),
         row("access", "What it may do", note("access", v.access), pick("access", c.access, v.access, "What it may do")),
@@ -368,13 +368,13 @@ export function start(app) {
       if (v.access !== "read") rows.push(row("apply", "When it finishes", note("apply", v.apply), pick("apply", c.apply, v.apply, "When it finishes")));
       if (c.explorer) rows.push(row("notify", "Tell me when it is done", HELP.notify, `<input type="checkbox" class="toggle-check" data-set="notify"${v.notify ? " checked" : ""} aria-label="Tell me when it is done" />`));
       fill("how", rows);
-      on("folder", async (button) => {
-        const folder = await chooseFolder(button, v.workdir);
-        if (folder) {
-          v.workdir = folder;
-          drawHow();
-        }
-      }, form);
+      form.querySelector("[data-folder]").addEventListener("change", async (e) => {
+        complain();
+        const picked = e.target.value;
+        const folder = picked === "?" ? await chooseFolder(e.target.nextElementSibling, v.workdir) : picked;
+        if (folder) v.workdir = folder;
+        if (mine === shown) drawHow();
+      });
     };
 
     const fill = (part, rows) => {
@@ -456,6 +456,173 @@ export function start(app) {
     });
   }
 
+  const folderName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+  const shownPath = (path) => (/^[a-z]:/i.test(path) ? path.replace(/\//g, "\\") : path);
+  const same = (a, b) => [a, b].map((p) => shownPath(p || "").replace(/[\\/]+$/, "").toLowerCase()).reduce((x, y) => x === y);
+
+  /* ----------------------------------------------------- calendar and clock */
+
+  const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  const two = (n) => String(n).padStart(2, "0");
+  const iso = (d) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const day = (text) => new Date(`${text}T12:00:00`);
+  const dayName = (text) => {
+    const d = day(text);
+    return isNaN(d) ? "Choose a date" : `${DAYS[(d.getDay() + 6) % 7]}, ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  };
+
+  /** A small window under a button. Closes with Esc or a click elsewhere. */
+  function popover(button, look, label, build) {
+    const box = document.createElement("div");
+    box.className = `sel-menu ${look}`;
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", label);
+    const close = () => {
+      if (!box.isConnected) return;
+      const inside = box.contains(document.activeElement);
+      box.remove();
+      button.setAttribute("aria-expanded", "false");
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", keys, true);
+      document.removeEventListener("scroll", scrolled, true);
+      window.removeEventListener("resize", close);
+      if (inside) button.focus();
+    };
+    const outside = (e) => {
+      if (box.contains(e.target)) return;
+      close();
+      // The click on the button itself would open it again.
+      if (button.contains(e.target)) button.addEventListener("click", (c) => c.stopImmediatePropagation(), { once: true, capture: true });
+    };
+    const scrolled = (e) => box.contains(e.target) || close();
+    const keys = (e) => {
+      if (e.key !== "Escape" && e.key !== "Tab") return;
+      if (e.key === "Tab" && box.contains(document.activeElement)) {
+        const all = [...box.querySelectorAll("button:not(:disabled):not([tabindex='-1']), input")];
+        const next = all[all.indexOf(document.activeElement) + (e.shiftKey ? -1 : 1)];
+        if (next) return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    };
+    document.body.appendChild(box);
+    build(box, close);
+    const r = button.getBoundingClientRect();
+    const up = window.innerHeight - r.bottom - 14 < box.offsetHeight && r.top > window.innerHeight - r.bottom;
+    box.style.left = `${Math.max(8, Math.min(r.right - box.offsetWidth, window.innerWidth - box.offsetWidth - 8))}px`;
+    if (up) box.style.bottom = `${window.innerHeight - r.top + 5}px`;
+    else box.style.top = `${r.bottom + 5}px`;
+    box.style.maxHeight = `${(up ? r.top : window.innerHeight - r.bottom) - 14}px`;
+    button.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", keys, true);
+    document.addEventListener("scroll", scrolled, true);
+    window.addEventListener("resize", close);
+  }
+
+  function pickDate(button, value, change) {
+    popover(button, "au-calendar", "Choose a date", (box, close) => {
+      const today = iso(new Date());
+      let at = day(value < today || isNaN(day(value)) ? today : value);
+      const move = (date, focus) => {
+        at = iso(date) < today ? day(today) : date;
+        draw(focus);
+      };
+      const month = (step) => {
+        const last = new Date(at.getFullYear(), at.getMonth() + step + 1, 0, 12);
+        return new Date(last.getFullYear(), last.getMonth(), Math.min(at.getDate(), last.getDate()), 12);
+      };
+      const draw = (focus) => {
+        const y = at.getFullYear();
+        const m = at.getMonth();
+        const blank = (new Date(y, m, 1).getDay() + 6) % 7;
+        const cells = Array.from({ length: new Date(y, m + 1, 0).getDate() }, (_, i) => {
+          const text = `${y}-${two(m + 1)}-${two(i + 1)}`;
+          const look = [text === value && "on", text === today && "today"].filter(Boolean).join(" ");
+          return `<button type="button" class="${look}" data-day="${text}" aria-label="${dayName(text)}"${text === value ? ` aria-current="date"` : ""} tabindex="${text === iso(at) ? 0 : -1}"${text < today ? " disabled" : ""}>${i + 1}</button>`;
+        }).join("");
+        const first = iso(at).slice(0, 7) <= today.slice(0, 7);
+        box.innerHTML = `
+          <div class="au-month"><button type="button" data-step="-1" aria-label="Previous month"${first ? " disabled" : ""}>${ICON_BACK}</button><b aria-live="polite">${MONTHS[m]} ${y}</b><button type="button" data-step="1" aria-label="Next month">${ICON_NEXT}</button></div>
+          <div class="au-week">${DAYS.map((d) => `<span>${d.slice(0, 2)}</span>`).join("")}</div>
+          <div class="au-month-days">${"<i></i>".repeat(blank)}${cells}</div>`;
+        box.querySelectorAll("[data-step]").forEach((b) => b.addEventListener("click", () => {
+          move(month(Number(b.dataset.step)));
+          (box.querySelector(`[data-step="${b.dataset.step}"]:not(:disabled)`) || box.querySelector("[tabindex='0']")).focus();
+        }));
+        if (focus) box.querySelector("[tabindex='0']").focus();
+      };
+      box.addEventListener("click", (e) => {
+        const picked = e.target.closest("[data-day]")?.dataset.day;
+        if (!picked) return;
+        button.firstElementChild.textContent = dayName(picked);
+        change(picked);
+        value = picked;
+        close();
+      });
+      box.addEventListener("keydown", (e) => {
+        const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+        const page = { PageUp: -1, PageDown: 1 }[e.key];
+        if (!page && (!step || !e.target.dataset.day)) return;
+        e.preventDefault();
+        move(page ? month(page) : new Date(at.getFullYear(), at.getMonth(), at.getDate() + step, 12), true);
+      });
+      draw();
+      requestAnimationFrame(() => box.querySelector("[tabindex='0']")?.focus({ preventScroll: true }));
+    });
+  }
+
+  function pickTime(button, value, change) {
+    popover(button, "au-clock", "Choose the time", (box, close) => {
+      const list = (part, count, step) => `<div class="au-hours" data-part="${part}" role="group" aria-label="${part === "h" ? "Hour" : "Minute"}">${Array.from({ length: count }, (_, i) => `<button type="button" tabindex="-1" data-n="${two(i * step)}">${two(i * step)}</button>`).join("")}</div>`;
+      box.innerHTML = `<input class="glass-input" value="${esc(value)}" maxlength="5" inputmode="numeric" autocomplete="off" aria-label="Time, for example 09:30" /><div class="au-clock-heads"><span>Hour</span><span>Minute</span></div><div class="au-clock-lists">${list("h", 24, 1)}${list("m", 12, 5)}</div>`;
+      const input = box.querySelector("input");
+      const show = (scroll) => {
+        const now = value.split(":");
+        box.querySelectorAll(".au-hours").forEach((l, i) => l.querySelectorAll("button").forEach((b) => {
+          b.classList.toggle("on", b.dataset.n === now[i]);
+          if (scroll && b.dataset.n === now[i]) l.scrollTop = b.offsetTop - l.offsetTop - 66;
+        }));
+      };
+      const set = (time) => {
+        value = time;
+        button.firstElementChild.textContent = time;
+        change(time);
+      };
+      input.addEventListener("input", () => {
+        const typed = /^(\d{1,2}):?(\d{2})$/.exec(input.value.trim());
+        const fine = typed && typed[1] < 24 && typed[2] < 60;
+        input.classList.toggle("bad", !fine && input.value.length > 4);
+        if (!fine) return;
+        set(`${two(Number(typed[1]))}:${typed[2]}`);
+        show(true);
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        close();
+      });
+      box.addEventListener("click", (e) => {
+        const picked = e.target.closest("[data-n]");
+        if (!picked) return;
+        const part = picked.parentElement.dataset.part;
+        const [h, m] = value.split(":");
+        set(part === "h" ? `${picked.dataset.n}:${m}` : `${h}:${picked.dataset.n}`);
+        input.value = value;
+        input.classList.remove("bad");
+        show();
+        if (part === "m") close();
+      });
+      requestAnimationFrame(() => {
+        show(true);
+        input.focus({ preventScroll: true });
+        input.select();
+      });
+    });
+  }
+
   /** The Windows folder window when the browser runs on this computer, else a list. */
   async function chooseFolder(button, current) {
     if (choices.explorer && ["127.0.0.1", "localhost"].includes(location.hostname)) {
@@ -515,18 +682,26 @@ export function start(app) {
     }
   }
 
+  /** The user sees which account it will be, or gives a token of another one. */
   async function connectGithub() {
+    const { account, new_token: newToken } = await ask("account");
     let token = "";
-    const how = await dialog("Connect GitHub", `
-      <p>CMDAI CODE will create one private repository, CMDAI-Code-Cloud, for all your automations.</p>
-      <p>GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p>
-      <label class="np-field"><span>Access token, only if you do not want to use your Git login. A classic one with the permissions repo and workflow.</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" /></label>`,
-      [{ key: "", label: "Cancel" }, { key: "yes", label: "Connect", look: "primary" }],
-      (overlay) => overlay.querySelector("input").addEventListener("input", (e) => (token = e.target.value.trim())));
+    const field = `<label class="np-field"><span>Access token</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" placeholder="ghp_..." /></label>
+      <p><a href="${esc(newToken)}" target="_blank" rel="noopener">Create a token on GitHub</a>, copy it and paste it here.</p>`;
+    const how = await dialog("Connect your GitHub account", `
+      <p>${account ? `Git on this computer uses the account <b>${esc(account)}</b>.` : "Git on this computer is not signed in to GitHub. You can sign in in the browser, or use a token."}</p>
+      <details><summary>${account ? "Use another account" : "Use a token"}</summary>${field}</details>
+      <p>CMDAI CODE will create one private repository on it, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p>`,
+      [{ key: "", label: "Cancel" }, { key: "yes", label: account ? `Connect ${account}` : "Sign in", look: "primary" }],
+      (overlay) => overlay.querySelector("input").addEventListener("input", (e) => {
+        token = e.target.value.trim();
+        overlay.querySelector("[data-key=yes]").textContent = token ? "Connect with the token" : account ? `Connect ${account}` : "Sign in";
+      }));
     if (how !== "yes") return false;
-    toast(token ? "Connecting..." : "Waiting for the GitHub login. A browser window may open on the computer.");
-    choices.github = (await ask("connect", { token })).repo;
-    toast(`Connected. Automations will use ${choices.github}.`, "ok");
+    toast(token || account ? "Connecting..." : "Waiting for the GitHub login. A browser window opens on the computer.");
+    const { repo } = await ask("connect", { token });
+    if (choices) choices.github = repo;
+    toast(`Connected. Automations will use ${repo}.`, "ok");
     return true;
   }
 
@@ -577,20 +752,13 @@ export function start(app) {
     });
   }
 
-  async function showChat(runId) {
-    const mine = page(`${back("Back")}<div class="mx-empty">Loading...</div>`);
-    on("back", () => app.openView());
-    let run;
-    try {
-      run = await ask("chat", { id: runId });
-    } catch (err) {
-      if (mine === shown) host.querySelector(".mx-empty").textContent = err.message;
-      return;
-    }
-    if (mine !== shown) return;
-    host.innerHTML = `${back(run.role)}<div class="au-chat"></div><div class="au-task"><div><b>Task</b><span>${app.formatElapsed(Math.round(run.elapsed))}</span></div><p>${esc(run.goal)}</p></div>`;
-    on("back", () => app.openView("show", run.automation));
-    const card = app.createAssistantTurnCard("", "", false, false, host.querySelector(".au-chat"));
+  /** The whole run in a panel beside the page, like a subagent beside a chat. */
+  async function openChat(runId, button) {
+    const run = await busy(button, "", () => ask("chat", { id: runId }));
+    if (!run) return;
+    const body = app.openRunPanel(run.role, app.formatElapsed(Math.round(run.elapsed)));
+    body.innerHTML = `<div class="au-chat"></div><div class="au-task"><b>Task</b><p>${esc(run.goal)}</p></div>`;
+    const card = app.createAssistantTurnCard("", "", false, false, body.querySelector(".au-chat"));
     card.el.querySelector(".turn-head").remove();
     run.events.forEach((ev, i) => {
       if (ev.type === "text") return card.appendToken(`${ev.content}\n\n`);
@@ -600,6 +768,63 @@ export function start(app) {
       card.finishTool({ ...step, ok: ev.ok, preview: text, result: ev.result || {} });
     });
     card.setDone();
+    body.scrollTop = 0;
+  }
+
+  /* ------------------------------------------------------------ settings */
+
+  /** The Automations part of the Settings window. */
+  async function showSettings(box) {
+    let data;
+    try {
+      data = await ask("part");
+    } catch (err) {
+      box.innerHTML = `<div class="mx-empty">${esc(err.message)}</div>`;
+      return;
+    }
+    const row = (title, help, control) => `<div class="ag-card-row"><div><div class="ag-row-title">${title}</div><div class="ag-row-desc">${esc(help)}</div></div>${control}</div>`;
+    const button = (key, text, look = "") => `<button type="button" class="ed-action-btn ${look}" data-au="${key}">${text}</button>`;
+    box.innerHTML = `<div class="au-settings">
+      <div class="ag-card-group">
+        ${row("Installed", "Open them in the menu on the left.", button("update", "Check for updates"))}
+        ${data.background.supported ? row("Start when CMDAI CODE is closed", "Windows looks once a minute whether something should start. The computer must be on.", `<input type="checkbox" class="toggle-check" aria-label="Start when CMDAI CODE is closed"${data.background.on ? " checked" : ""} />`) : ""}
+        ${row("GitHub account", data.repo ? `Connected. Automations on GitHub use ${data.repo}.` : "Only for automations that should run when this computer is off. Everyone connects their own account.", data.repo ? button("disconnect", "Disconnect") : button("connect", "Connect"))}
+        ${row("Remove", "Takes the automations out of CMDAI CODE. You choose whether to keep the ones you made.", button("remove", "Remove", "danger-soft"))}
+      </div></div>`;
+    const again = () => showSettings(box);
+    const call = async (path, body) => {
+      const r = await fetch(`/api/automations/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+      const answer = await r?.json().catch(() => null);
+      if (!r?.ok) throw new Error(typeof answer?.detail === "string" ? answer.detail : "Something went wrong. Try again.");
+      return answer;
+    };
+    const check = box.querySelector(".toggle-check");
+    check?.addEventListener("change", async () => {
+      const done = await busy(check, "", () => ask("background", { on: check.checked }));
+      check.checked = done ? done.on : !check.checked;
+    });
+    on("connect", async (b) => {
+      await busy(b, "", connectGithub);
+      again();
+    }, box);
+    on("disconnect", async (b) => {
+      if (await busy(b, "", () => ask("disconnect"))) toast("GitHub is disconnected.", "ok");
+      again();
+    }, box);
+    on("update", async (b) => {
+      const found = await busy(b, "Checking...", () => call("update", {}));
+      if (!found) return;
+      if (!found.rev) return toast("You have the newest version.", "ok");
+      const yes = await dialog("Install the new version?", "<p>There is a newer version of the automations. The ones you made stay as they are.</p>", [{ key: "", label: "Not now" }, { key: "yes", label: "Install", look: "primary" }]);
+      if (yes && (await busy(b, "Installing...", () => call("update", { rev: found.rev })))) toast("Updated. Reload this page to see the new version.", "ok");
+    }, box);
+    on("remove", async (b) => {
+      const how = await dialog("Remove automations?", "<p>This removes them and their start in the background. If you keep the ones you made, they come back when you install automations again. Those on GitHub then keep running there.</p>",
+        [{ key: "", label: "Cancel" }, { key: "all", label: "Remove and delete mine", look: "danger-soft" }, { key: "keep", label: "Remove, keep mine", look: "primary" }]);
+      if (!how || !(await busy(b, "Removing...", () => call("remove", { everything: how === "all" })))) return;
+      toast("Automations were removed.", "ok");
+      app.removed();
+    }, box);
   }
 
   /* ----------------------------------------------- what happened meanwhile */
@@ -613,18 +838,22 @@ export function start(app) {
         <div class="assistant-md">${formatMd([r.report || r.outcome, r.changes.length ? `**What changed**\n${r.changes.map((c) => `- ${c}`).join("\n")}` : ""].filter(Boolean).join("\n\n"))}</div>
         <p class="mx-sub">${esc(r.outcome)}.</p><button type="button" class="ed-action-btn" data-run="${esc(r.id)}">Open chat</button></details>`).join(""),
       [{ key: "", label: "Close" }, { key: "all", label: "Open automations", look: "primary" }],
-      (overlay, close) => overlay.querySelectorAll("[data-run]").forEach((b) => b.addEventListener("click", () => close(`run:${b.dataset.run}`))));
+      (overlay, close) => overlay.querySelectorAll("[data-run]").forEach((b) => b.addEventListener("click", () => close(b.dataset.run))));
     if (key === "all") app.openView();
-    else if (key) app.openView("chat", key.slice(4));
+    else if (key) {
+      await app.openView("show", runs.find((r) => r.id === key).automation);
+      openChat(key);
+    }
   }
 
   // Esc goes back, like in the terminal. Forms stay open, so nothing typed is lost by accident.
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || e.defaultPrevented || !host.offsetParent || host.querySelector("form")) return;
+    if (e.key !== "Escape" || e.defaultPrevented) return;
     if (document.querySelector(".modal-overlay:not(.hidden):not([style*='display:none']):not([style*='display: none']), .sel-menu")) return;
+    if (app.closeRunPanel() || !host.offsetParent || host.querySelector("form")) return;
     host.querySelector("[data-au=back]")?.click();
   });
 
   return (name, id = "") =>
-    ({ list: showList, new: () => showForm(""), edit: () => showForm(id), show: () => showOne(id), changes: () => showChanges(id), chat: () => showChat(id), news: showNews })[name]();
+    ({ list: showList, new: () => showForm(""), edit: () => showForm(id), show: () => showOne(id), changes: () => showChanges(id), settings: () => showSettings(id), news: showNews })[name]();
 }
