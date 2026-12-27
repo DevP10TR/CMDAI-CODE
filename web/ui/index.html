@@ -9,7 +9,7 @@
   <meta name="theme-color" id="meta-theme-color" content="#f4f5f7" />
   <title>CMDAI CODE</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2318181b'/%3E%3Cg transform='translate(4.6 4.6) scale(.95)' fill='none' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20.6 7L12 2L3.4 7V17L12 22L20.6 17' stroke='%23fff'/%3E%3Cpath d='M16 10L12 7.7L8.2 9.9V14.1L12 16.3L16 14' stroke='%233b82f6'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261226l" />
+  <link rel="stylesheet" href="/styles.css?v=20261227b" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" crossorigin="anonymous" />
   <script defer src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js" crossorigin="anonymous"></script>
@@ -50,6 +50,10 @@
           <button id="btn-nav-projects" class="sb-nav-item" title="Projects">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h3l2 2h5a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2"/><path d="M17 16v2a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2h2"/></svg>
             <span>Projects</span>
+          </button>
+          <button id="btn-nav-automations" class="sb-nav-item" title="Automations">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 7v5l3 3"/></svg>
+            <span>Automations</span>
           </button>
         </div>
 
@@ -448,6 +452,10 @@
           <!-- FULL-STAGE VIEW: MODELS (picker, providers, orchestrator, local engine, downloads, voice) -->
           <section id="view-projects" class="view-pane">
             <div class="mx-scroll"><div id="projects-page" class="mx-page projects-page"></div></div>
+          </section>
+
+          <section id="view-automations" class="view-pane">
+            <div class="mx-scroll"><div id="automations-page" class="mx-page"></div></div>
           </section>
 
           <section id="view-models" class="view-pane">
@@ -886,7 +894,24 @@
                 </button>
               </div>
             </div>
-            <div id="subagent-pane-body" class="subapp-body subapp-pad" style="display:flex;flex-direction:column;gap:14px;overflow-y:auto;"></div>
+            <div id="subagent-pane-body" class="subapp-body subapp-pad run-body"></div>
+          </section>
+
+          <!-- SUB-APP 6B: WHAT AN AUTOMATION DID -->
+          <section id="view-run" class="view-pane subapp-pane" data-subapp="run">
+            <div class="subapp-header">
+              <div class="subapp-header-left">
+                <h3 id="run-pane-title" class="subapp-title">Chat</h3>
+                <span id="run-pane-elapsed" class="cap-tag"></span>
+              </div>
+              <div class="subapp-header-actions">
+                <button class="sb-icon-tiny btn-subapp-maximize" type="button" title="Full window"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8v-2a2 2 0 0 1 2 -2h2"/><path d="M4 16v2a2 2 0 0 0 2 2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M16 20h2a2 2 0 0 0 2 -2v-2"/></svg><span>Full Window</span></button>
+                <button class="sb-icon-tiny btn-subapp-close" type="button" title="Close chat">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
+                </button>
+              </div>
+            </div>
+            <div id="run-pane-body" class="subapp-body subapp-pad run-body"></div>
           </section>
 
           <!-- SUB-APP 6C: HEADLESS BROWSER CONTROL & LIVE PREVIEW -->
@@ -1048,15 +1073,19 @@
       <aside id="settings-modal-sidebar" class="ag-modal-sidebar">
         <div class="ag-sb-group-head">Settings</div>
         <div class="ag-sb-nav">
-          <button class="ag-sb-item settings-tab active" data-stab="agent"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z"/><path d="M9 16h6"/><path d="M9 11v.01"/><path d="M15 11v.01"/><path d="M12 5v-3"/></svg><span>Agent &amp; Generation</span></button>
-          <button class="ag-sb-item settings-tab" data-stab="permissions"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"/><path d="M9 12l2 2l4 -4"/></svg><span>Tool Permissions</span></button>
-          <button class="ag-sb-item settings-tab" data-stab="appearance"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 0 1 0 -18c4.97 0 9 3.58 9 8c0 1.06 -.47 2.08 -1.32 2.83c-.84 .75 -1.99 1.17 -3.18 1.17h-2.5a2 2 0 0 0 -1 3.75a1.3 1.3 0 0 1 -1 2.25"/><path d="M8.5 10.5v.01"/><path d="M12.5 7.5v.01"/><path d="M16.5 10.5v.01"/></svg><span>Appearance &amp; UI</span></button>
+          <button class="ag-sb-item settings-tab active" data-stab="appearance"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 0 1 0 -18c4.97 0 9 3.58 9 8c0 1.06 -.47 2.08 -1.32 2.83c-.84 .75 -1.99 1.17 -3.18 1.17h-2.5a2 2 0 0 0 -1 3.75a1.3 1.3 0 0 1 -1 2.25"/><path d="M8.5 10.5v.01"/><path d="M12.5 7.5v.01"/><path d="M16.5 10.5v.01"/></svg><span>Appearance</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="steps"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="M5 6v.01"/><path d="M5 12v.01"/><path d="M5 18v.01"/></svg><span>Agent Steps</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="session"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 9h8"/><path d="M8 13h6"/><path d="M18 4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5l-5 3v-3h-2a3 3 0 0 1 -3 -3v-8a3 3 0 0 1 3 -3h12z"/></svg><span>Session &amp; Chat</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="permissions"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3"/><path d="M9 12l2 2l4 -4"/></svg><span>Permissions</span></button>
           <button class="ag-sb-item settings-tab" data-stab="editor"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8l-4 4l4 4"/><path d="M17 8l4 4l-4 4"/><path d="M14 4l-4 16"/></svg><span>Editor &amp; Terminal</span></button>
           <button class="ag-sb-item settings-tab" data-stab="tools"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/></svg><span>Instructions &amp; Tools</span></button>
           <button class="ag-sb-item settings-tab" data-stab="mcp"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12l5 5l-1.5 1.5a3.54 3.54 0 1 1 -5 -5l1.5 -1.5z"/><path d="M17 12l-5 -5l1.5 -1.5a3.54 3.54 0 1 1 5 5l-1.5 1.5z"/><path d="M3 21l2.5 -2.5"/><path d="M18.5 5.5l2.5 -2.5"/><path d="M10 11l-2 2"/><path d="M13 14l-2 2"/></svg><span>MCP Servers</span></button>
           <button class="ag-sb-item settings-tab" data-stab="oauth"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0"/><path d="M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2"/></svg><span>OAuth Accounts</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="automations"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 7v5l3 3"/></svg><span>Automations</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="shortcuts"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z"/><path d="M6 10v.01"/><path d="M10 10v.01"/><path d="M14 10v.01"/><path d="M18 10v.01"/><path d="M8 14h8"/></svg><span>Keybinds</span></button>
           <button class="ag-sb-item settings-tab" data-stab="usage"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20v-7"/><path d="M10 20v-15"/><path d="M16 20v-10"/><path d="M3 20h18"/></svg><span>Usage &amp; Stats</span></button>
-          <button class="ag-sb-item settings-tab" data-stab="shortcuts"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z"/><path d="M6 10v.01"/><path d="M10 10v.01"/><path d="M14 10v.01"/><path d="M18 10v.01"/><path d="M8 14h8"/></svg><span>Shortcuts</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="system"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5m0 1a1 1 0 0 1 1 -1h12a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-12a1 1 0 0 1 -1 -1z"/><path d="M9 9h6v6h-6z"/><path d="M3 10h2"/><path d="M3 14h2"/><path d="M10 3v2"/><path d="M14 3v2"/><path d="M21 10h-2"/><path d="M21 14h-2"/><path d="M14 21v-2"/><path d="M10 21v-2"/></svg><span>System</span></button>
+          <button class="ag-sb-item settings-tab" data-stab="updates"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4"/><path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"/></svg><span>Updates</span></button>
         </div>
       </aside>
       <div id="settings-mobile-backdrop" class="settings-mobile-backdrop" aria-hidden="true"></div>
@@ -1073,159 +1102,72 @@
         </button>
 
         <div class="ag-main-scroll">
-          <!-- Tab 1: Agent & Generation -->
-          <div id="stab-agent" class="settings-pane active">
-            <h2 class="ag-pane-title">Agent &amp; Generation</h2>
-            <p class="ag-pane-sub">Configure autonomous CMDAI CODE execution, subagent delegation, and sampling parameters. Mode and Thinking are controlled directly in the composer.</p>
+          <div id="stab-system" class="settings-pane">
+            <h2 class="ag-pane-title">System</h2>
+            <p class="ag-pane-sub">Local models and how keys are kept. The terminal uses the same settings.</p>
 
-            <div class="ag-section-label">Autonomous Agent</div>
-            <div class="ag-card-group">
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Enable Autonomous Agent Loop</div>
-                  <div class="ag-row-desc">Allow multi-step autonomous tool execution (agent.enabled).</div>
-                </div>
-                <input id="set-agent-enabled" type="checkbox" class="toggle-check" checked />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Max Agent Steps</div>
-                  <div class="ag-row-desc">Maximum tool iterations per user turn (agent.max_iterations).</div>
-                </div>
-                <input id="set-max-steps" type="number" min="1" max="100" step="1" class="glass-input compact" value="25" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Subagent Provider Override</div>
-                  <div class="ag-row-desc">Optional provider ID for subagents (leave blank to inherit active provider).</div>
-                </div>
-                <input id="set-subagent-provider" type="text" class="glass-input" style="width:220px;" placeholder="Inherit active provider" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Subagent Model Override</div>
-                  <div class="ag-row-desc">Optional model ID for spawned subagents (leave blank to inherit active model).</div>
-                </div>
-                <input id="set-subagent-model" type="text" class="glass-input" style="width:220px;" placeholder="Inherit active model" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Auto AST Repo Map Context</div>
-                  <div class="ag-row-desc">Attach structural /map outline to agent turns automatically.</div>
-                </div>
-                <input id="set-auto-repomap" type="checkbox" class="toggle-check" checked />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Browser Control (Headless)</div>
-                  <div class="ag-row-desc">Let the agent open, click, and inspect web apps in an isolated background browser without touching your mouse.</div>
-                </div>
-                <input id="set-browser-enabled" type="checkbox" class="toggle-check" />
-              </div>
-            </div>
-
-            <div class="ag-section-label">Sampling Parameters</div>
-            <div class="ag-card-group">
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Temperature</div>
-                  <div class="ag-row-desc">Lower values keep code edits deterministic (0.20–0.30 recommended).</div>
-                </div>
-                <input id="set-temperature" type="number" min="0" max="2" step="0.05" class="glass-input compact" value="0.2" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Top-P Sampling</div>
-                  <div class="ag-row-desc">Nucleus probability threshold for candidate tokens (config.generation.top_p).</div>
-                </div>
-                <input id="set-top-p" type="number" min="0.1" max="1" step="0.05" class="glass-input compact" value="0.95" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Repetition Penalty</div>
-                  <div class="ag-row-desc">Discourages repeating tokens in local GGUF / llama.cpp generations.</div>
-                </div>
-                <input id="set-rep-penalty" type="number" min="1" max="2" step="0.05" class="glass-input compact" value="1.1" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Max Output Tokens</div>
-                  <div class="ag-row-desc">Response token cap per model step (0 = provider automatic default).</div>
-                </div>
-                <input id="set-max-tokens" type="number" min="0" max="200000" step="256" class="glass-input compact" value="0" />
-              </div>
-            </div>
-
-            <div class="ag-section-label" id="settings-updates-section">Updates &amp; Releases</div>
-            <div class="ag-card-group">
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Check Updates on Startup</div>
-                  <div class="ag-row-desc">Notify when a newer release tag is available (updates.check_on_start).</div>
-                </div>
-                <input id="set-check-start" type="checkbox" class="toggle-check" checked />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Automatic Background Updates</div>
-                  <div class="ag-row-desc">Automatically pull repository updates in background (updates.auto_update).</div>
-                </div>
-                <input id="set-auto-update" type="checkbox" class="toggle-check" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Update Check Interval (hours)</div>
-                  <div class="ag-row-desc">Minimum hours between release checks (updates.interval_hours).</div>
-                </div>
-                <input id="set-update-interval" type="number" min="1" max="720" step="1" class="glass-input compact" value="24" />
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Release Notes &amp; In-App Updater</div>
-                  <div class="ag-row-desc">Inspect changelog or pull the latest CMDAI CODE commits directly.</div>
-                </div>
-                <div style="display:flex;gap:8px;align-items:center;">
-                  <button id="btn-open-releases" type="button" class="ed-action-btn compact">Changelog</button>
-                  <button id="btn-open-updater" type="button" class="ed-action-btn compact primary">Update Now</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="ag-section-label">Local Runtime, Voice &amp; Security (CLI Parity)</div>
+            <div class="ag-section-label">GGUF &amp; Models</div>
             <div class="ag-card-group">
               <div class="ag-card-row">
                 <div>
                   <div class="ag-row-title">Flash Attention</div>
-                  <div class="ag-row-desc">Reduces VRAM usage for local GGUF context windows.</div>
+                  <div class="ag-row-desc">Uses less graphics memory with local GGUF models.</div>
                 </div>
-                <input id="set-cli-flash-attn" type="checkbox" class="toggle-check" checked />
+                <input id="set-cli-flash-attn" type="checkbox" class="toggle-check" />
               </div>
               <div class="ag-card-row">
                 <div>
-                  <div class="ag-row-title">KV Cache Quantization</div>
-                  <div class="ag-row-desc">Auto-scales KV precision based on VRAM and context size.</div>
+                  <div class="ag-row-title">KV Cache Type</div>
+                  <div class="ag-row-desc">How precisely a local model keeps its context. Lower takes less memory.</div>
                 </div>
-                <select id="set-cli-kv-cache" class="glass-select">
-                  <option value="auto">auto</option>
-                  <option value="f16">f16</option>
-                  <option value="q8_0">q8_0</option>
-                  <option value="q4_0">q4_0</option>
-                </select>
+                <select id="set-cli-kv-cache" class="glass-select"><option value="auto">auto</option><option value="f16">f16</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option></select>
               </div>
+            </div>
+
+            <div class="ag-section-label">Security</div>
+            <div class="ag-card-group">
               <div class="ag-card-row">
                 <div>
-                  <div class="ag-row-title">Windows API Keyring</div>
-                  <div class="ag-row-desc">Store API keys in Windows Credential Manager instead of config.json.</div>
+                  <div class="ag-row-title">API Keyring</div>
+                  <div class="ag-row-desc">Keep API keys in the password store of the system instead of config.json.</div>
                 </div>
                 <input id="set-cli-keyring" type="checkbox" class="toggle-check" />
               </div>
             </div>
           </div>
 
-          <!-- Tab 2: Tool Permissions -->
+          <div id="stab-updates" class="settings-pane">
+            <h2 class="ag-pane-title">Updates</h2>
+            <p class="ag-pane-sub">New versions of CMDAI CODE.</p>
+
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Update Reminder</div>
+                  <div class="ag-row-desc">When a new version is out: on = the list of changes opens when the terminal app starts, off = only a short note. Nothing installs until you confirm.</div>
+                </div>
+                <input id="set-auto-update" type="checkbox" class="toggle-check" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Changelog</div>
+                  <div class="ag-row-desc">What changed in each version.</div>
+                </div>
+                <button id="btn-open-releases" type="button" class="ed-action-btn compact">Open</button>
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Check for Updates</div>
+                  <div class="ag-row-desc">Shows the latest changes and asks before installing.</div>
+                </div>
+                <button id="btn-open-updater" type="button" class="ed-action-btn compact">Check now</button>
+              </div>
+            </div>
+          </div>
+
           <div id="stab-permissions" class="settings-pane">
-            <h2 class="ag-pane-title">Tool Permissions</h2>
-            <p class="ag-pane-sub">Execution policies depend on your active Agent Mode (auto, code, plan) plus tool rules in config.json.</p>
+            <h2 class="ag-pane-title">Permissions</h2>
+            <p class="ag-pane-sub">What the agent may do by itself and when it asks you first.</p>
 
             <div class="ag-section-label">Active Mode Policy</div>
             <div class="ag-card-group">
@@ -1292,31 +1234,17 @@
                   <button type="button" class="seg-btn" data-seg-val="deny">deny</button>
                 </div>
               </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Auto-Approve Read-Only Tools</div>
-                  <div class="ag-row-desc">Never prompt for safe read, list, and search tool calls.</div>
-                </div>
-                <input id="set-auto-approve-readonly" type="checkbox" class="toggle-check" checked />
-              </div>
             </div>
 
             <div class="ag-section-label">Registered Agent Tools (/tools)</div>
             <div id="set-tools-catalog-list" class="parity-tools-list"></div>
           </div>
 
-          <!-- Tab 3: Appearance & UI -->
-          <div id="stab-appearance" class="settings-pane">
-            <h2 class="ag-pane-title">Appearance &amp; UI</h2>
-            <p class="ag-pane-sub">Choose your CMDAI CODE Desktop surface palette and workspace motion preferences.</p>
+          <div id="stab-appearance" class="settings-pane active">
+            <h2 class="ag-pane-title">Appearance</h2>
+            <p class="ag-pane-sub">The look of the web app.</p>
 
-            <div class="seg-switch appearance-tabs" role="tablist">
-              <button class="seg-btn active" type="button" role="tab" data-appear="theme">Theme</button>
-              <button class="seg-btn" type="button" role="tab" data-appear="steps">Agent steps</button>
-              <button class="seg-btn" type="button" role="tab" data-appear="general">General</button>
-            </div>
-
-            <div data-appear-pane="theme">
+            <div class="ag-section-label">Theme</div>
             <div class="ag-theme-grid">
               <button class="ag-theme-card active" data-theme-choice="light" id="btn-theme-light">
                 <div class="ag-theme-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12a4 4 0 1 0 8 0a4 4 0 0 0 -8 0"/><path d="M12 3v1"/><path d="M12 20v1"/><path d="M3 12h1"/><path d="M20 12h1"/><path d="M5.6 5.6l.7 .7"/><path d="M17.7 17.7l.7 .7"/><path d="M18.4 5.6l-.7 .7"/><path d="M6.3 17.7l-.7 .7"/></svg> Clear Light</div>
@@ -1328,53 +1256,98 @@
               </button>
             </div>
 
-            </div>
-
-            <div data-appear-pane="steps" class="hidden">
-              <div class="ag-row-title">Agent steps</div>
-              <div class="steps-demo" role="radiogroup" aria-label="Agent steps">
-                <button type="button" role="radio" aria-checked="false" class="steps-choice" data-steps-mode="open"><span class="steps-choice-head"><i></i>Open</span><span class="steps-choice-demo" aria-hidden="true"><div class="steps flat"><div class="steps-inner"><div class="demo-step"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg><b>Read</b><code>src/auth.py</code></div><div class="demo-step"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg><b>Read</b><code>src/session.py</code></div><div class="demo-step"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 9l3 3l-3 3"/><path d="M13 15l3 0"/><path d="M3 4h18v16h-18z"/></svg><b>Command</b><code>pytest -q</code></div></div></div></span></button>
-                <button type="button" role="radio" aria-checked="false" class="steps-choice" data-steps-mode="folded"><span class="steps-choice-head"><i></i>Folded</span><span class="steps-choice-demo" aria-hidden="true"><div class="steps folded"><span class="steps-head"><span class="steps-icons"><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg></span><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 9l3 3l-3 3"/><path d="M13 15l3 0"/><path d="M3 4h18v16h-18z"/></svg></span></span><span class="steps-text">Read 2 files, ran 1 command</span><svg class="steps-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></svg></span></div></span></button>
-              </div>
-              <div class="ag-card-group">
-                <div class="ag-card-row">
-                  <div>
-                    <div class="ag-row-title">Fold or open everything</div>
-                    <div class="ag-row-desc">Works anywhere in the chat. Click a single line to open only that one.</div>
-                  </div>
-                  <kbd>Ctrl+O</kbd>
-                </div>
-              </div>
-            </div>
-
-            <div data-appear-pane="general" class="hidden">
+            <div class="ag-section-label">Layout &amp; Motion</div>
             <div class="ag-card-group">
               <div class="ag-card-row">
                 <div>
-                  <div class="ag-row-title">Enable Thinking &amp; Stream Animations</div>
-                  <div class="ag-row-desc">Animate CLI loading glyphs, active session pulses, and turn transitions.</div>
+                  <div class="ag-row-title">Timeline Rail</div>
+                  <div class="ag-row-desc">Dots on the side of the chat. Click one to jump to that message.</div>
                 </div>
-                <input id="set-enable-anim" type="checkbox" class="toggle-check" checked />
+                <input id="set-rail" type="checkbox" class="toggle-check" />
               </div>
               <div class="ag-card-row">
                 <div>
-                  <div class="ag-row-title">Confirm Before Exiting</div>
-                  <div class="ag-row-desc">Ask confirmation before closing an active session (settings.confirm_exit).</div>
+                  <div class="ag-row-title">Animations</div>
+                  <div class="ag-row-desc">Animate the loading and thinking signs while the agent works.</div>
                 </div>
-                <input id="set-confirm-exit" type="checkbox" class="toggle-check" />
+                <input id="set-enable-anim" type="checkbox" class="toggle-check" />
               </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Auto-Copy Selected Text</div>
-                  <div class="ag-row-desc">Automatically copy selected chat text in CLI/Desktop mode (settings.auto_copy_selection).</div>
-                </div>
-                <input id="set-auto-copy" type="checkbox" class="toggle-check" checked />
-              </div>
-            </div>
             </div>
           </div>
 
-          <!-- Tab 4: Editor & Terminal -->
+          <div id="stab-steps" class="settings-pane">
+            <h2 class="ag-pane-title">Agent Steps</h2>
+            <p class="ag-pane-sub">How the steps of the agent look in the chat.</p>
+
+            <div class="ag-section-label">After a Reply</div>
+            <div class="steps-demo" role="radiogroup" aria-label="Agent steps">
+                <button type="button" role="radio" aria-checked="false" class="steps-choice" data-steps-mode="open"><span class="steps-choice-head"><i></i>Open</span><span class="steps-choice-demo" aria-hidden="true"><div class="steps flat"><div class="steps-inner"><div class="demo-step"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg><b>Read</b><code>src/auth.py</code></div><div class="demo-step"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg><b>Read</b><code>src/session.py</code></div><div class="demo-step"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 9l3 3l-3 3"/><path d="M13 15l3 0"/><path d="M3 4h18v16h-18z"/></svg><b>Command</b><code>pytest -q</code></div></div></div></span></button>
+                <button type="button" role="radio" aria-checked="false" class="steps-choice" data-steps-mode="folded"><span class="steps-choice-head"><i></i>Folded</span><span class="steps-choice-demo" aria-hidden="true"><div class="steps folded"><span class="steps-head"><span class="steps-icons"><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/></svg></span><span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 9l3 3l-3 3"/><path d="M13 15l3 0"/><path d="M3 4h18v16h-18z"/></svg></span></span><span class="steps-text">Read 2 files, ran 1 command</span><svg class="steps-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6l6 -6"/></svg></span></div></span></button>
+              </div>
+
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Fold or open everything</div>
+                  <div class="ag-row-desc">Works anywhere in the chat. Click a single line to open only that one.</div>
+                </div>
+                <kbd class="ag-kbd">Ctrl+O</kbd>
+              </div>
+            </div>
+          </div>
+
+          <div id="stab-session" class="settings-pane">
+            <h2 class="ag-pane-title">Session &amp; Chat</h2>
+            <p class="ag-pane-sub">How the agent works and remembers. The terminal uses the same settings.</p>
+
+            <div class="ag-section-label">Subagents &amp; Teams</div>
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Subagent Teams</div>
+                  <div class="ag-row-desc">Let subagents work as a team and write to each other.</div>
+                </div>
+                <input id="set-teams" type="checkbox" class="toggle-check" />
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Subagent Worktrees</div>
+                  <div class="ag-row-desc">Give each subagent its own copy of the project on a separate Git branch.</div>
+                </div>
+                <input id="set-worktree" type="checkbox" class="toggle-check" />
+              </div>
+            </div>
+
+            <div class="ag-section-label">Context</div>
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Auto-Compact Threshold</div>
+                  <div class="ag-row-desc">How full the context gets before the chat is summarized.</div>
+                </div>
+                <select id="set-compact-at" class="glass-select"><option value="70">70%</option><option value="80">80%</option><option value="90">90%</option><option value="95">95%</option><option value="97">97%</option></select>
+              </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Clear Old Tool Results</div>
+                  <div class="ag-row-desc">Send short notes instead of old tool results to save tokens. The saved chat keeps everything.</div>
+                </div>
+                <input id="set-trim-history" type="checkbox" class="toggle-check" />
+              </div>
+            </div>
+
+            <div class="ag-section-label">Tools</div>
+            <div class="ag-card-group">
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Browser Control</div>
+                  <div class="ag-row-desc">Let the agent open and check pages in its own background browser. Your mouse stays free.</div>
+                </div>
+                <input id="set-browser-enabled" type="checkbox" class="toggle-check" />
+              </div>
+            </div>
+          </div>
+
           <div id="stab-editor" class="settings-pane">
             <h2 class="ag-pane-title">Editor &amp; Terminal</h2>
             <p class="ag-pane-sub">Customize the standalone Code Editor sub-app and integrated workspace shell.</p>
@@ -1398,13 +1371,6 @@
                   <option value="4" selected>4 spaces</option>
                   <option value="8">8 spaces</option>
                 </select>
-              </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">Format on Save</div>
-                  <div class="ag-row-desc">Run Ruff or built-in formatter when saving files.</div>
-                </div>
-                <input id="set-format-onsave" type="checkbox" class="toggle-check" checked />
               </div>
             </div>
 
@@ -1500,7 +1466,6 @@
             </div>
           </div>
 
-          <!-- Tab 5: MCP Servers -->
           <div id="stab-mcp" class="settings-pane">
             <h2 class="ag-pane-title">MCP Servers</h2>
             <p class="ag-pane-sub">Register and manage Model Context Protocol servers saved in mcp_config.json.</p>
@@ -1540,7 +1505,6 @@
             <div id="set-orbit-mcp-list" class="cp-list"></div>
           </div>
 
-          <!-- Tab 6: Shortcuts -->
           <!-- Tab: OAuth Accounts -->
           <div id="stab-oauth" class="settings-pane">
             <h2 class="ag-pane-title">OAuth accounts</h2>
@@ -1550,6 +1514,13 @@
             <div id="oauth-accounts" class="ag-card-group"></div>
             <div class="ag-section-label">Connect</div>
             <div id="oauth-providers" class="ag-card-group"></div>
+          </div>
+
+          <!-- Tab: Automations, filled by loadAutomationsSettings -->
+          <div id="stab-automations" class="settings-pane">
+            <h2 class="ag-pane-title">Automations</h2>
+            <p class="ag-pane-sub">Tasks the agent does for you on schedule.</p>
+            <div id="automations-settings"></div>
           </div>
 
           <!-- Tab: Usage & Stats (CLI /usage blue theme parity) -->
@@ -1569,7 +1540,7 @@
           </div>
 
           <div id="stab-shortcuts" class="settings-pane">
-            <h2 class="ag-pane-title">Shortcuts</h2>
+            <h2 class="ag-pane-title">Keybinds</h2>
             <p class="ag-pane-sub">Complete keyboard shortcuts for CMDAI CODE Desktop.</p>
 
             <div class="ag-section-label">Composer &amp; Agent</div>
@@ -1600,7 +1571,6 @@
           <span id="settings-save-status" class="settings-status-msg"></span>
           <div style="display:flex;gap:8px;">
             <button id="btn-settings-cancel" class="ed-action-btn">Close</button>
-            <button id="btn-settings-save" class="ed-action-btn primary">Save Settings</button>
           </div>
         </div>
       </div>
@@ -1651,6 +1621,7 @@
       <div id="np-dirs" class="np-dirs"></div>
       <div class="np-foot">
         <span id="np-result"></span>
+        <button id="btn-np-explorer" class="ed-action-btn" type="button" title="Choose the folder in the Windows window">Open File Explorer</button>
         <button id="btn-np-go" class="ed-action-btn primary" type="button">Open folder</button>
       </div>
     </div>
@@ -1866,7 +1837,7 @@
       <div class="rules-modal-head">
         <div>
           <h2 class="ag-pane-title" style="margin:0;">Update CMDAI CODE (/update)</h2>
-          <p class="ag-pane-sub" style="margin:4px 0 0;">Pull latest commits from GitHub and sync dependencies safely without overwriting config.json.</p>
+          <p class="ag-pane-sub" style="margin:4px 0 0;">See what is new on GitHub, then decide. Nothing is installed until you confirm.</p>
         </div>
         <button id="btn-close-update-modal" type="button" class="sb-icon-tiny" title="Close">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
@@ -1875,7 +1846,7 @@
       <div class="parity-modal-body">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
           <span id="update-summary-text" class="rules-path-label">Ready to check &amp; update</span>
-          <button id="btn-run-update-now" type="button" class="ed-action-btn primary small">Run Update</button>
+          <button id="btn-run-update-now" type="button" class="ed-action-btn primary small">Check for updates</button>
         </div>
         <div id="update-steps-list" class="parity-list-stack"></div>
       </div>
@@ -1918,7 +1889,7 @@
 
   <script type="module" src="/editor.js?v=20261226l"></script>
   <script type="module" src="/map.js?v=20261122x"></script>
-  <script type="module" src="/app.js?v=20261226l"></script>
+  <script type="module" src="/app.js?v=20261227b"></script>
   <!-- Centered /loop Timer Modal (top-level so it opens outside Settings) -->
   <div id="loop-modal" class="modal-overlay" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.62);align-items:center;justify-content:center;">
     <div class="ag-card-group" style="width:400px;max-width:92vw;padding:18px;background:var(--bg-elevated,#161b22);border:1px solid rgba(255,255,255,0.12);border-radius:12px;">

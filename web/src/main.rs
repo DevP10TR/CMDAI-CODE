@@ -553,6 +553,8 @@ struct PinGuard {
 struct Config {
     host: String,
     port: u16,
+    /// Only answer when the address in the browser is this computer.
+    local: bool,
     backend: String,
     token: String,
     pin: String,
@@ -573,13 +575,42 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Host name without the port: `[::1]:80` -> `[::1]`, `localhost:80` -> `localhost`.
+fn host_name(host: &str) -> String {
+    let name = if host.starts_with('[') {
+        host.split_inclusive(']').next().unwrap_or(host)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    name.to_ascii_lowercase()
+}
+
+/// Why a request must be refused no matter what cookies it carries.
+fn foreign_request(headers: &HashMap<String, String>, local: bool) -> Option<&'static str> {
+    let host = headers.get("host").map(String::as_str).unwrap_or("");
+    // A foreign name pointed at 127.0.0.1 (DNS rebinding) shows up here.
+    if local && !matches!(host_name(host).as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return Some("Host not allowed");
+    }
+    // Browsers name the page that sent the request.
+    if let Some(origin) = headers.get("origin") {
+        let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
+        if origin_host.is_empty() || !origin_host.eq_ignore_ascii_case(host) {
+            return Some("Origin not allowed");
+        }
+    }
+    None
+}
+
 fn parse_args() -> Config {
     let mut cfg = Config {
         host: "127.0.0.1".to_string(),
         port: 8787,
+        local: false,
         backend: "127.0.0.1:7860".to_string(),
-        token: String::new(),
-        pin: String::new(),
+        // The environment, unlike arguments, is not visible in process lists.
+        token: env::var("CMDAI_WEB_TOKEN").unwrap_or_default(),
+        pin: env::var("CMDAI_WEB_PIN").unwrap_or_default(),
         spectate_token: String::new(),
         pin_guard: Mutex::new(PinGuard {
             failures: 0,
@@ -592,6 +623,7 @@ fn parse_args() -> Config {
         match args[i].as_str() {
             "--host" if i + 1 < args.len() => { cfg.host = args[i + 1].clone(); i += 2; }
             "--port" if i + 1 < args.len() => { if let Ok(p) = args[i + 1].parse::<u16>() { cfg.port = p; } i += 2; }
+            "--local" => { cfg.local = true; i += 1; }
             "--backend" if i + 1 < args.len() => { cfg.backend = args[i + 1].clone(); i += 2; }
             "--token" if i + 1 < args.len() => { cfg.token = args[i + 1].clone(); i += 2; }
             "--pin" if i + 1 < args.len() => { cfg.pin = args[i + 1].clone(); i += 2; }
@@ -821,6 +853,11 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
     // Clear read timeout after request headers/body are received so long SSE streams never drop
     let _ = stream.set_read_timeout(None);
 
+    if let Some(reason) = foreign_request(&headers, cfg.local) {
+        send_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", &[], reason.as_bytes());
+        return;
+    }
+
     let cookies = parse_cookies(&headers);
     let spectate_mode = !cfg.spectate_token.is_empty();
     let remote_mode = !spectate_mode && !cfg.token.is_empty();
@@ -893,18 +930,12 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
     if remote_mode {
         let expected_route = format!("/r/{}", cfg.token);
         if method == "GET" && clean_path == expected_route {
+            // Redirect, so the token does not stay in the address bar.
             let cookie = format!("cmdai_tok={}; Path=/; HttpOnly; SameSite=Lax", cfg.token);
-            let pin_ok = !pin_required || cookies.get("cmdai_pin").map(|v| constant_time_eq(v, &cfg.pin)).unwrap_or(false);
-            let html = if pin_ok { INDEX_HTML } else { PIN_GATE_HTML };
-            send_response(&mut stream, "200 OK", "text/html; charset=utf-8", &[("Set-Cookie", &cookie)], html.as_bytes());
+            send_response(&mut stream, "303 See Other", "text/plain; charset=utf-8",
+                &[("Set-Cookie", &cookie), ("Location", "/"), ("Referrer-Policy", "no-referrer")], b"");
             return;
         }
-    }
-
-    // Local preview route for PIN Gate UI (only when not in remote/spectate mode)
-    if !remote_mode && !spectate_mode && method == "GET" && full_path.contains("pin_preview=1") {
-        send_response(&mut stream, "200 OK", "text/html; charset=utf-8", &[], PIN_GATE_HTML.as_bytes());
-        return;
     }
 
     // Static assets (always served)
@@ -969,14 +1000,19 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
     // Auth check for remote mode
     if remote_mode {
-        let tok_ok = cookies.get("cmdai_tok").map(|v| v == &cfg.token).unwrap_or(false)
-            || headers.get("x-cmdai-token").map(|v| v == &cfg.token).unwrap_or(false);
+        let tok_ok = cookies.get("cmdai_tok").map(|v| constant_time_eq(v, &cfg.token)).unwrap_or(false)
+            || headers.get("x-cmdai-token").map(|v| constant_time_eq(v, &cfg.token)).unwrap_or(false);
         if !tok_ok {
-            send_response(&mut stream, "401 Unauthorized", "text/plain; charset=utf-8", &[], b"Unauthorized - scan the CMDAI CODE QR code to connect.");
+            let hint: &[u8] = if cfg.local {
+                b"Unauthorized - open the full link that `cmdai code --web` printed in the terminal."
+            } else {
+                b"Unauthorized - scan the CMDAI CODE QR code to connect."
+            };
+            send_response(&mut stream, "401 Unauthorized", "text/plain; charset=utf-8", &[], hint);
             return;
         }
         if pin_required {
-            let pin_ok = cookies.get("cmdai_pin").map(|v| v == &cfg.pin).unwrap_or(false);
+            let pin_ok = cookies.get("cmdai_pin").map(|v| constant_time_eq(v, &cfg.pin)).unwrap_or(false);
             if !pin_ok {
                 if clean_path == "/" {
                     send_response(&mut stream, "200 OK", "text/html; charset=utf-8", &[], PIN_GATE_HTML.as_bytes());
@@ -1005,6 +1041,11 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<Config>) {
 
 fn main() {
     let cfg = Arc::new(parse_args());
+    // Without a token anyone who can reach the port could edit files and run commands.
+    if cfg.token.is_empty() && cfg.spectate_token.is_empty() {
+        eprintln!("[cmdai-web] No access token. Start the web UI with: cmdai code --web");
+        std::process::exit(2);
+    }
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("[cmdai-web] Failed to bind {}: {}", addr, e);

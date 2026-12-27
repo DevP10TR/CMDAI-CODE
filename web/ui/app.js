@@ -140,6 +140,8 @@ const state = {
 isGenerating: false,
   activeAbortController: null,
   turnChanges: [],
+  dockChoice: null,
+  dockTodos: [],
   turnChangesTurnId: "",
   secondaryView: null,
   openSubapps: [],
@@ -749,7 +751,8 @@ function startNewConversation(forceNewTab = true) {
   if (tlDots) tlDots.innerHTML = "";
   document.getElementById("timeline-rail")?.classList.remove("has-items");
   if (typeof hideTimelineTooltip === "function") hideTimelineTooltip();
-if (typeof renderComposerTodoBar === "function") renderComposerTodoBar([]);
+state.dockChoice = null;
+  if (typeof renderComposerTodoBar === "function") renderComposerTodoBar([]);
   state.turnChanges = [];
   if (typeof hideComposerChangesBar === "function") hideComposerChangesBar();
   scheduleContextRefresh();
@@ -2086,7 +2089,7 @@ const mobileUI = {
       if (!this.isMobile || !this.drawerOpen) return;
       if (
         e.target.closest(
-          ".sb-session-item, .sb-new-conv-btn, #btn-nav-models, #btn-nav-projects, #btn-sidebar-settings, #btn-toggle-sidebar"
+          ".sb-session-item, .sb-new-conv-btn, #btn-nav-models, #btn-nav-projects, #btn-nav-automations, #btn-sidebar-settings, #btn-toggle-sidebar"
         )
       ) {
         this.closeDrawer();
@@ -2181,6 +2184,7 @@ const SUBAPP_VIEW_MAP = {
   tasks: { id: "view-tasks", label: "Tasks" },
   subagent: { id: "view-subagent", label: "Subagent" },
   browser: { id: "view-browser", label: "Browser" },
+  run: { id: "view-run", label: "Chat" },
   side: { id: "view-side", label: "Side chat" },
 };
 
@@ -2217,7 +2221,7 @@ function renderOpenSubappTabs() {
 }
 
 async function openSecondaryPanel(kind) {
-  closeModelsView();
+  if (kind !== "run") closeModelsView(); // this one opens beside the Automations page
   const stage = document.getElementById("main-stage");
   document.getElementById("overview-popover")?.classList.add("hidden");
   document.getElementById("btn-overview-menu")?.classList.remove("open");
@@ -2254,7 +2258,7 @@ async function openSecondaryPanel(kind) {
   } else if (normKind === "side") {
     if (!sideChat.abort) renderSideMessages();
     document.getElementById("side-input")?.focus();
-  } else {
+  } else if (normKind !== "run") {
     editor.renderList();
     refreshTree();
   }
@@ -2528,6 +2532,7 @@ function formatCliToolTitle(name = "") {
   const n = String(name || "").toLowerCase();
   if (n === "multi_edit") return "Multi Edit";
   if (n === "code_search") return "Code Search";
+  if (n === "ls") return "List";
   if (n === "git_status") return "Git Status";
   if (n === "git_diff") return "Git Diff";
   if (n === "bugs") return "Bugs Search";
@@ -2806,7 +2811,7 @@ function updateStepRun(run) {
 }
 
 function toggleAllSteps() {
-  const runs = Array.from(document.querySelectorAll("#chat-messages .steps"), (el) => el._run);
+  const runs = Array.from(document.querySelectorAll("#chat-messages .steps, .run-chat .steps"), (el) => el._run);
   if (!runs.length) return;
   state.stepsFolded = runs.some((r) => !r.el.classList.contains("folded"));
   runs.forEach((r) => {
@@ -2944,13 +2949,9 @@ function bindSessionPanel() {
     localStorage.setItem("cmdai_session_rail", localStorage.getItem("cmdai_session_rail") === "0" ? "1" : "0");
     syncBtn();
     syncSessionRail();
+    document.getElementById("set-rail").checked = localStorage.getItem("cmdai_session_rail") !== "0";
   });
-  document.querySelectorAll("[data-appear]").forEach((tab) =>
-    tab.addEventListener("click", () => {
-      document.querySelectorAll("[data-appear]").forEach((t) => t.classList.toggle("active", t === tab));
-      document.querySelectorAll("[data-appear-pane]").forEach((p) => p.classList.toggle("hidden", p.dataset.appearPane !== tab.dataset.appear));
-    })
-  );
+  document.getElementById("set-rail").addEventListener("change", () => railBtn.click());
   const stepModes = document.querySelectorAll("[data-steps-mode]");
   const showStepMode = () => {
     const mode = stepsView();
@@ -2962,7 +2963,7 @@ function bindSessionPanel() {
       localStorage.setItem("cmdai_steps_view", b.dataset.stepsMode);
       state.stepsFolded = null;
       showStepMode();
-      document.querySelectorAll("#chat-messages .steps").forEach((el) => {
+      document.querySelectorAll("#chat-messages .steps, .run-chat .steps").forEach((el) => {
         el._run.user = null;
         applyStepFold(el._run);
       });
@@ -2989,8 +2990,9 @@ function stickToBottom(force = false) {
   if (following) cs.scrollTop = cs.scrollHeight;
 }
 
-function createAssistantTurnCard(modelId, mode, supportsThinking = false, live = false) {
-  const host = document.getElementById("chat-messages");
+// `elsewhere`: another place for a finished turn that is not part of the open conversation.
+function createAssistantTurnCard(modelId, mode, supportsThinking = false, live = false, elsewhere = null) {
+  const host = elsewhere || document.getElementById("chat-messages");
   const card = document.createElement("div");
   card.className = "msg-assistant-turn";
   card.innerHTML = `
@@ -3243,41 +3245,33 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false, live =
       activity("Working with subagents");
       const sid = String(ev.id || ev.name || "subagent");
       let el = turnFlow.querySelector(`.cli-tool-block[data-subagent-id="${CSS.escape(sid)}"]`);
-      const role = String(ev.role || ev.name || "Subagent");
       const status = String(ev.status || "running").toLowerCase();
-      const isDone = status === "finished" || status === "completed";
-      const isErr = status === "failed" || status === "error" || status === "cancelled";
-      const statusColor = isErr ? "var(--accent-red)" : (isDone ? "var(--accent-green)" : "var(--accent-blue)");
-      const subText = ev.tool ? `${ev.tool} ${ev.arg || ""}`.trim() : String(ev.summary || ev.goal || status);
-      const subIco = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0l-4.5 3.8m4.5 -3.8l4.5 3.8"/></svg>`;
+      const running = ["running", "pending", "starting", "working"].includes(status);
+      const failed = ["failed", "error", "cancelled"].includes(status);
       if (!el) {
         el = document.createElement("div");
-        el.className = "cli-tool-block subagent-card expandable";
         el.dataset.subagentId = sid;
         el.innerHTML = `
-          <button class="cli-tool-head" type="button" title="Open Subagent Inspector">
-            <span class="cli-tool-ico" style="color:${statusColor}">${subIco}</span>
-            <span class="cli-tool-name">Subagent · ${escapeHtml(role)}</span>
-            <span class="cli-tool-arg">${escapeHtml(subText)}</span>
-            <span class="cli-tool-time" style="color:${statusColor}">${escapeHtml(status)}</span>
-            <span class="cli-tool-chev">↗</span>
+          <button class="cli-tool-head" type="button" title="Open subagent">
+            <span class="cli-tool-ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0l-4.5 3.8m4.5 -3.8l4.5 3.8"/></svg></span>
+            <span class="cli-tool-name">Subagent ${escapeHtml(ev.role || ev.name || "")}</span>
+            <span class="cli-tool-arg"></span>
+            <span class="cli-tool-chev">&#9656;</span>
           </button>
         `;
-        el.querySelector(".cli-tool-head")?.addEventListener("click", () => openSubagentInspector(sid));
+        el.querySelector(".cli-tool-head").addEventListener("click", () => openSubagentInspector(sid));
         if (curSegType !== "subagents") {
           endRun();
           newStack(turnFlow);
           curSegType = "subagents";
         }
         curToolsStack.appendChild(el);
-      } else {
-        const icoEl = el.querySelector(".cli-tool-ico");
-        const argEl = el.querySelector(".cli-tool-arg");
-        const timeEl = el.querySelector(".cli-tool-time");
-        if (icoEl) icoEl.style.color = statusColor;
-        if (argEl) argEl.textContent = subText;
-        if (timeEl) { timeEl.textContent = status; timeEl.style.color = statusColor; }
       }
+      if (ev.goal) el.dataset.goal = ev.goal;
+      el.className = `cli-tool-block subagent-card expandable${running ? " running" : ""}`;
+      el.querySelector(".cli-tool-ico").classList.toggle("error", failed);
+      // What it is doing now, and afterwards what it was asked to do.
+      el.querySelector(".cli-tool-arg").textContent = running && ev.tool && ev.tool !== "thinking" ? `${formatCliToolTitle(ev.tool)} ${ev.arg || ""}`.trim() : el.dataset.goal || String(ev.summary || "");
       stickToBottom();
     },
     startTool(ev) {
@@ -3341,7 +3335,7 @@ function createAssistantTurnCard(modelId, mode, supportsThinking = false, live =
           return (pMatch ? pMatch[1] : argsText).trim().replace(/^['"]|['"]$/g, "");
         })();
         const fPath = projectPath(rawPath).replace(/ \(\d+ lines?\)$/, ""); // old transcripts add a line count
-        if (fPath) {
+        if (fPath && !elsewhere) {
           const entry = {
             path: fPath,
             ...lines,
@@ -3454,20 +3448,43 @@ function syncChatBottomPadding() {
 }
 
 function showComposerChangesBar() {
-  const bar = document.getElementById("composer-changes-bar");
-  if (!bar) return;
-  bar.classList.remove("hidden");
-  syncChatBottomPadding();
+  state.dockChoice = "changes";
+  syncDockPanel();
 }
 
 function hideComposerChangesBar() {
   const bar = document.getElementById("composer-changes-bar");
   const wrap = document.getElementById("ctx-changes-wrap");
   if (wrap) wrap.classList.add("hidden");
-  if (!bar) return;
-  bar.classList.add("hidden");
-  bar.innerHTML = "";
+  if (bar) bar.innerHTML = "";
+  syncDockPanel();
+}
+
+// Tasks and file changes share one slot above the composer: never both at once.
+// Until the user picks one, a running turn shows its tasks and a finished one
+// shows the files waiting for review.
+function syncDockPanel() {
+  const bar = document.getElementById("composer-changes-bar");
+  const drawer = document.getElementById("composer-tasks-drawer");
+  if (!bar || !drawer) return;
+  const hasTasks = !document.getElementById("ctx-tasks-wrap")?.classList.contains("hidden");
+  const hasChanges = !document.getElementById("ctx-changes-wrap")?.classList.contains("hidden");
+  let open = state.dockChoice;
+  if (!open) open = state.isGenerating && hasTasks ? "tasks" : (hasChanges ? "changes" : "none");
+  const showTasks = open === "tasks" && hasTasks;
+  const showChanges = open === "changes" && hasChanges;
+  drawer.classList.toggle("hidden", !showTasks);
+  bar.classList.toggle("hidden", !showChanges);
+  document.getElementById("btn-ctx-tasks")?.classList.toggle("open", showTasks);
+  document.getElementById("btn-ctx-changes")?.classList.toggle("open", showChanges);
   syncChatBottomPadding();
+}
+
+function toggleDockPanel(name) {
+  const id = name === "tasks" ? "composer-tasks-drawer" : "composer-changes-bar";
+  const isOpen = !document.getElementById(id)?.classList.contains("hidden");
+  state.dockChoice = isOpen ? "none" : name;
+  syncDockPanel();
 }
 
 function renderComposerChangesBar(changes) {
@@ -3492,55 +3509,48 @@ function renderComposerChangesBar(changes) {
   }
   if (btn && !btn.dataset.chgWired) {
     btn.dataset.chgWired = "1";
-    btn.addEventListener("click", () => {
-      state.changesCollapsed = !state.changesCollapsed;
-      renderComposerChangesBar(state.turnChanges);
-    });
+    btn.addEventListener("click", () => toggleDockPanel("changes"));
   }
   const totalAdd = list.reduce((s, c) => s + Number(c.added || 0), 0);
   const totalDel = list.reduce((s, c) => s + Number(c.removed || 0), 0);
-  const created = list.filter((c) => String(c.action || "") === "created").length;
-  const collapsed = !!state.changesCollapsed;
-  if (collapsed) {
-    bar.classList.add("hidden");
-    syncChatBottomPadding();
-    return;
-  }
-  bar.classList.remove("hidden");
-  bar.style.cssText = "border:none;border-bottom:1px solid var(--border-subtle,rgba(255,255,255,0.08));border-radius:0;margin:0;box-shadow:none;padding:10px 14px;background:var(--bg-composer,transparent);";
+  const stats = (add, del) =>
+    `${add ? `<span class="fc-add">+${add}</span>` : ""}${del ? `<span class="fc-del">-${del}</span>` : ""}`;
+  const scrollTop = bar.querySelector(".dock-list")?.scrollTop || 0;
   bar.innerHTML = `
-    <div class="changes-head" style="display:flex;align-items:center;gap:8px;">
-      <span class="changes-title">${list.length} file${list.length === 1 ? "" : "s"} changed</span>
-      <span class="changes-sub"><span class="fc-add">+${totalAdd}</span> <span class="fc-del">-${totalDel}</span>${created ? ` · ${created} new` : ""}</span>
-      <span class="changes-head-actions" style="margin-left:auto;display:flex;gap:6px;">
-        <button type="button" class="ed-action-btn small primary" data-chg-all="approve">Approve all</button>
-        <button type="button" class="ed-action-btn small" data-chg-all="revert">Revert all</button>
+    <div class="dock-head">
+      <span class="dock-title">${list.length} file${list.length === 1 ? "" : "s"} changed</span>
+      <span class="change-stats">${stats(totalAdd, totalDel)}</span>
+      <span class="dock-head-actions">
+        <button type="button" class="dock-btn" data-chg-all="revert">Revert all</button>
+        <button type="button" class="dock-btn solid" data-chg-all="approve">Accept all</button>
       </span>
     </div>
-    <div class="changes-list" style="margin-top:6px;">
+    <div class="dock-list">
       ${list.map((c) => {
         const p = String(c.path || "");
-        const act = String(c.action || "modified") === "created" ? "new" : "modified";
+        const cutAt = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1;
+        const created = String(c.action || "modified") === "created";
         return `
-          <div class="change-row" data-chg-path="${escapeHtml(p)}" style="background:transparent;border-color:rgba(255,255,255,0.06);">
-            <span class="change-path" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
-            <span class="change-badge ${act}">${act}</span>
-            <span class="change-stats"><span class="fc-add">+${Number(c.added || 0)}</span><span class="fc-del">-${Number(c.removed || 0)}</span></span>
+          <div class="change-row" data-chg-path="${escapeHtml(p)}">
+            <span class="change-kind ${created ? "new" : "modified"}" title="${created ? "New file" : "Modified"}">${created ? "A" : "M"}</span>
+            <span class="change-path" title="${escapeHtml(p)}"><span class="change-name">${escapeHtml(p.slice(cutAt))}</span><span class="change-dir">${escapeHtml(p.slice(0, cutAt).replace(/[\\/]$/, ""))}</span></span>
             <span class="change-actions">
-              <button type="button" class="ed-action-btn small" data-chg-one="approve" data-chg-target="${escapeHtml(p)}">Accept</button>
-              <button type="button" class="ed-action-btn small" data-chg-one="revert" data-chg-target="${escapeHtml(p)}">Revert</button>
+              <button type="button" class="dock-btn" data-chg-one="revert" data-chg-target="${escapeHtml(p)}">Revert</button>
+              <button type="button" class="dock-btn" data-chg-one="approve" data-chg-target="${escapeHtml(p)}">Accept</button>
             </span>
+            <span class="change-stats">${stats(Number(c.added || 0), Number(c.removed || 0))}</span>
           </div>`;
       }).join("")}
     </div>
   `;
+  bar.querySelector(".dock-list").scrollTop = scrollTop;
   bar.querySelectorAll("[data-chg-all]").forEach((btn) => {
     btn.addEventListener("click", () => resolveTurnChanges(btn.dataset.chgAll, []));
   });
   bar.querySelectorAll("[data-chg-one]").forEach((btn) => {
     btn.addEventListener("click", () => resolveTurnChanges(btn.dataset.chgOne, [btn.dataset.chgTarget]));
   });
-  syncChatBottomPadding();
+  syncDockPanel();
   stickToBottom();
 }
 
@@ -3585,35 +3595,42 @@ async function resolveTurnChanges(mode, paths) {
   await refreshBootstrap().catch(() => {});
 }
 
+const TASK_ICONS = {
+  done: `<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="task-fill" cx="8" cy="8" r="7"/><path class="task-check" d="M4.9 8.2l2.1 2.1l4.1-4.4"/></svg>`,
+  active: `<svg class="task-spin" viewBox="0 0 16 16" aria-hidden="true"><circle class="task-track" cx="8" cy="8" r="6.25"/><path d="M8 1.75a6.25 6.25 0 0 1 6.25 6.25"/></svg>`,
+  pending: `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" stroke-dasharray="2.6 2.3"/></svg>`,
+};
+
 function renderComposerTodoBar(todos) {
   const wrap = document.getElementById("ctx-tasks-wrap");
   const lbl = document.getElementById("ctx-tasks-label");
   const cnt = document.getElementById("tasks-pop-count");
   const listEl = document.getElementById("tasks-pop-list");
-  const drawer = document.getElementById("composer-tasks-drawer");
-  const pill = document.getElementById("btn-ctx-tasks");
-  if (!wrap || !listEl || !drawer) return;
+  if (!wrap || !listEl) return;
   const list = Array.isArray(todos) ? todos : [];
+  state.dockTodos = list;
   if (!list.length) {
     wrap.classList.add("hidden");
-    drawer.classList.add("hidden");
-    pill?.classList.remove("open");
     listEl.innerHTML = "";
-    syncChatBottomPadding();
+    syncDockPanel();
     return;
   }
-  const doneCount = list.filter((t) => typeof t === "object" && Boolean(t.done || t.completed)).length;
+  const isDone = (t) => typeof t === "object" && Boolean(t.done || t.completed);
+  const doneCount = list.filter(isDone).length;
+  // The agent only reports done / not done, so the first open task of a running turn is the current one.
+  const current = state.isGenerating ? list.findIndex((t) => !isDone(t)) : -1;
   wrap.classList.remove("hidden");
   if (lbl) lbl.textContent = `Tasks (${doneCount}/${list.length})`;
-  if (cnt) cnt.textContent = `${doneCount}/${list.length}`;
+  if (cnt) cnt.textContent = `${doneCount} of ${list.length}`;
   listEl.innerHTML = list
-    .map((t) => {
+    .map((t, i) => {
       const text = typeof t === "string" ? t : (t.text || t.title || JSON.stringify(t));
-      const isDone = typeof t === "object" && Boolean(t.done || t.completed);
-      return `<div class="todo-bar-row${isDone ? " done" : ""}"><span>${isDone ? "✓" : "○"}</span><span>${escapeHtml(text)}</span></div>`;
+      const status = isDone(t) ? "done" : (i === current ? "active" : "pending");
+      return `<div class="todo-bar-row ${status}">${TASK_ICONS[status]}<span>${escapeHtml(text)}</span></div>`;
     })
     .join("");
-  syncChatBottomPadding();
+  listEl.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+  syncDockPanel();
 }
 
 function showApprovalBar(ev) {
@@ -3718,6 +3735,8 @@ function setGeneratingUI(isGen) {
   }
   renderWorkspacesSidebar();
   renderTopbarTabs();
+  // Restarts or stops the current task's spinner and picks the panel for this phase.
+  renderComposerTodoBar(state.dockTodos);
 }
 
 function stopActiveGeneration() {
@@ -3767,6 +3786,7 @@ async function dispatchAgentPrompt(promptText, attachedImages = null) {
   }
 
 setGeneratingUI(true);
+  state.dockChoice = null;
   state.turnChanges = [];
   if (typeof hideComposerChangesBar === "function") hideComposerChangesBar();
   const ctrl = new AbortController();
@@ -4155,6 +4175,7 @@ function openSettingsAtTab(tabId) {
   if (tabId === "permissions") loadToolsCatalog();
   if (tabId === "usage") loadUsage();
   if (tabId === "oauth") loadOauthPane();
+  if (tabId === "automations") loadAutomationsSettings();
 }
 
 function openRulesModal() {
@@ -4455,11 +4476,10 @@ async function runSlashCommand(rawInput) {
       return true;
     case "/settings":
     case "/params":
-      openSettingsAtTab("agent");
+      openSettingsAtTab("appearance");
       return true;
     case "/updatesettings":
-      openSettingsAtTab("agent");
-      setTimeout(() => document.getElementById("settings-updates-section")?.scrollIntoView({ behavior: "smooth" }), 50);
+      openSettingsAtTab("updates");
       return true;
     case "/tools":
       openSettingsAtTab("permissions");
@@ -5122,7 +5142,7 @@ async function renderProjectList() {
     <input type="search" class="glass-input pj-search" placeholder="Search projects" aria-label="Search projects" />
     <div class="pj-grid"></div>
   `;
-  page.querySelector("[data-pj=new]").addEventListener("click", openNewProjectDialog);
+  page.querySelector("[data-pj=new]").addEventListener("click", () => openNewProjectDialog());
   const grid = page.querySelector(".pj-grid");
   const search = page.querySelector(".pj-search");
   const data = await fetch("/api/projects").then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -5274,14 +5294,17 @@ async function renderProjectPage(path) {
 
 /* One dialog for every "add project" button. */
 
-const newProject = { mode: "open", dir: "", names: [], seq: 0 };
+const newProject = { mode: "open", dir: "", names: [], seq: 0, picked: null };
 
-function openNewProjectDialog() {
+/** With `picked` it only hands over the chosen folder and opens no project. */
+function openNewProjectDialog({ title = "New project", start = "", picked = null } = {}) {
+  newProject.picked = picked;
+  document.getElementById("np-title").textContent = title;
   document.getElementById("settings-overlay").classList.add("hidden");
   document.getElementById("new-project-overlay").classList.remove("hidden");
   document.getElementById("np-name").value = "";
   setNewProjectMode("open");
-  browseProjectFolder("");
+  browseProjectFolder(start).then((found) => found || !start || browseProjectFolder(""));
 }
 
 function setNewProjectMode(mode) {
@@ -5290,7 +5313,7 @@ function setNewProjectMode(mode) {
   document.querySelectorAll("[data-np]").forEach((b) => b.classList.toggle("active", b.dataset.np === mode));
   document.getElementById("np-name-row").classList.toggle("hidden", !creating);
   document.getElementById("np-path-label").textContent = creating ? "Location" : "Folder";
-  document.getElementById("btn-np-go").textContent = creating ? "Create project" : "Open folder";
+  document.getElementById("btn-np-go").textContent = creating ? (newProject.picked ? "Create folder" : "Create project") : newProject.picked ? "Use this folder" : "Open folder";
   syncNewProject();
   if (creating && !mobileUI.isMobile) document.getElementById("np-name").focus();
 }
@@ -5353,12 +5376,38 @@ async function submitNewProject() {
   const typed = document.getElementById("np-path").value.trim();
   if (typed && normalizePathKey(typed) !== normalizePathKey(newProject.dir) && !(await browseProjectFolder(typed))) return;
   const target = newProjectTarget();
-  if (!target || !(await switchWorkspacePath(target, newProject.mode === "create"))) return;
+  if (!target) return;
+  const { picked } = newProject;
+  if (picked) {
+    if (newProject.mode === "create" && !(await folderRequest("create", { path: target }))) return;
+  } else if (!(await switchWorkspacePath(target, newProject.mode === "create"))) return;
   document.getElementById("new-project-overlay").classList.add("hidden");
+  if (picked) return picked(target);
   startNewConversation(true);
 }
 
+/** The answer with a folder, "" when the user cancelled, null after a message about a problem. */
+async function folderRequest(action, body) {
+  const r = await fetch(`/api/fs/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+  const d = await r?.json().catch(() => null);
+  if (r?.ok) return d.folder;
+  toast(d?.detail || "Couldn't reach CMDAI CODE", "error");
+  return null;
+}
+
+async function chooseInExplorer(button) {
+  button.disabled = true;
+  const folder = await folderRequest("ask", { start: newProject.dir === "/" ? "" : newProject.dir });
+  button.disabled = false;
+  if (!folder || document.getElementById("new-project-overlay").classList.contains("hidden") || !(await browseProjectFolder(folder))) return;
+  if (newProject.mode === "open") submitNewProject();
+}
+
 function bindProjects() {
+  const explorer = document.getElementById("btn-np-explorer");
+  // The window opens on the computer CMDAI CODE runs on, so not from a phone.
+  explorer.classList.toggle("hidden", !["127.0.0.1", "localhost"].includes(location.hostname) || !navigator.userAgent.includes("Windows"));
+  explorer.addEventListener("click", () => chooseInExplorer(explorer));
   const overlay = document.getElementById("new-project-overlay");
   document.getElementById("btn-nav-projects").addEventListener("click", () => openProjectsView());
   document.getElementById("btn-close-np").addEventListener("click", () => overlay.classList.add("hidden"));
@@ -5369,6 +5418,118 @@ function bindProjects() {
   overlay.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.target.id === "np-name") submitNewProject();
     if (e.key === "Enter" && e.target.id === "np-path") browseProjectFolder(e.target.value.trim());
+  });
+}
+
+/* ================= AUTOMATIONS ================= */
+
+// The page itself is installed with the automations; here is only the way to it.
+let automationsPage = null;
+
+async function loadAutomationsPage() {
+  const r = await fetch("/api/automations").catch(() => null);
+  const status = r?.ok ? await r.json() : null;
+  if (!status) throw new Error((await r?.json().catch(() => null))?.detail || "Couldn't load the automations.");
+  if (!status.installed) return null;
+  if (automationsPage?.version === status.version) return automationsPage.show;
+  const file = (name) => `/api/automations/page/${name}?v=${status.version}`;
+  const style = Object.assign(document.createElement("link"), { rel: "stylesheet", href: file("automations.css") });
+  await new Promise((done) => {
+    style.onload = style.onerror = done;
+    document.head.appendChild(style);
+  });
+  const { start } = await import(file("automations.js"));
+  automationsPage = {
+    version: status.version,
+    show: start({
+      host: document.getElementById("automations-page"),
+      openView: openAutomationsView,
+      toast,
+      escapeHtml,
+      formatMd,
+      formatDiffHtml,
+      formatElapsed,
+      enhanceSelect,
+      pickFolder: (start, picked) => openNewProjectDialog({ title: "Project folder", start, picked }),
+      openRunPanel(id, title, elapsed, goal, steps) {
+        SUBAPP_VIEW_MAP.run.label = title;
+        document.getElementById("run-pane-title").textContent = title;
+        document.getElementById("run-pane-elapsed").textContent = elapsed;
+        renderAgentRun(document.getElementById("run-pane-body"), id, goal, steps);
+        openSecondaryPanel("run");
+      },
+      closeRunPanel() {
+        const open = state.secondaryView === "run" && document.getElementById("view-automations").classList.contains("active");
+        if (open) closeSecondaryPanel("run");
+        return open;
+      },
+      openSettings: () => openSettingsAtTab("automations"),
+      removed() {
+        closeModelsView();
+        loadAutomationsSettings();
+      },
+      projects: () => state.workspaces || [],
+      current: () => ({ provider: state.activeProvider, model: state.activeModel, workdir: state.scratchNoProject ? "" : state.workdir }),
+      models: () =>
+        connectedProviders().flatMap((p) =>
+          (p.models || [])
+            .filter((m) => !m.is_placeholder && p.id !== "orchestrator" && state.visibleModels.has(modelKey(p.id, m.id)))
+            .map((m) => ({ provider: p.id, model: m.id, name: m.name || m.id }))
+        ),
+    }),
+  };
+  return automationsPage.show;
+}
+
+function showAutomationsPane() {
+  closeAllComposerPopovers();
+  state.openSubapps = [];
+  closeSecondaryPanel();
+  closeModelsView();
+  document.getElementById("settings-overlay").classList.add("hidden");
+  document.getElementById("view-chat").classList.remove("active");
+  document.getElementById("view-automations").classList.add("active");
+  document.getElementById("btn-nav-automations").classList.add("active");
+}
+
+async function openAutomationsView(page = "list", id = "") {
+  showAutomationsPane();
+  const host = document.getElementById("automations-page");
+  try {
+    const show = await loadAutomationsPage();
+    if (show) return await show(page, id);
+  } catch (err) {
+    host.innerHTML = `<div class="mx-empty">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  host.innerHTML = `<h1 class="mx-title">Automations</h1><p class="mx-sub">Tasks the agent does for you on schedule.</p><div style="margin-top:18px"></div>`;
+  offerAutomations(host.lastElementChild, () => openAutomationsView());
+}
+
+async function loadAutomationsSettings() {
+  const host = document.getElementById("automations-settings");
+  try {
+    const show = await loadAutomationsPage();
+    if (show) await show("settings", host);
+    else offerAutomations(host, loadAutomationsSettings);
+  } catch (err) {
+    host.innerHTML = `<div class="mx-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function offerAutomations(host, installed) {
+  host.innerHTML = `<div class="ag-card-group"><div class="ag-card-row">
+    <div><div class="ag-row-title">Not installed</div><div class="ag-row-desc">They are installed separately. On Windows this adds one entry to the Task Scheduler, so they start also when CMDAI CODE is closed.</div></div>
+    <button type="button" class="ed-action-btn primary" style="height:36px;padding:0 18px;font-size:13.5px">Install</button></div></div>`;
+  const button = host.querySelector("button");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.textContent = "Installing...";
+    const r = await fetch("/api/automations/install", { method: "POST" }).catch(() => null);
+    if (r?.ok) return installed();
+    toast((await r?.json().catch(() => null))?.detail || "Couldn't install the automations", "error");
+    button.disabled = false;
+    button.textContent = "Install";
   });
 }
 
@@ -5390,6 +5551,8 @@ function closeModelsView() {
   document.getElementById("btn-nav-models")?.classList.remove("active");
   document.getElementById("view-projects").classList.remove("active");
   document.getElementById("btn-nav-projects").classList.remove("active");
+  document.getElementById("view-automations").classList.remove("active");
+  document.getElementById("btn-nav-automations").classList.remove("active");
   document.getElementById("view-chat")?.classList.add("active");
   mobileUI.syncNav();
 }
@@ -6140,34 +6303,74 @@ function setSideBusy(busy) {
     : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5l0 14"/><path d="M18 11l-6 -6"/><path d="M6 11l6 -6"/></svg>`;
 }
 
+/* Each message is drawn once and kept. Only the running answer changes, so
+   nothing blinks while the model thinks. */
+const sideEls = new WeakMap();
+
+function sideTurnEl() {
+  const el = document.createElement("div");
+  el.className = "msg-assistant-turn";
+  el.innerHTML = `<div class="side-steps"></div><div class="assistant-md hidden"></div><div class="side-note hidden"></div>`;
+  return el;
+}
+
+function fillSideTurn(el, { tools = [], text = "", note = "" }) {
+  const steps = el.querySelector(".side-steps");
+  tools.slice(steps.children.length).forEach(({ name, target }) => {
+    const row = document.createElement("div");
+    row.className = "side-step";
+    row.innerHTML = `<span class="cli-tool-ico">${getToolIconSvg(name)}</span><span class="cli-tool-name">${escapeHtml(formatCliToolTitle(name))}</span><span class="cli-tool-arg">${escapeHtml(target)}</span>`;
+    steps.appendChild(row);
+  });
+  const md = el.querySelector(".assistant-md");
+  if (el._sideText !== text) {
+    el._sideText = text;
+    md.innerHTML = text ? formatMd(text) : "";
+    md.classList.toggle("hidden", !text);
+  }
+  const foot = el.querySelector(".side-note");
+  foot.textContent = note;
+  foot.classList.toggle("hidden", !note);
+}
+
+function sideMessageEl(m) {
+  let el = sideEls.get(m);
+  if (el) return el;
+  if (m.role === "user") {
+    el = document.createElement("div");
+    el.className = "msg-user-row";
+    el.innerHTML = `<div class="msg-user-wrap"><div class="msg-user-bubble">${m.images?.length ? `<div class="msg-user-images${m.content ? "" : " no-text"}">${m.images.map((src) => `<img class="msg-user-img-thumb" src="${escapeHtml(src)}" alt="Attached image" />`).join("")}</div>` : ""}${escapeHtml(m.content)}</div></div>`;
+    el.querySelectorAll("img").forEach((im) => im.addEventListener("click", () => openImageLightbox(im.src)));
+  } else {
+    el = sideTurnEl();
+    fillSideTurn(el, { tools: m.tools, text: m.content, note: m.note });
+  }
+  sideEls.set(m, el);
+  return el;
+}
+
 function renderSideMessages(live = null) {
   const host = document.getElementById("side-messages");
   if (!host) return;
   const stick = host.scrollHeight - host.scrollTop - host.clientHeight < 60;
-  host.innerHTML = "";
   if (!sideChat.messages.length && !live) {
     host.innerHTML = `<div class="side-empty"><h4>Ask on the side</h4>It sees the recent main chat and can read files, but can't change anything.</div>`;
     return;
   }
-  sideChat.messages.forEach((m) => {
-    const el = document.createElement("div");
-    if (m.role === "user") {
-      el.className = "msg-user-row";
-      el.innerHTML = `<div class="msg-user-wrap"><div class="msg-user-bubble">${m.images?.length ? `<div class="msg-user-images${m.content ? "" : " no-text"}">${m.images.map((src) => `<img class="msg-user-img-thumb" src="${escapeHtml(src)}" alt="Attached image" />`).join("")}</div>` : ""}${escapeHtml(m.content)}</div></div>`;
-      el.querySelectorAll("img").forEach((im) => im.addEventListener("click", () => openImageLightbox(im.src)));
-    } else {
-      el.className = "msg-assistant-turn";
-      el.innerHTML = `<div class="assistant-md">${formatMd(m.content)}</div>`;
-    }
-    host.appendChild(el);
-  });
+  const want = sideChat.messages.map(sideMessageEl);
   if (live) {
-    const el = document.createElement("div");
-    el.className = "msg-assistant-turn";
-    el.innerHTML = `${live.tools.map((t) => `<div class="side-tool">${escapeHtml(t)}</div>`).join("")}${live.text ? `<div class="assistant-md">${formatMd(live.text)}</div>` : ""}
-      <div class="cli-loading-block" role="status">${workingMark()}<span class="cli-loading-text">${live.text ? "Writing" : live.tools.length ? "Looking through the code" : "Thinking"}</span></div>`;
-    host.appendChild(el);
+    if (!live.el) {
+      live.el = sideTurnEl();
+      live.el.insertAdjacentHTML("beforeend", `<div class="cli-loading-block" role="status">${workingMark()}<span class="cli-loading-text"></span></div>`);
+    }
+    fillSideTurn(live.el, live);
+    const label = live.text ? "Writing" : live.tools.length ? "Looking through the code" : "Thinking";
+    const labelEl = live.el.querySelector(".cli-loading-text");
+    if (labelEl.textContent !== label) labelEl.textContent = label;
+    want.push(live.el);
   }
+  Array.from(host.children).forEach((el) => want.includes(el) || el.remove());
+  want.forEach((el, i) => host.children[i] === el || host.insertBefore(el, host.children[i] || null));
   if (stick || !live) host.scrollTop = host.scrollHeight;
 }
 
@@ -6208,13 +6411,14 @@ async function askSideChat(text) {
   setSideBusy(true);
   renderSideMessages(live);
   let answer = "";
+  let note = "";
   try {
     const resp = await fetch("/api/side/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: abort.signal,
       body: JSON.stringify({
-        messages: sideChat.messages,
+        messages: sideChat.messages.filter((m) => m.content || m.images?.length).map(({ role, content, images }) => ({ role, content, images })),
         main_context: mainChatTurns(),
         provider: use.provider,
         model: use.model,
@@ -6236,7 +6440,7 @@ async function askSideChat(text) {
         const ev = JSON.parse(part.slice(6));
         if (ev.type === "text") live.text = ev.text;
         else if (ev.type === "tool") {
-          live.tools.push(`${ev.name} ${ev.target || ""}`.trim());
+          live.tools.push({ name: ev.name, target: ev.target || "" });
           live.text = "";
         } else if (ev.type === "final") answer = ev.text;
         else if (ev.type === "error") throw new Error(ev.error);
@@ -6244,12 +6448,17 @@ async function askSideChat(text) {
       if (sideChat.abort === abort) renderSideMessages(live);
     }
   } catch (err) {
-    if (err.name !== "AbortError") answer = `**Error:** ${err.message}`;
+    note = err.name === "AbortError" ? "Stopped" : `Error: ${err.message}`;
   }
   if (sideChat.abort !== abort) return; // cleared meanwhile
   sideChat.abort = null;
   answer = answer || live.text;
-  if (answer) sideChat.messages.push({ role: "assistant", content: answer });
+  if (!answer && !note) note = "No answer came back. Ask again.";
+  const reply = { role: "assistant", content: answer, tools: live.tools, note };
+  live.el.querySelector(".cli-loading-block")?.remove();
+  fillSideTurn(live.el, { tools: live.tools, text: answer, note });
+  sideEls.set(reply, live.el);
+  sideChat.messages.push(reply);
   setSideBusy(false);
   renderSideMessages();
 }
@@ -6622,7 +6831,7 @@ function renderSubagentInspector() {
 
   if (!item) {
     if (titleEl) titleEl.textContent = "Subagent";
-    if (statusEl) statusEl.textContent = "idle";
+    statusEl?.classList.add("hidden");
     elapsedEl?.classList.add("hidden");
     stopBtn?.classList.add("hidden");
     bodyEl.innerHTML = `<div class="orbit-card" style="color:var(--text-muted);">Select a subagent from the chat or Background Tasks to inspect its tool calls and report.</div>`;
@@ -6633,11 +6842,10 @@ function renderSubagentInspector() {
   const st = String(item.status || "running").toLowerCase();
   const isDone = st === "finished" || st === "completed";
   const isErr = st === "failed" || st === "error" || st === "cancelled";
-  const stColor = isErr ? "var(--accent-red)" : (isDone ? "var(--accent-green)" : "var(--accent-blue)");
   if (titleEl) titleEl.textContent = role;
   if (statusEl) {
-    statusEl.textContent = st;
-    statusEl.style.color = stColor;
+    statusEl.textContent = isErr ? st : "running";
+    statusEl.classList.toggle("hidden", isDone);
   }
   if (elapsedEl) {
     const secs = Number(item.elapsed || 0);
@@ -6667,71 +6875,37 @@ function renderSubagentInspector() {
     };
   }
 
-  const parts = [];
-  if (item.goal) {
-    parts.push(`
-      <div class="orbit-card">
-        <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);margin-bottom:4px;">Goal</div>
-        <div style="font-size:13px;color:var(--text-primary);line-height:1.5;">${escapeHtml(item.goal)}</div>
-      </div>
-    `);
-  }
+  const live = st === "running" || st === "pending";
+  const steps = (Array.isArray(item.events) ? item.events : []).filter((e) => e && e.type !== "thinking");
+  if (live && item.tool) steps.push({ tool: item.tool, target: item.tool === "thinking" ? "" : item.arg, going: true });
+  const report = live ? "" : String(item.output || item.summary || "").trim();
+  if (report && String(steps[steps.length - 1]?.content || "").trim() !== report) steps.push({ type: "text", content: report });
+  renderAgentRun(bodyEl, `subagent:${item.id}`, item.goal, steps, live);
+}
 
-  const rawEvents = Array.isArray(item.events) ? item.events : [];
-  const toolEvents = rawEvents.filter((e) => e && e.tool && e.type !== "text" && e.type !== "thinking");
-  if (toolEvents.length) {
-    const toolRows = toolEvents.map((te) => {
-      const tName = String(te.tool || "tool");
-      const tArg = String(te.arg || "");
-      const tOut = String(te.output || "");
-      const icoCls = te.success === false ? "cli-tool-ico error" : "cli-tool-ico";
-      return `
-        <details class="cli-tool-block" style="border:1px solid var(--border-hairline);border-radius:9px;background:var(--bg-card);overflow:hidden;">
-          <summary class="cli-tool-head" style="padding:7px 10px;list-style:none;">
-            <span class="${icoCls}">${getToolIconSvg(tName)}</span>
-            <span class="cli-tool-name">${escapeHtml(formatCliToolTitle(tName))}</span>
-            <span class="cli-tool-arg">${escapeHtml(tArg)}</span>
-            <span class="cli-tool-chev">▸</span>
-          </summary>
-          <div style="border-top:1px solid var(--border-hairline);background:var(--bg-app);max-height:260px;overflow:auto;">
-            <pre style="margin:0;padding:8px 10px;font-family:var(--font-mono);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary);">${escapeHtml(tOut || "(no output)")}</pre>
-          </div>
-        </details>
-      `;
-    }).join("");
-    parts.push(`
-      <div style="display:flex;flex-direction:column;gap:7px;">
-        <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);">Tools Executed (${toolEvents.length})</div>
-        ${toolRows}
-      </div>
-    `);
-  } else if (item.tool) {
-    parts.push(`
-      <div class="orbit-card" style="display:flex;align-items:center;gap:8px;">
-        <span class="cli-tool-ico">${getToolIconSvg(item.tool)}</span>
-        <strong>${escapeHtml(formatCliToolTitle(item.tool))}</strong>
-        <span style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);">${escapeHtml(item.arg || "")}</span>
-      </div>
-    `);
-  }
-
-  const reportTxt = String(item.output || item.summary || "").trim();
-  if (reportTxt) {
-    const renderedReport = typeof renderMarkdown === "function" ? renderMarkdown(reportTxt) : `<pre style="white-space:pre-wrap;">${escapeHtml(reportTxt)}</pre>`;
-    parts.push(`
-      <div class="orbit-card">
-        <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);margin-bottom:6px;">Subagent Report</div>
-        <div class="assistant-md" style="font-size:13.2px;line-height:1.6;">${renderedReport}</div>
-      </div>
-    `);
-  }
-
-  bodyEl.innerHTML = parts.join("");
-  bodyEl.querySelectorAll(".subagent-ev-toggle").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      btn.closest(".cli-tool-block")?.classList.toggle("open");
-    });
+/** Everything an agent did, drawn like a chat, with its task below. For subagents and automations. */
+function renderAgentRun(host, key, goal, steps, live = false) {
+  const mark = JSON.stringify([key, goal, steps.length, steps[steps.length - 1]?.tool, steps[steps.length - 1]?.target, steps[steps.length - 1]?.content, live]);
+  if (host.dataset.mark === mark) return;
+  const before = host.dataset.key === key ? host.querySelector(".run-chat") : null;
+  const top = before?.scrollTop || 0;
+  const atEnd = before && before.scrollHeight - before.scrollTop - before.clientHeight < 40;
+  host.dataset.mark = mark;
+  host.dataset.key = key;
+  host.innerHTML = `<div class="run-chat"></div>${goal ? `<div class="run-task"><b>Task</b><p>${escapeHtml(goal)}</p></div>` : ""}`;
+  const chat = host.firstElementChild;
+  const card = createAssistantTurnCard("", "", false, false, chat);
+  card.el.querySelector(".turn-head").remove();
+  steps.forEach((ev, i) => {
+    if (!ev.tool || ev.type === "text") return card.appendToken(`${ev.content || ev.text || ""}\n\n`);
+    const step = { id: `run_${i}`, name: ev.tool, args: String(ev.target || ev.arg || ""), historical: !ev.going };
+    card.startTool(step);
+    if (ev.going) return;
+    const r = ev.result || {};
+    card.finishTool({ ...step, ok: ev.ok !== false && ev.success !== false, preview: String(r.content || r.output || r.error || ev.output || ""), result: r });
   });
+  if (!live) card.setDone();
+  chat.scrollTop = atEnd && live ? chat.scrollHeight : top;
 }
 
 function renderOrbitPanels() {
@@ -6900,29 +7074,20 @@ function applyGeneralSettingsToModal(gs) {
   const setChk = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined) el.checked = Boolean(val); };
 
   setSegValue("set-agent-mode", normalizeMode(gs.mode));
-  setChk("set-agent-enabled", gs.agent_enabled !== false);
-  setVal("set-max-steps", gs.max_steps ?? 25);
-  setVal("set-temperature", gs.temperature ?? 0.2);
-  setVal("set-top-p", gs.top_p ?? 0.95);
-  setVal("set-rep-penalty", gs.repetition_penalty ?? 1.1);
-  setVal("set-max-tokens", gs.max_tokens ?? 0);
-  setVal("set-subagent-provider", gs.subagent_provider ?? "");
-  setVal("set-subagent-model", gs.subagent_model ?? "");
-  setChk("set-auto-repomap", gs.auto_repo_map !== false);
+  setChk("set-teams", gs.enable_teams !== false);
+  setChk("set-worktree", Boolean(gs.enable_worktree));
+  setVal("set-compact-at", gs.auto_compact_threshold ?? 97);
+  setChk("set-trim-history", gs.trim_history !== false);
   setChk("set-browser-enabled", Boolean(gs.browser_enabled));
-  setChk("set-check-start", gs.check_on_start !== false);
   setChk("set-auto-update", Boolean(gs.auto_update));
-  setVal("set-update-interval", gs.interval_hours ?? 24);
+  setChk("set-rail", localStorage.getItem("cmdai_session_rail") !== "0");
 
   setSegValue("set-perm-read", gs.perm_read || "allow");
   setSegValue("set-perm-write", gs.perm_write || "ask");
   setSegValue("set-perm-edit", gs.perm_edit || "ask");
   setSegValue("set-perm-command", gs.perm_command || "ask");
-  setChk("set-auto-approve-readonly", gs.auto_approve_readonly !== false);
 
   setChk("set-enable-anim", gs.enable_thinking_animation !== false);
-  setChk("set-confirm-exit", Boolean(gs.confirm_exit));
-  setChk("set-auto-copy", gs.auto_copy_selection !== false);
   document.body.classList.toggle("no-anim", gs.enable_thinking_animation === false);
 
   setChk("set-server-enabled", gs.server_enabled !== false);
@@ -6932,7 +7097,6 @@ function applyGeneralSettingsToModal(gs) {
 
   setVal("set-editor-fontsize", gs.font_size ?? 13);
   setVal("set-editor-tabsize", gs.tab_size ?? 4);
-  setChk("set-format-onsave", gs.format_on_save !== false);
   setVal("set-terminal-shell", gs.shell || "powershell.exe");
 
   editor.applyPreferences({ fontSize: gs.font_size || 13, tabSize: gs.tab_size || 4 });
@@ -7034,6 +7198,7 @@ function bindEvents() {
     document.getElementById("sb-plus-menu")?.classList.add("hidden");
   });
   bindProjects();
+  document.getElementById("btn-nav-automations").addEventListener("click", () => openAutomationsView());
   bindContextRing();
 
   // Top-right Overview dropdown
@@ -7334,15 +7499,7 @@ function bindEvents() {
 
   document.getElementById("btn-ctx-quick-files")?.addEventListener("click", () => toggleSecondaryPanel("files"));
   document.getElementById("btn-ctx-quick-cp")?.addEventListener("click", () => toggleSecondaryPanel("checkpoints"));
-  document.getElementById("btn-ctx-tasks")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const drawer = document.getElementById("composer-tasks-drawer");
-    const pill = document.getElementById("btn-ctx-tasks");
-    if (!drawer) return;
-    const isHidden = drawer.classList.toggle("hidden");
-    pill?.classList.toggle("open", !isHidden);
-    syncChatBottomPadding();
-  });
+  document.getElementById("btn-ctx-tasks")?.addEventListener("click", () => toggleDockPanel("tasks"));
 
   document.querySelectorAll(".btn-subapp-maximize").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -7646,7 +7803,7 @@ function bindEvents() {
   });
 
   // Settings Split Modal Events
-  document.getElementById("btn-sidebar-settings")?.addEventListener("click", () => openSettingsAtTab("agent"));
+  document.getElementById("btn-sidebar-settings")?.addEventListener("click", () => openSettingsAtTab("appearance"));
   ["btn-close-settings", "btn-settings-cancel"].forEach((id) => {
     document.getElementById(id)?.addEventListener("click", () => {
       document.getElementById("settings-overlay")?.classList.add("hidden");
@@ -7692,54 +7849,59 @@ function bindEvents() {
     openUpdateModal();
   });
 
-  document.getElementById("btn-settings-save")?.addEventListener("click", async () => {
-    const payload = {
-      mode: document.getElementById("set-agent-mode")?.value,
-      agent_enabled: Boolean(document.getElementById("set-agent-enabled")?.checked),
-      max_steps: Number(document.getElementById("set-max-steps")?.value || 25),
-      temperature: Number(document.getElementById("set-temperature")?.value || 0.2),
-      top_p: Number(document.getElementById("set-top-p")?.value || 0.95),
-      repetition_penalty: Number(document.getElementById("set-rep-penalty")?.value || 1.1),
-      max_tokens: Number(document.getElementById("set-max-tokens")?.value || 0),
-      subagent_provider: document.getElementById("set-subagent-provider")?.value || "",
-      subagent_model: document.getElementById("set-subagent-model")?.value || "",
-      auto_repo_map: Boolean(document.getElementById("set-auto-repomap")?.checked),
-      browser_enabled: Boolean(document.getElementById("set-browser-enabled")?.checked),
-      check_on_start: Boolean(document.getElementById("set-check-start")?.checked),
-      auto_update: Boolean(document.getElementById("set-auto-update")?.checked),
-      interval_hours: Number(document.getElementById("set-update-interval")?.value || 24),
-      perm_read: document.getElementById("set-perm-read")?.value || "allow",
-      perm_write: document.getElementById("set-perm-write")?.value || "ask",
-      perm_edit: document.getElementById("set-perm-edit")?.value || "ask",
-      perm_command: document.getElementById("set-perm-command")?.value || "ask",
-      auto_approve_readonly: Boolean(document.getElementById("set-auto-approve-readonly")?.checked),
-      enable_thinking_animation: Boolean(document.getElementById("set-enable-anim")?.checked),
-      confirm_exit: Boolean(document.getElementById("set-confirm-exit")?.checked),
-      auto_copy_selection: Boolean(document.getElementById("set-auto-copy")?.checked),
-      theme: state.theme,
-      font_size: Number(document.getElementById("set-editor-fontsize")?.value || 13),
-      tab_size: Number(document.getElementById("set-editor-tabsize")?.value || 4),
-      format_on_save: Boolean(document.getElementById("set-format-onsave")?.checked),
-      shell: document.getElementById("set-terminal-shell")?.value || "powershell.exe",
-    };
-    const resp = await fetch("/api/settings/general", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (resp.ok) {
+  // Every setting is saved as soon as it changes, like in the terminal.
+  const saveSetting = async (patch) => {
+    const status = document.getElementById("settings-save-status");
+    try {
+      const resp = await fetch("/api/settings/general", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       if (state.bootstrap) state.bootstrap.general_settings = data.general_settings;
-      state.mode = normalizeMode(data.general_settings?.mode);
-      state.reasoningLevel = data.general_settings?.reasoning_level || state.reasoningLevel;
-      if (state.bootstrap && data.models_state) state.bootstrap.models_state = data.models_state;
-      updateModeUI();
-      syncReasoningUI(findModelMeta(state.activeProvider, state.activeModel));
+      if (patch.mode) {
+        state.mode = normalizeMode(patch.mode);
+        updateModeUI();
+      }
       applyGeneralSettingsToModal(data.general_settings || {});
-      document.getElementById("settings-save-status").textContent = "Saved to config.json";
-      toast("Settings saved");
+      status.textContent = "Saved";
+    } catch (err) {
+      status.textContent = "";
+      toast(`Could not save the setting: ${err.message}`);
+      applyGeneralSettingsToModal(state.bootstrap?.general_settings || {});
     }
+  };
+  Object.entries({
+    "set-teams": "enable_teams",
+    "set-worktree": "enable_worktree",
+    "set-compact-at": "auto_compact_threshold",
+    "set-trim-history": "trim_history",
+    "set-browser-enabled": "browser_enabled",
+    "set-auto-update": "auto_update",
+    "set-enable-anim": "enable_thinking_animation",
+    "set-editor-fontsize": "font_size",
+    "set-editor-tabsize": "tab_size",
+    "set-terminal-shell": "shell",
+  }).forEach(([id, field]) => {
+    document.getElementById(id).addEventListener("change", (e) => {
+      const el = e.target;
+      const text = el.value.trim();
+      if (el.type !== "checkbox" && !text) return applyGeneralSettingsToModal(state.bootstrap?.general_settings || {});
+      saveSetting({ [field]: el.type === "checkbox" ? el.checked : field === "shell" ? text : Number(text) });
+    });
   });
+  document.querySelectorAll("#settings-overlay .seg-switch .seg-btn").forEach((btn) => btn.addEventListener("click", () => {
+    const value = (id) => document.getElementById(id).value;
+    saveSetting({
+      mode: value("set-agent-mode"),
+      perm_read: value("set-perm-read"),
+      perm_write: value("set-perm-write"),
+      perm_edit: value("set-perm-edit"),
+      perm_command: value("set-perm-command"),
+    });
+  }));
 
   document.getElementById("qo-search-input")?.addEventListener("input", (e) => renderQuickOpen(e.target.value));
   document.getElementById("qo-search-input")?.addEventListener("keydown", (e) => {
@@ -7752,13 +7914,6 @@ function bindEvents() {
     if (Array.from(document.querySelectorAll(".ctrl-anchor-wrap > .upward-popover, .ctx-anchor-wrap > .upward-popover")).some((p) => away(p) && !p.parentElement.contains(e.target))) closeAllComposerPopovers();
     const ac = document.getElementById("composer-autocomplete");
     if (away(ac) && e.target.id !== "composer-input") ac.classList.add("hidden");
-    const drawer = document.getElementById("composer-tasks-drawer");
-    const pill = document.getElementById("btn-ctx-tasks");
-    if (away(drawer) && !pill.contains(e.target)) {
-      drawer.classList.add("hidden");
-      pill.classList.remove("open");
-      syncChatBottomPadding();
-    }
   }, true);
   ["composer-input", "side-input"].forEach((id) => document.getElementById(id).addEventListener("input", closeAllComposerPopovers));
   document.addEventListener("click", (e) => {
@@ -8147,6 +8302,7 @@ async function boot() {
   } catch (err) {
     toast("Bridge warning: " + err.message);
   }
+  loadAutomationsPage().then((show) => show?.("news")).catch(() => {});
 
   const params = new URLSearchParams(window.location.search);
   const holdSplash = params.get("splash") === "hold";
@@ -8750,15 +8906,27 @@ async function stopShareTunnels() {
   $("btn-releases-refresh")?.addEventListener("click", () => openReleasesModal(true));
 
   $("btn-close-update-modal")?.addEventListener("click", () => $("update-modal")?.classList.add("hidden"));
+  // First click shows the changes, the second one installs exactly those.
+  let updateOffer = null;
   $("btn-run-update-now")?.addEventListener("click", async () => {
     const btn = $("btn-run-update-now");
     const sum = $("update-summary-text");
     const stepsEl = $("update-steps-list");
+    const approve = updateOffer;
+    updateOffer = null;
     if (btn) btn.disabled = true;
-    if (sum) sum.textContent = "Checking & pulling updates from GitHub...";
+    if (sum) sum.textContent = approve ? "Installing the changes..." : "Checking for updates...";
     try {
-      const r = await fetch("/api/update/run", { method: "POST" });
+      if (!approve) {
+        const offer = await fetch("/api/update/check").then((r) => r.json());
+        if (stepsEl) stepsEl.innerHTML = (offer.lines || []).map((l) => `<div class="parity-list-row"><span class="ag-row-desc">${escapeHtml(l)}</span></div>`).join("");
+        if (offer.available) updateOffer = offer.approve;
+        if (sum) sum.textContent = offer.available ? offer.title : offer.error || `Already up to date (${offer.version_before || "?"})`;
+        return;
+      }
+      const r = await fetch("/api/update/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approve }) });
       const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "not confirmed");
       if (sum) sum.textContent = `${d.ok ? "Completed" : "Finished with warnings"}: ${d.version_before || "?"} -> ${d.version_after || "?"}`;
       if (stepsEl) {
         const rows = (d.steps || []).map((s) => `
@@ -8773,7 +8941,10 @@ async function stopShareTunnels() {
     } catch (err) {
       if (sum) sum.textContent = `Update failed: ${err.message}`;
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = updateOffer ? "Install these changes" : "Check for updates";
+      }
     }
   });
 

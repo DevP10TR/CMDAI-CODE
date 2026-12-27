@@ -1089,7 +1089,8 @@ body.is-resizing-split canvas {
   display: block;
 }
 
-.main-stage.mode-split #view-chat.active {
+.main-stage.mode-split #view-chat.active,
+.main-stage.mode-split #view-automations.active {
   flex: 0 0 var(--split-chat-pct, 42%);
   min-width: 260px;
   max-width: calc(100% - 280px);
@@ -1104,6 +1105,60 @@ body.is-resizing-split canvas {
   height: 100%;
   background: var(--bg-card);
   overflow: hidden;
+}
+
+/* What a subagent or an automation did, like a chat, with its task below. */
+.run-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.run-chat {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.run-chat .msg-assistant-turn {
+  max-width: none;
+}
+
+.run-task {
+  flex-shrink: 0;
+  margin-top: 16px;
+  padding: 14px 18px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+}
+
+.run-task b {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.run-task p {
+  max-height: 110px;
+  margin-top: 6px;
+  overflow-y: auto;
+  font-size: 13.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#view-run.active,
+#view-subagent.active {
+  animation: paneIn 180ms ease-out;
+}
+
+@keyframes paneIn {
+  from { opacity: 0; transform: translateX(28px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #view-run.active,
+  #view-subagent.active { animation: none; }
 }
 
 /* ================= HIGHER OPTICAL CENTER HERO ================= */
@@ -3062,13 +3117,28 @@ p.mx-sub {
   overflow-wrap: anywhere;
 }
 
-.side-tool {
-  font-family: var(--font-mono);
-  font-size: 12px;
+.side-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.side-steps:empty {
+  display: none;
+}
+
+.side-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.side-note {
+  font-size: 13px;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .side-form {
@@ -4996,6 +5066,7 @@ p.mx-sub {
 
 /* ================= STANDALONE FULL-WINDOW EDITOR & STATUS BAR ================= */
 
+.main-stage.editor-maximized #view-automations,
 .main-stage.editor-maximized #view-chat {
   display: none !important;
 }
@@ -5516,31 +5587,68 @@ p.mx-sub {
   display: none;
 }
 
-.composer-tasks-drawer {
-  padding: 8px 12px 9px;
-  background: var(--bg-stage);
+/* --- Composer dock panel: tasks or pending file changes, one at a time --- */
+
+.composer-tasks-drawer,
+.composer-changes-bar {
+  padding: 10px 14px 8px;
   border-bottom: 1px solid var(--border-hairline);
-  border-radius: var(--r-lg) var(--r-lg) 0 0;
   animation: turnEnter 0.14s ease-out both;
 }
 
-.composer-tasks-drawer:not(.hidden) + .composer-context-strip {
+.composer-tasks-drawer:not(.hidden) + .composer-context-strip,
+.composer-changes-bar:not(.hidden) ~ .composer-context-strip {
   border-radius: 0;
 }
 
-.tasks-drawer-head {
+.tasks-drawer-head,
+.dock-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  margin-bottom: 5px;
+  gap: 8px;
+  min-height: 24px;
+  padding: 0 4px;
+  margin-bottom: 4px;
 }
 
-.composer-tasks-drawer .todo-bar-items {
-  max-height: 160px;
-  overflow-y: auto;
+.tasks-drawer-head,
+.dock-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tasks-drawer-head .pop-hint {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.dock-head-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.dock-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dock-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.dock-btn.solid {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .ctx-tasks-pill.open .tasks-pill-chev {
@@ -5551,53 +5659,69 @@ p.mx-sub {
   transition: transform 0.14s ease;
 }
 
-.todo-bar-head {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  cursor: pointer;
-  padding: 1px 0;
-}
-
-.todo-bar-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.todo-bar-chev {
-  font-size: 10px;
-  color: var(--text-muted);
-}
-
-.todo-bar-items {
+.todo-bar-items,
+.dock-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  margin-top: 5px;
-  max-height: 116px;
+  max-height: min(122px, 24vh);
   overflow-y: auto;
-}
-
-.composer-todo-bar.collapsed .todo-bar-items {
-  display: none;
 }
 
 .todo-bar-row {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--text-primary);
+  align-items: flex-start;
+  gap: 9px;
+  padding: 3px 4px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+
+.todo-bar-row svg {
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .todo-bar-row.done {
   color: var(--text-muted);
-  text-decoration: line-through;
+}
+
+.todo-bar-row .task-fill {
+  fill: var(--text-muted);
+  stroke: none;
+}
+
+.todo-bar-row .task-check {
+  stroke: var(--bg-card);
+  stroke-width: 1.8;
+}
+
+.todo-bar-row.active {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.todo-bar-row.active svg {
+  stroke: var(--text-primary);
+}
+
+.todo-bar-row .task-track {
+  opacity: 0.22;
+}
+
+.task-spin {
+  animation: taskSpin 0.9s linear infinite;
+}
+
+@keyframes taskSpin {
+  to { transform: rotate(360deg); }
 }
 
 .composer-approval-bar {
@@ -5637,107 +5761,83 @@ p.mx-sub {
   gap: 6px;
 }
 
-/* --- Pending agent file changes (review panel, mirrors the todo bar) --- */
-
-.composer-changes-bar {
-  margin-bottom: 8px;
-  padding: 9px 12px;
-  border-radius: var(--r-md);
-  background: var(--bg-card);
-  border: 1px solid var(--accent-blue-border);
-  box-shadow: var(--shadow-pop);
-  animation: turnEnter 0.15s ease-out both;
-}
-
-.changes-head {
+.change-row {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 9px;
+  min-height: 28px;
+  padding: 0 4px;
+  border-radius: var(--r-sm);
 }
 
-.changes-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
+.change-row:hover,
+.change-row:focus-within {
+  background: var(--bg-subtle);
 }
 
-.changes-sub {
+.change-kind {
+  flex: 0 0 14px;
+  text-align: center;
+  font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 600;
+}
+
+.change-kind.new {
+  color: var(--accent-green);
+}
+
+.change-kind.modified {
   color: var(--text-muted);
 }
 
-.changes-head-actions {
-  display: flex;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.changes-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-max-height: 140px;
-  overflow-y: auto;
-}
-
-.change-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 6px;
-  border-radius: var(--r-sm);
-  background: var(--bg-stage);
-  border: 1px solid var(--border-hairline);
-}
-
-.change-row .change-path {
+.change-path {
   flex: 1 1 auto;
   min-width: 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.change-badge {
-  flex: 0 0 auto;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--border-hairline);
-  color: var(--text-secondary);
+.change-name {
+  font-size: 12.5px;
+  color: var(--text-primary);
 }
 
-.change-badge.new {
-  color: var(--accent-green);
-  border-color: var(--accent-green);
-}
-
-.change-badge.modified {
-  color: var(--accent-blue);
-  border-color: var(--accent-blue-border);
+.change-dir {
+  margin-left: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .change-stats {
   flex: 0 0 auto;
   display: inline-flex;
-  gap: 5px;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .change-actions {
   flex: 0 0 auto;
-  display: inline-flex;
-  gap: 4px;
+  display: none;
+  gap: 2px;
 }
 
+.change-row:hover .change-actions,
+.change-row:focus-within .change-actions {
+  display: inline-flex;
+}
+
+@media (hover: none) {
+  .change-actions {
+    display: inline-flex;
+  }
+}
+
+.composer-tasks-drawer.hidden,
 .composer-approval-bar.hidden,
 .composer-changes-bar.hidden {
   display: none;
@@ -6196,6 +6296,7 @@ body.no-anim *, body.no-anim *::before, body.no-anim *::after {
   }
 
   /* Full-screen Sub-Apps instead of cramped 50/50 split */
+  .main-stage.mode-split #view-automations.active,
   .main-stage.mode-split #view-chat.active {
     display: none !important;
   }
@@ -8343,14 +8444,9 @@ html[data-theme="dark"] .spectate-live-pill.ended {
   font-weight: 600;
 }
 
-.np-tabs,
-.appearance-tabs {
+.np-tabs {
   align-self: flex-start;
   width: fit-content;
-}
-
-.appearance-tabs {
-  margin-bottom: 20px;
 }
 
 .np-field {
@@ -8412,6 +8508,14 @@ html[data-theme="dark"] .spectate-live-pill.ended {
   font-size: 12.5px;
   color: var(--text-muted);
   overflow-wrap: anywhere;
+}
+
+.np-foot span {
+  flex: 1;
+}
+
+.np-foot .hidden {
+  display: none;
 }
 
 .np-foot button {
