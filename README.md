@@ -34,3 +34,4 @@ start. On GitHub the automations run in one private repository of your own, `CMD
 | `background.py` | The Windows Task Scheduler entry and the message when a run is done |
 | `cloud.py`, `cloud_runner.py` | Running on GitHub |
 | `window.py`, `style.py` | The `/automations` windows |
+| `review.py` | The diff editor with the changes of a run |

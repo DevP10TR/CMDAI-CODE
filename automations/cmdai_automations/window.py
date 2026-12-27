@@ -15,7 +15,6 @@ import webbrowser
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from rich.cells import cell_len, chop_cells
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -55,21 +54,13 @@ _HELP: Dict[str, str] = {
     "apply": "Ask you before it saves its changes, or save them by itself.",
     "notify": "Windows shows you a message when it finishes.",
     "view": "Opens the diff editor. There you save or reject the changes.",
-    "apply-now": "Puts the agent's changes into your project.",
-    "apply-mine": "Saves the changes. Where both of you changed a line, yours stays.",
-    "apply-theirs": "Saves the changes. Where both of you changed a line, the agent's stays.",
-    "reject": "Throws the changes away. Your project stays as it is.",
-    "background": "Windows then starts automations by itself. The computer must be on.",
     "f-name": "The name you see in the list and in messages.",
     "f-prompt": "Say in your own words what the agent should do.",
-    "more": "What it may do, when it asks you, and the message at the end.",
     # Buttons
     "edit": "Change its name, task, time and settings.",
     "improve": "The AI model corrects the task above and gives it a fitting name.",
     "original": "Takes back what CMDAI CODE wrote.",
     "web": "Shows this run on github.com.",
-    "switch": "",
-    "back": "",
     "no": "",
     "yes": "",
     "create": "Saves the new automation. You can change everything later.",
@@ -79,6 +70,7 @@ _HELP: Dict[str, str] = {
     "chat": "Opens this run as a chat with everything it did. You can continue the work there.",
     "pause": "It stops starting by itself until you press Resume.",
     "resume": "It starts by itself again at its time.",
+    "report": "What the agent said at the end. The arrows scroll it.",
     "undo": "Takes these changes out of your project again.",
     "delete": "Deletes this automation and its results. Your project stays.",
 }
@@ -627,7 +619,7 @@ class _TimeModal(ModalScreen[Optional[str]]):
 
 
 # Settings that are only on or off.
-_SWITCHES = {"background", "notify", "more"}
+_SWITCHES = {"notify"}
 
 
 class _Rows(OptionList):
@@ -645,7 +637,7 @@ class _Rows(OptionList):
         self.notes: Dict[str, str] = _HELP
 
     def action_switch(self) -> None:
-        if self.key in _SWITCHES or self.id == "files":
+        if self.key in _SWITCHES:
             self.screen.switch(self.key)
 
     def put(self, items: List[Tuple[str, str, str]], keep: str = "", notes: Optional[Dict[str, str]] = None) -> None:
@@ -668,7 +660,7 @@ class _Rows(OptionList):
     def _line(self, index: int) -> Text:
         key, name, value = self.items[index]
         active = self.has_focus and index == self.highlighted
-        if active and self.id != "files":
+        if active:
             value = f"‹ {value} ›" if key in _SWITCHES else f"{value} ↵".strip()
         width = (self.size.width or 80) - 2
         room = max(8, width - len(name) - 6)
@@ -802,6 +794,10 @@ class _Section(Static):
         self.update(line)
 
 
+# Diff editors that were opened, by run.
+_EDITORS: Dict[str, Any] = {}
+
+
 class _Page(ModalScreen[Any]):
     """A full screen that looks like /settings, plus what can be done to one
     automation from the list and from its own page alike."""
@@ -869,7 +865,11 @@ class _Page(ModalScreen[Any]):
         return _HELP.get(focused.key if isinstance(focused, _Button) else focused.id or "", "") if focused else ""
 
     def footer(self, text: Text, hints: str) -> None:
-        self.query_one("#automations-help", Static).update(Text(self._working, style=_TEXT) if self._working else text)
+        if self._working:
+            text = Text(self._working, style=_TEXT)
+        line = self.query_one("#automations-help", Static)
+        line.update(text)
+        line.display = bool(text.plain)  # No empty line above the buttons.
         self.query_one("#automations-hints", Static).update(Text(hints, style=_MUTED))
 
     @on(OptionList.OptionHighlighted)
@@ -989,20 +989,6 @@ class _Page(ModalScreen[Any]):
             self.say("Started. It keeps running if you close CMDAI CODE.")
             self.redraw()
 
-    def decide(self, choice: str) -> bool:
-        """Save or reject the waiting changes. True when nothing is left to decide."""
-        run = au.pending_run(self.target())
-        if run is None:
-            return True
-        if choice == "reject":
-            done = self._try(au.reject_run, run.id)
-        else:
-            done = self._try(au.apply_run, run.id, conflict={"apply-mine": "mine", "apply-theirs": "theirs"}.get(choice, ""))
-        if done is not None:
-            self.say("Both you and the agent changed the same lines. Choose which version to keep."
-                     if done.conflicts else au.outcome_text(done))
-        return done is not None and not done.conflicts
-
     def delete(self) -> None:
         a = au.get_automation(self.target())
         if a is None:
@@ -1025,42 +1011,15 @@ def _running_text(run: au.Run) -> str:
     return f"Running, {au.format_duration(run.seconds)}{' on GitHub' if run.remote else ''}"
 
 
-def _decisions(run: au.Run) -> List[Tuple[str, str]]:
-    """What can be done with changes that wait."""
-    if run.apply_state != "pending":
-        return []
-    if run.conflicts:
-        return [("apply-mine", "Save, keep my version"), ("apply-theirs", "Save, use the agent's version"),
-                ("reject", "Reject")]
-    return [("apply-now", "Save to my project"), ("reject", "Reject")]
+class _Report(RichLog, can_focus=True):
+    """What the agent said at the end. A long one scrolls with the arrows, which leave it at both ends."""
 
+    BINDINGS = [Binding("up", "move(-1)", "", show=False), Binding("down", "move(1)", "", show=False)]
+    MOST = 12  # lines
 
-def _diff_lines(diff: str) -> List[Tuple[str, int, str]]:
-    """A unified diff as (kind, line number, text), kind being "+", "-", " " or "gap"."""
-    lines: List[Tuple[str, int, str]] = []
-    old = new = 0
-    for line in diff.split("\n")[2:]:  # The first two only repeat the file name.
-        place = re.match(r"@@ -(\d+)\S* \+(\d+)\S* @@", line)
-        if place:
-            old, new = int(place[1]), int(place[2])
-            if lines:
-                lines.append(("gap", 0, ""))
-        elif line[:1] == "-":
-            lines.append(("-", old, line[1:]))
-            old += 1
-        else:
-            lines.append((line[:1] or " ", new, line[1:]))
-            new += 1
-            old += line[:1] != "+"
-    return lines
-
-
-class _Diff(RichLog, can_focus=True):
-    """The changes in one file. Arrows scroll, and leave it at both ends."""
-
-    BINDINGS = [Binding("up", "move(-1)", "", show=False), Binding("down", "move(1)", "", show=False),
-                Binding("left", "files", "", show=False)]
-    LOOK = {"+": ("#aff5b4 on #0f2a1a", "+"), "-": ("#ffc1ba on #2f1517", "-"), " ": (_TEXT, " ")}
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(auto_scroll=False, min_width=10, **kwargs)
+        self.text = ""
 
     def action_move(self, step: int) -> None:
         at_end = self.scroll_y >= self.max_scroll_y if step > 0 else self.scroll_y <= 0
@@ -1069,231 +1028,33 @@ class _Diff(RichLog, can_focus=True):
         else:
             self.scroll_relative(y=step, animate=False)
 
-    def action_files(self) -> None:
-        self.screen.query_one("#files").focus()
+    def show(self, text: str) -> None:
+        if text != self.text:  # Drawn every second, and must not jump back to its top.
+            self.text = text
+            self._draw()
 
-    def show(self, lines: List[Tuple[str, int, str]]) -> None:
+    def on_resize(self, _event: events.Resize) -> None:
+        self._draw()
+
+    def _draw(self) -> None:
+        width = self.size.width - 4
+        if width < 10:
+            return
+        lines = Text(self.text, style=_TEXT).wrap(self.app.console, width)
         self.clear()
-        digits = max([len(str(number)) for _, number, _ in lines] or [1])
-        room = max(10, self.scrollable_content_region.width - digits - 4)
-        for kind, number, text in lines:
-            if kind == "gap":
-                self.write(Text(f"{'⋯':>{digits + 1}}", style=_MUTED))
-                continue
-            style, sign = self.LOOK[kind]
-            for index, piece in enumerate(chop_cells(text.expandtabs(4), room) or [""]):
-                line = Text(no_wrap=True)
-                line.append(f"{number if not index else '':>{digits + 1}} ", style=_MUTED)
-                line.append(f"{sign if not index else ' '} {piece}{' ' * (room - cell_len(piece))}", style=style)
-                self.write(line)
-        self.scroll_home(animate=False)
+        for line in lines:
+            self.write(Text("  ").append_text(line))
+        self.styles.height = min(len(lines), self.MOST)
+        self.can_focus = len(lines) > self.MOST
 
 
-class _ResultModal(_Page):
-    """What one run left behind: its report and every changed file, to save or reject."""
-
-    BINDINGS = [Binding(key, f"scroll_diff('{key}')", "", show=False, priority=True) for key in ("pageup", "pagedown")]
-
-    def __init__(self, run: au.Run) -> None:
-        super().__init__()
-        self.run_id, self.automation_id = run.id, run.automation_id
-        self.diffs = {path: diff if diff.startswith("(") else _diff_lines(diff) for path, diff in au.run_diff(run).items()}
-        self._drawn: Any = None
-
-    def target(self) -> str:
-        return self.automation_id
-
-    def compose(self) -> ComposeResult:
-        yield from self._tabs(create=False)
-        with Vertical(id="automations-body"), Vertical(id="automations-column"):
-            with Horizontal(id="automations-head"):
-                yield Static("", id="automations-title")
-                yield Static(Text("esc", style=_MUTED), id="automations-esc")
-            with Horizontal(id="result"):
-                with VerticalScroll(id="automations-scroll", can_focus=False):
-                    yield _Rows(id="files")
-                with Vertical(id="result-view"):
-                    yield Static("", id="result-name")
-                    yield _Diff(id="diff", auto_scroll=False, min_width=10)
-            with Vertical(id="automations-footer"):
-                yield Static("", id="automations-help")
-                with Horizontal(id="automations-buttons"):
-                    for key in ("apply-now", "apply-mine", "apply-theirs", "reject", "undo", "chat", "web"):
-                        yield _Button(key)
-                yield _Button("back", wide=True)
-                yield Static("", id="automations-hints")
-
-    def on_mount(self) -> None:
-        self.query_one("#b-back", _Button).show("Back")
-        super().on_mount()
-        files = self.query_one("#files", _Rows)
-        files.highlighted = 1 if self.diffs else 0
-        files.focus()
-
-    def on_resize(self) -> None:
-        self.set_class(self.size.height < 34, "is-small")
-        self._drawn = None
-        self.call_after_refresh(self.redraw)
-
-    def redraw(self) -> None:
-        run = au.get_run(self.run_id)
-        if run is None:
-            self.dismiss(None)
-            return
-        self.query_one("#automations-title", Static).update(Text(
-            f"{run.name}, {au.format_when(run.started_at)}", style=_DIM))
-        items, notes = [("", "Report", "")], {"": "What the agent says about it."}
-        kinds = {"A": "New file", "D": "Deleted", "M": "Changed"}
-        for item in run.changed_files:
-            path, lines = item["path"], self.diffs.get(item["path"])
-            name = path.rpartition("/")[2]
-            count = "" if not isinstance(lines, list) else \
-                f"+{sum(kind == '+' for kind, _, _ in lines)} -{sum(kind == '-' for kind, _, _ in lines)}"
-            items.append((path, name if len(name) < 19 else f"{name[:17]}…", count))
-            notes[path] = f"{kinds.get(item['status'], 'Changed')}: {path}"
-        self.query_one("#files", _Rows).put(items, notes=notes)
-        offered = dict(_decisions(run))
-        for key in ("apply-now", "apply-mine", "apply-theirs", "reject"):
-            self.query_one(f"#b-{key}", _Button).show(offered.get(key, ""))
-        newest = au.list_runs(run.automation_id)[0].id == run.id
-        self.query_one("#b-undo", _Button).show("Undo" if run.apply_state == "applied" and newest else "")
-        self.query_one("#b-chat", _Button).show("Open chat" if run.status not in ("running", "skipped") else "")
-        self.query_one("#b-web", _Button).show("Open on GitHub" if run.remote else "")
-        shown = [b for b in self.query(_Button) if b.display and not b.wide]
-        self.query_one("#automations-buttons").display = bool(shown)
-        for button in shown:
-            button.set_class(button is shown[0], "is-first")
-        if self.focused is not None and not self.focused.display:
-            self.query_one("#b-back").focus()
-        self._draw_file(run)
-        self.summary()
-
-    def _draw_file(self, run: au.Run) -> None:
-        key, view = self.query_one("#files", _Rows).key, self.query_one("#diff", _Diff)
-        if (key, run.status) == self._drawn or not view.size.width:
-            return
-        self._drawn = (key, run.status)
-        self.query_one("#result-name", Static).update(Text(key or "Report", style="bold #e6edf3", no_wrap=True, overflow="ellipsis"))
-        lines = self.diffs.get(key)
-        if key and isinstance(lines, list) and lines:
-            view.show(lines)
-            return
-        view.clear()
-        if key:
-            text = "This is not a text file, so its lines cannot be shown." if lines else "This file is empty."
-        else:
-            report = [re.sub(r"\*\*|`|^#+ ", "", run.report, flags=re.M).strip()]
-            if run.changes:
-                report.append("What changed\n" + "\n".join(f"- {re.sub('[*`]', '', change)}" for change in run.changes))
-            text = "\n\n".join(part for part in report if part) or au.outcome_text(run)
-        for line in Text(text, style="#e6edf3").wrap(self.app.console, max(10, view.scrollable_content_region.width - 2)):
-            view.write(Text(" ").append_text(line))
-        view.scroll_home(animate=False)
-
-    def summary(self) -> None:
-        run = au.get_run(self.run_id)
-        if run is None:
-            return
-        text = self.description() if isinstance(self.focused, _Button) and self.focused.key != "back" else \
-            f"{au.outcome_text(run)}. Took {au.format_duration(run.seconds)}."
-        self.footer(Text(text, style=_TEXT, no_wrap=True, overflow="ellipsis"), "↑↓ Move   → Lines   ← Files   PgUp PgDn Scroll   Enter Choose   Esc Back")
-
-    @on(OptionList.OptionHighlighted, "#files")
-    def _another_file(self) -> None:
-        run = au.get_run(self.run_id)
-        if run is not None:
-            self._draw_file(run)
-
-    @on(OptionList.OptionSelected, "#files")
-    def _into_file(self, event: OptionList.OptionSelected) -> None:
-        event.stop()
-        self.query_one("#diff").focus()
-
-    def switch(self, _key: str) -> None:
-        self.query_one("#diff").focus()
-
-    def action_scroll_diff(self, key: str) -> None:
-        view = self.query_one("#diff", _Diff)
-        (view.scroll_page_up if key == "pageup" else view.scroll_page_down)(animate=False)
-
-    def press(self, key: str) -> None:
-        if key == "web":
-            webbrowser.open(au.get_run(self.run_id).remote)
-        elif key == "chat":
-            self.dismiss("chat")
-        elif key == "undo":
-            if self._try(au.undo_run, self.run_id):
-                self.say("Undone. Your project is as it was before.")
-            self.redraw()
-        elif key == "back" or self.decide(key):
-            self.dismiss(None)
-        else:
-            self.redraw()
-
-    def action_dismiss_modal(self) -> None:
-        self.dismiss(None)
-
-    show_mine = action_switch_tab = action_dismiss_modal
-
-
-class _BackgroundModal(ModalScreen[None]):
-    """What the background start is, whether it works, and its switch."""
-
-    BINDINGS = [Binding("escape", "close", "Back", priority=True)]
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="modal-dialog", classes="automations-dialog automation-pick"):
-            with Horizontal(id="modal-header"):
-                yield Static(Text("Start automations when CMDAI CODE is closed", style="bold white"), id="modal-title")
-                yield Static("[dim]esc[/]", id="modal-esc")
-            yield Static("", id="background-text")
-            yield _Button("switch", wide=True)
-            yield _Button("back", wide=True)
-
-    def on_mount(self) -> None:
-        self.query_one("#b-back", _Button).show("Back")
-        background.enabled(refresh=True)
-        self.redraw()
-        # A second Enter by mistake must not turn it off.
-        self.query_one("#b-back" if background.enabled() else "#b-switch").focus()
-        self.set_interval(2.0, self.redraw)
-
-    def redraw(self, problem: str = "") -> None:
-        on, checked = background.enabled(), background.last_check()
-        text = Text()
-        for name, value in (
-            ("Now", "On" if on else "Off, they start only while CMDAI CODE is open"),
-            ("Last check", au.format_when(checked) if checked else "not yet"),
-            ("Next start", self._next()),
-        ):
-            text.append(f"{name:<12}", style=_DIM)
-            text.append(f"{value}\n", style="#e6edf3")
-        text.append("\nOnce a minute Windows looks whether an automation should start. For that this adds one entry to the "
-                    "Windows Task Scheduler, named CMDAI CODE automations. Turning it off removes the entry.\n\n"
-                    "The computer must be on and not asleep, and you must be signed in.", style=_TEXT)
-        if problem:
-            text.append(f"\n\n{problem}", style=_ERROR)
-        self.query_one("#background-text", Static).update(text)
-        self.query_one("#b-switch", _Button).show("Turn off" if on else "Turn on")
-
-    @staticmethod
-    def _next() -> str:
-        coming = [a for a in au.list_automations() if a.enabled and a.next_run_at and a.where == "local"]
-        first = min(coming, key=lambda a: a.next_run_at, default=None)
-        return f"{first.name}, {au.format_when(first.next_run_at)}" if first else "nothing is planned on this computer"
-
-    def press(self, key: str) -> None:
-        if key == "back":
-            self.dismiss(None)
-            return
-        try:
-            background.disable() if background.enabled(refresh=True) else background.enable()
-            self.redraw()
-        except Exception as exc:
-            self.redraw(str(exc))
-
-    def action_close(self) -> None:
-        self.dismiss(None)
+def _report_text(run: au.Run) -> str:
+    parts = [re.sub(r"\*\*|`|^#+ ", "", run.report, flags=re.M).strip() or f"{au.outcome_text(run)}."]
+    if run.changes:
+        parts.append("What changed\n" + "\n".join(f"- {re.sub('[*`]', '', change)}" for change in run.changes))
+    if run.check_output:
+        parts.append(f"Tests: {run.check_output.splitlines()[0]}")
+    return "\n\n".join(parts)
 
 
 class _QuestionModal(ModalScreen[bool]):
@@ -1345,8 +1106,6 @@ class AutomationsModal(_Page):
             with VerticalScroll(id="automations-scroll", can_focus=False):
                 yield _Section("My automations")
                 yield _Rows(id="mine")
-                yield _Section("This computer", id="computer-title")
-                yield _Rows(id="computer")
             with Vertical(id="automations-footer"):
                 yield Static("", id="automations-help")
                 yield Static("", id="automations-hints")
@@ -1379,17 +1138,10 @@ class AutomationsModal(_Page):
             else:
                 notes[a.id] = au.describe_schedule(a.schedule) + ("." if run else ". Not run yet.")
         self.query_one("#mine", _Rows).put(items or [("new", "Create your first automation", "")], notes=notes)
-        on, checked = background.enabled(), background.last_check()
-        self.query_one("#computer", _Rows).put(
-            [("background", "Start automations when CMDAI CODE is closed", "On" if on else "Off")],
-            notes={"background": f"Windows looks every minute. Last time {au.format_when(checked)}." if on and checked
-                   else _HELP["background"]})
-        for part in ("#computer-title", "#computer"):
-            self.query_one(part).display = background.supported()
         self.summary()
 
     def summary(self) -> None:
-        self.footer(Text(self.description(), style=_TEXT), "↑↓ Move   Enter Open   ←→ On or off   Tab New automation   Esc Close")
+        self.footer(Text(self.description(), style=_TEXT), "↑↓ Move   Enter Open   Tab New automation   Esc Close")
 
     @on(OptionList.OptionSelected)
     def _selected(self, event: OptionList.OptionSelected) -> None:
@@ -1397,14 +1149,8 @@ class AutomationsModal(_Page):
         choice = str(event.option.id)
         if choice == "new":
             self.action_switch_tab()
-        elif choice == "background":
-            self.open_over(_BackgroundModal(), lambda _: self.redraw())
         else:
             self._open(choice)
-
-    def switch(self, _key: str) -> None:
-        self._try(background.disable if background.enabled(refresh=True) else background.enable)
-        self.redraw()
 
     def action_switch_tab(self) -> None:
         """Open the other tab. What was typed there before is still in it."""
@@ -1466,6 +1212,9 @@ class _DetailModal(_Page):
                 yield Static("", id="live")
                 yield _Section("Waiting for you", id="waiting-title")
                 yield _Rows(id="waiting")
+                yield _Section("Last report", id="last-title")
+                yield _Report(id="report")
+                yield _Rows(id="last")
                 yield _Section("History", id="runs-title")
                 yield _Rows(id="runs")
             with Vertical(id="automations-footer"):
@@ -1504,6 +1253,16 @@ class _DetailModal(_Page):
         waiting = au.pending_run(a.id)
         count = len(waiting.changed_files) if waiting else 0
         self._fill_rows("waiting", [("view", "View changes", f"{count} file{'' if count == 1 else 's'}")] if waiting else [])
+        last = au.last_result(a.id)
+        report = self.query_one("#report", _Report)
+        report.display = last is not None
+        if last is not None:
+            report.show(_report_text(last))
+        self._fill_rows("last", [row for row, wanted in (
+            (("undo", "Undo changes", ""), last.apply_state == "applied"),
+            (("chat", "Open chat", ""), True),
+            (("web", "Open on GitHub", ""), bool(last.remote)),
+        ) if wanted] if last else [])
         past = [r for r in runs if r.status != "running"][:5]
         self._fill_rows("runs", [(r.id, au.format_when(r.started_at), "Skipped" if r.status == "skipped" else
                                   f"{r.status.capitalize()}, {au.format_duration(r.seconds)}") for r in past],
@@ -1528,19 +1287,48 @@ class _DetailModal(_Page):
     @on(OptionList.OptionSelected)
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        key = str(event.option.id)
-        run = au.pending_run(self.automation_id) if key == "view" else au.get_run(key)
+        key, last = str(event.option.id), au.last_result(self.automation_id)
+        if key == "view":
+            self._review(au.pending_run(self.automation_id))
+        elif key == "chat" and last:
+            self.dismiss(("chat", last.id))
+        elif key == "web" and last:
+            webbrowser.open(last.remote)
+        elif key == "undo" and last:
+            if self._try(au.undo_run, last.id):
+                self.say("Undone. Your project is as it was before.")
+            self.redraw()
+        else:
+            run = au.get_run(key)
+            if run and run.changed_files and (run.apply_state == "pending" or last and last.id == run.id):
+                self._review(run)
+            else:
+                self.say("There are no changes to show. Only the last run keeps its report and files.")
+
+    def _review(self, run: Optional[au.Run]) -> None:
+        """Show the changes in the diff editor, in its own window like /diff."""
+        from . import review
+
         if run is None:
             self.redraw()
             return
+        opened = _EDITORS.get(run.id)
+        if opened is not None and opened.poll() is None:
+            self.say("The diff editor is already open in another window.")
+            return
+        open_window = getattr(self.app, "_spawn_terminal_window", None)
+        if os.name == "nt" and open_window is not None:
+            _EDITORS[run.id] = self._try(open_window, review.__file__, f"{run.name}: changes", run.id)
+            if _EDITORS[run.id] is not None:
+                self.say("The changes are open in the diff editor.")
+                return
 
-        def _closed(answer: Optional[str]) -> None:
-            if answer == "chat":
-                self.dismiss(("chat", run.id))
-            else:
-                self.redraw()
+        def _closed(text: Optional[str]) -> None:
+            if text:
+                self.say(text)
+            self.redraw()
 
-        self.app.push_screen(_ResultModal(run), _closed)
+        self.app.push_screen(review.ReviewScreen(run.id), _closed)
 
     def _edit(self, connect: bool = False) -> None:
         def _closed(answer: Any) -> None:
@@ -1602,7 +1390,7 @@ class AutomationFormModal(_Page):
             self._load(unfinished["values"])
             self.touched = set(unfinished["touched"])
         self.problem = self.note = ""
-        self.busy = self.more = False
+        self.busy = False
         self.original: Optional[Dict[str, str]] = None  # what the user wrote, before CMDAI CODE improved it
 
     def _load(self, values: Dict[str, Any]) -> None:
@@ -1708,10 +1496,8 @@ class AutomationFormModal(_Page):
 
         how = [("workdir", "Project folder", v["workdir"]), ("where", "Where it runs", self._places()[v["where"]]),
                ("model", "AI model", v["model"].rsplit("/", 1)[-1] or "the one set in the app"),
-               ("more", "More settings", "Hide" if self.more else "Show")]
-        if self.more:
-            how += [choice("access")] + ([choice("apply")] if v["access"] != "read" else []) + [
-                ("notify", "Tell me when it is done", "On" if v["notify"] else "Off")]
+               choice("access")] + ([choice("apply")] if v["access"] != "read" else []) + [
+                   ("notify", "Tell me when it is done", "On" if v["notify"] else "Off")]
         self.query_one("#how", _Rows).put(how, keep)
         self._draw_buttons(a)
         self.summary()
@@ -1816,9 +1602,7 @@ class AutomationFormModal(_Page):
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         event.stop()
         key = str(event.option.id)
-        if key == "more":
-            self.switch(key)
-        elif key == "where" and not self.is_new:
+        if key == "where" and not self.is_new:
             self._choose_place()
         elif key == "days" and self.when["repeat"] == "days":
             self._ask(_PickModal("On which days", _WEEK, self.when["days"], many=True),
@@ -1833,11 +1617,29 @@ class AutomationFormModal(_Page):
         elif key == "time":
             self._ask(_TimeModal(self.when["time"]), lambda time: time and self._set("time", time))
         elif key == "workdir":
-            self._ask(_FolderModal(self.values["workdir"]), lambda folder: folder and self._set("workdir", folder))
+            self._choose_folder()
         elif key != "cron":
             title = next(name for k, name, _ in event.option_list.items if k == key)
             self._ask(_PickModal(title, self._names(key), self._value(key) or "auto", notes=_VALUE_HELP.get(key)),
                       lambda new: new is not None and self._picked(key, new))
+
+    def _choose_folder(self) -> None:
+        """The folder window of Windows, or our own list where there is none."""
+        def _chosen(folder: Optional[str]) -> None:
+            if folder is None:
+                self._ask(_FolderModal(self.values["workdir"]), _chosen_here)
+            else:
+                _chosen_here(folder)
+
+        def _chosen_here(folder: Optional[str]) -> None:
+            if folder:
+                self._set("workdir", folder)
+
+        if not background.supported():
+            _chosen(None)
+            return
+        start = self.values["workdir"]
+        self._in_background("Choose the folder in the Explorer window.", lambda: background.ask_folder(start), _chosen)
 
     def _picked(self, key: str, new: str) -> None:
         if key == "check":
@@ -1957,11 +1759,7 @@ class AutomationFormModal(_Page):
     # ---------------------------------------------------- filled by a model
 
     def switch(self, key: str) -> None:
-        if key == "more":
-            self.more = not self.more
-            self.redraw(key)
-        else:
-            self._set(key, "off" if self.values[key] else "on")
+        self._set(key, "off" if self.values[key] else "on")
 
     def _texts(self) -> Dict[str, str]:
         return {"name": self.query_one("#f-name", Input).value, "prompt": self.query_one("#f-prompt", TextArea).text}

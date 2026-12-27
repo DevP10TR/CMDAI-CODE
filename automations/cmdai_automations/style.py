@@ -55,7 +55,7 @@ STYLE = """
     width: 76;
 }
 
-#background-text, #request-note {
+#request-note {
     height: auto;
     padding: 0 1;
     margin-bottom: 1;
@@ -76,7 +76,7 @@ STYLE = """
 }
 
 /* Automations pages: the look of /settings. */
-AutomationsModal, AutomationFormModal, _DetailModal, _ResultModal {
+AutomationsModal, AutomationFormModal, _DetailModal {
     width: 100%;
     height: 100%;
     align: center top;
@@ -204,43 +204,19 @@ _Rows, _Rows:focus {
     margin-left: 0;
 }
 
-/* The report and the changed files of one run. */
-_ResultModal #automations-column {
-    max-width: 150;
-}
-
-#result {
-    height: 1fr;
-}
-
-_ResultModal #automations-scroll {
-    width: 34;
-    border-right: solid #21262d;
-}
-
-#result-view {
-    width: 1fr;
-    padding-left: 1;
-}
-
-#result-name {
-    height: 2;
-    padding: 0 1;
-}
-
-#diff {
-    height: 1fr;
+/* What the agent said at the end of the last run. */
+#report {
+    height: 1;
+    margin-bottom: 1;
     background: transparent;
     border: none;
     padding: 0;
     scrollbar-size-vertical: 1;
     scrollbar-color: #30363d;
-    scrollbar-color-hover: #484f58;
-    scrollbar-color-active: #484f58;
     scrollbar-background: #000000;
 }
 
-#diff:focus {
+#report:focus {
     scrollbar-color: #58a6ff;
 }
 

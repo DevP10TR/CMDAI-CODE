@@ -694,25 +694,6 @@ def reject_run(run_id: str) -> Run:
     return _update_run(run_id, apply_state="rejected", conflicts=[]) or run
 
 
-def run_diff(run: Run) -> Dict[str, str]:
-    """Unified diff per changed file."""
-    import difflib
-
-    folder = _run_dir(run.id)
-    out: Dict[str, str] = {}
-    for item in run.changed_files:
-        rel = item["path"]
-        old, new = _read(folder / "base" / rel) or b"", _read(folder / "new" / rel) or b""
-        if b"\0" in old or b"\0" in new:
-            out[rel] = "(binary file)"
-            continue
-        out[rel] = "\n".join(difflib.unified_diff(
-            old.decode("utf-8", "replace").splitlines(), new.decode("utf-8", "replace").splitlines(),
-            f"a/{rel}", f"b/{rel}", lineterm="",
-        ))
-    return out
-
-
 # --------------------------------------------------------------------- run
 
 
@@ -955,6 +936,21 @@ def _prune_runs(automation_id: str) -> None:
     old = [r for r in list_runs(automation_id)[_KEEP_RUNS:] if r.apply_state != "pending" and r.status != "running"]
     for run in old:
         _rmtree(_run_dir(run.id))
+    # The history keeps one line per run. Only the newest one keeps its report and files.
+    ended = [r for r in list_runs(automation_id) if r.status not in ("running", "skipped")]
+    for run in ended[1:]:
+        if run.apply_state == "pending":
+            continue
+        for name in ("base", "new", "backup"):
+            _rmtree(_run_dir(run.id) / name)
+        (_run_dir(run.id) / "chat.json").unlink(missing_ok=True)
+        if run.report or run.changes or run.check_output or run.steps:
+            _update_run(run.id, report="", changes=[], check_output="", steps=[])
+
+
+def last_result(automation_id: str) -> Optional[Run]:
+    """The newest run that ended, the only one with a report."""
+    return next((r for r in list_runs(automation_id) if r.status not in ("running", "skipped")), None)
 
 
 # ---------------------------------------------------------------- starting
