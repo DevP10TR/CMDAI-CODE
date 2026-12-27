@@ -55,6 +55,21 @@ STYLE = """
     width: 76;
 }
 
+#background-text, #request-note {
+    height: auto;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#question-scroll {
+    height: auto;
+    max-height: 20;
+}
+
+#request-text {
+    margin: 0 1 1 1;
+}
+
 #folder-path {
     height: auto;
     margin-bottom: 1;
@@ -116,7 +131,7 @@ AutomationsModal, AutomationFormModal, _WatchModal {
     padding: 0 1;
 }
 
-#f-name, #f-name:focus, #f-answer, #f-answer:focus {
+#f-name, #f-name:focus {
     width: 1fr;
     height: 1;
     min-height: 1;
@@ -128,7 +143,7 @@ AutomationsModal, AutomationFormModal, _WatchModal {
     color: #e6edf3;
 }
 
-#f-name:focus, #f-answer:focus {
+#f-name:focus {
     background: #1c2430;
 }
 
@@ -172,12 +187,6 @@ _Rows, _Rows:focus {
 
 #f-prompt:focus {
     background: #161b22;
-}
-
-#form-question {
-    height: auto;
-    padding: 0 2;
-    color: #e6edf3;
 }
 
 #watch-log {

@@ -1302,8 +1302,9 @@ def _run_message(run: Run) -> str:
 
 
 def draft_automation(conversation: List[Dict[str, str]], workdir: str, provider: str, model: str,
-                     completion_fn: Optional[Callable[..., Tuple[str, str]]] = None) -> Dict[str, Any]:
-    """Turn a plain description into settings, or into one question back."""
+                     completion_fn: Optional[Callable[..., Tuple[str, str]]] = None,
+                     current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Turn a plain wish into settings, or into one question back. ``current`` is what it changes."""
     from cmdai.core.agent_loop import call_model_step
     from cmdai.core.headless import _extract_json_value
     from cmdai.core.settings import get_settings
@@ -1320,6 +1321,9 @@ def draft_automation(conversation: List[Dict[str, str]], workdir: str, provider:
         f"Write name and prompt in the user's language. Project folder: {os.path.basename(workdir)}. "
         f"Now: {time.strftime('%A %Y-%m-%d %H:%M')}."
     )
+    if current:
+        system += ("\nThe automation as it is now: " + json.dumps(current, ensure_ascii=False)
+                   + "\nChange only what the user asks for and repeat everything else exactly. Fill in what is empty.")
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, *conversation]
     settings = get_settings()
     problem = ""

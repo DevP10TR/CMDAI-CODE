@@ -26,7 +26,7 @@ from textual.widgets import Input, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from cmdai.tui.modals.diff import DiffModal
-from cmdai.tui.modals.mcp_servers import _ConfirmScreen, _PromptScreen
+from cmdai.tui.modals.mcp_servers import _PromptScreen
 
 from . import automations as au
 from . import background, cloud
@@ -71,9 +71,12 @@ _HELP: Dict[str, str] = {
     "reject": "Throws the changes away. Your project stays as it is.",
     "background": "Windows then starts automations by itself. The computer must be on.",
     # Buttons
+    "edit": "Say in your own words what to change. The AI model changes the settings.",
+    "switch": "",
+    "back": "",
+    "no": "",
+    "yes": "",
     "create": "Saves the new automation. You can change everything later.",
-    "fill": "CMDAI CODE reads your description and chooses the settings.",
-    "manual": "Shows all settings, so you can choose them by hand.",
     "save": "Saves everything and goes back to the list.",
     "run": "Starts it right now, without waiting for its time.",
     "stop": "Stops the current run after the step it is doing.",
@@ -113,8 +116,7 @@ _VALUE_HELP: Dict[str, Dict[str, str]] = {
     },
     "sync": {
         "auto": "New changes go to GitHub by themselves.",
-        "manual": "Nothing is sent until you press Send files.",
-    },
+        },
     "missed": {
         "once": "It runs once, as soon as you open CMDAI CODE.",
         "skip": "It waits for its next time.",
@@ -269,7 +271,6 @@ _OLD_REPEAT = {
     "weekdays": "Monday to Friday",
     "days": "On several days",
     "interval": "Every few minutes or hours",
-    "manual": "Only when I start it",
     "cron": "Cron",
 }
 _LIMITS = {"0": "No limit", "15": "15 minutes", "30": "30 minutes", "60": "1 hour", "120": "2 hours", "300": "5 hours"}
@@ -310,8 +311,7 @@ def join_schedule(parts: Dict[str, Any]) -> str:
         "weekly": f"{','.join(d for d in _WEEK if d in parts['days'])} {parts['time']}",
         "monthly": f"monthly {parts['day']} {parts['time']}", "interval": f"every {parts['every']}",
         "once": f"once {parts['date']} {parts['time']}",
-        "manual": "manual", "cron": parts["cron"],
-    }[repeat])
+        }[repeat])
 
 
 class _PickModal(_ListModal):
@@ -664,17 +664,27 @@ class _TimeModal(ModalScreen[Optional[str]]):
         self.dismiss(None)
 
 
+# Settings that are only on or off.
+_SWITCHES = {"background", "notify"}
+
+
 class _Rows(OptionList):
     """Settings one below the other: name and value, with a description under them.
 
     The page holds several of these with text between them, so the arrows walk
-    from one into the next.
+    from one into the next. Left and right turn a setting on or off.
     """
+
+    BINDINGS = [Binding("left,right", "switch", "", show=False)]
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.items: List[Tuple[str, str, str]] = []  # key, name, value
         self.notes: Dict[str, str] = _HELP
+
+    def action_switch(self) -> None:
+        if self.key in _SWITCHES:
+            self.screen.switch(self.key)
 
     def put(self, items: List[Tuple[str, str, str]], keep: str = "", notes: Optional[Dict[str, str]] = None) -> None:
         keep = keep or self.key
@@ -697,7 +707,7 @@ class _Rows(OptionList):
         key, name, value = self.items[index]
         active = self.has_focus and index == self.highlighted
         if active:
-            value = f"{value} ↵".strip()
+            value = f"‹ {value} ›" if key in _SWITCHES else f"{value} ↵".strip()
         width = (self.size.width or 80) - 2
         room = max(8, width - len(name) - 6)
         if len(value) > room:
@@ -768,15 +778,14 @@ class _Button(Static, can_focus=True):
             row[(row.index(self) + step) % len(row)].focus()
 
     def action_leave(self, step: int) -> None:
-        row, wide = self._others(), [b for b in self.screen.query(_Button) if b.display and b.wide]
-        if step > 0:
-            if not self.wide and wide:
-                wide[0].focus()
-        elif self.wide and row:
-            row[0].focus()
-        else:
-            if row:
-                self.screen.set_focus(row[0])
+        # The row of small buttons counts as one step, the wide ones follow it.
+        row = self._others()
+        stops = row[:1] + [b for b in self.screen.query(_Button) if b.display and b.wide]
+        place = (stops.index(self) if self.wide else 0) + step
+        if 0 <= place < len(stops):
+            stops[place].focus()
+        elif step < 0:
+            self.screen.set_focus(stops[0])
             _walk(self.screen, -1)
 
 
@@ -1016,10 +1025,10 @@ class _Page(ModalScreen[Any]):
                 self._try(au.delete_automation, a.id)
                 self.redraw()
 
-        self.open_over(_ConfirmScreen(
+        self.open_over(_QuestionModal(
             "Delete automation",
             f"Delete '{a.name}' with its results and any changes still waiting?\n\nIts chat stays in /sessions.",
-            "Delete"), _confirmed)
+            "Delete", danger=True), _confirmed)
 
 
 _TOOL_LOOK = {
@@ -1195,6 +1204,128 @@ class _WatchModal(_Page):
         self.dismiss(None)
 
 
+class _BackgroundModal(ModalScreen[None]):
+    """What the background start is, whether it works, and its switch."""
+
+    BINDINGS = [Binding("escape", "close", "Back", priority=True)]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog", classes="automations-dialog automation-pick"):
+            with Horizontal(id="modal-header"):
+                yield Static(Text("Start automations when CMDAI CODE is closed", style="bold white"), id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            yield Static("", id="background-text")
+            yield _Button("switch", wide=True)
+            yield _Button("back", wide=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#b-back", _Button).show("Back")
+        background.enabled(refresh=True)
+        self.redraw()
+        self.query_one("#b-switch").focus()
+        self.set_interval(2.0, self.redraw)
+
+    def redraw(self, problem: str = "") -> None:
+        on, checked = background.enabled(), background.last_check()
+        text = Text()
+        for name, value in (
+            ("Now", "On" if on else "Off, they start only while CMDAI CODE is open"),
+            ("Last check", au.format_when(checked) if checked else "not yet"),
+            ("Next start", self._next()),
+        ):
+            text.append(f"{name:<12}", style=_DIM)
+            text.append(f"{value}\n", style="#e6edf3")
+        text.append("\nOnce a minute Windows looks whether an automation should start. For that this adds one entry to the "
+                    "Windows Task Scheduler, named CMDAI CODE automations. Turning it off removes the entry.\n\n"
+                    "The computer must be on and not asleep, and you must be signed in.", style=_TEXT)
+        if problem:
+            text.append(f"\n\n{problem}", style=_ERROR)
+        self.query_one("#background-text", Static).update(text)
+        self.query_one("#b-switch", _Button).show("Turn off" if on else "Turn on")
+
+    @staticmethod
+    def _next() -> str:
+        coming = [a for a in au.list_automations() if a.enabled and a.next_run_at and a.where == "local"]
+        first = min(coming, key=lambda a: a.next_run_at, default=None)
+        return f"{first.name}, {au.format_when(first.next_run_at)}" if first else "nothing is planned on this computer"
+
+    def press(self, key: str) -> None:
+        if key == "back":
+            self.dismiss(None)
+            return
+        try:
+            background.disable() if background.enabled(refresh=True) else background.enable()
+            self.redraw()
+        except Exception as exc:
+            self.redraw(str(exc))
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class _QuestionModal(ModalScreen[bool]):
+    """Yes or no with real buttons. "Cancel" comes first, so Enter alone changes nothing."""
+
+    BINDINGS = [Binding("escape", "close", "Back", priority=True)]
+
+    def __init__(self, title: str, text: str, yes: str, danger: bool = False) -> None:
+        super().__init__()
+        self.question, self.text, self.yes, self.danger = title, text, yes, danger
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog", classes="automations-dialog automation-pick"):
+            with Horizontal(id="modal-header"):
+                yield Static(Text(self.question, style="bold white"), id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            with VerticalScroll(id="question-scroll", can_focus=False):
+                yield Static(Text(self.text, style=_TEXT), id="request-note")
+            yield _Button("no", wide=True)
+            yield _Button("yes", wide=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#b-no", _Button).show("Cancel")
+        self.query_one("#b-yes", _Button).show(self.yes)
+        self.query_one("#b-yes").set_class(self.danger, "is-delete")
+        self.query_one("#b-no").focus()
+
+    def press(self, key: str) -> None:
+        self.dismiss(key == "yes")
+
+    def action_close(self) -> None:
+        self.dismiss(False)
+
+
+class _RequestModal(ModalScreen[Optional[str]]):
+    """One line for CMDAI CODE: a wish, or the answer to its question."""
+
+    BINDINGS = [Binding("escape", "close", "Back", priority=True)]
+
+    def __init__(self, title: str, note: str, example: str = "") -> None:
+        super().__init__()
+        self.request_title, self.note, self.example = title, note, example
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog", classes="automations-dialog automation-pick"):
+            with Horizontal(id="modal-header"):
+                yield Static(Text(self.request_title, style="bold white"), id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            yield Static(Text(self.note, style=_TEXT), id="request-note")
+            yield Input(placeholder=self.example, id="request-text")
+            yield Static(Text("Enter Send   Esc Back", style=_DIM), id="automations-info")
+
+    def on_mount(self) -> None:
+        self.query_one("#request-text").focus()
+
+    @on(Input.Submitted)
+    def _sent(self, event: Input.Submitted) -> None:
+        event.stop()
+        if event.value.strip():
+            self.dismiss(event.value.strip())
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class AutomationsModal(_Page):
     """`/automations`: all of them. Dismisses with an id when its chat should open."""
 
@@ -1219,6 +1350,7 @@ class AutomationsModal(_Page):
                 yield Static("", id="automations-hints")
 
     def on_mount(self) -> None:
+        background.enabled(refresh=True)
         super().on_mount()
         self.query_one("#mine").focus()
 
@@ -1262,7 +1394,7 @@ class AutomationsModal(_Page):
         if a is not None:
             running = any(r.status == "running" for r in au.list_runs(a.id))
             text = f"{a.name}: {au.outlook(a, running, background.enabled())}."
-        self.footer(Text(text, style=_TEXT), "↑↓ Move   Enter Open   Tab New automation   Esc Close")
+        self.footer(Text(text, style=_TEXT), "↑↓ Move   Enter Open   ←→ On or off   Tab New automation   Esc Close")
 
     @on(OptionList.OptionSelected)
     def _selected(self, event: OptionList.OptionSelected) -> None:
@@ -1271,27 +1403,13 @@ class AutomationsModal(_Page):
         if choice == "new":
             self.action_switch_tab()
         elif choice == "background":
-            self._switch_background()
+            self.open_over(_BackgroundModal(), lambda _: self.redraw())
         else:
             self._open(choice)
 
-    def _switch_background(self) -> None:
-        if background.enabled(refresh=True):
-            self._try(background.disable)
-            self.redraw()
-            return
-
-        def _agreed(yes: Optional[bool]) -> None:
-            if yes:
-                self._try(background.enable)
-                self.redraw()
-
-        self.open_over(_ConfirmScreen(
-            "Start automations when CMDAI CODE is closed",
-            "This adds one entry to the Windows Task Scheduler, named CMDAI CODE automations. Once a minute it looks "
-            "whether an automation should start.\n\n"
-            "The computer must be on, not asleep, and you must be signed in. Turning this off removes the entry.",
-            "Turn on"), _agreed)
+    def switch(self, _key: str) -> None:
+        self._try(background.disable if background.enabled(refresh=True) else background.enable)
+        self.redraw()
 
     def action_switch_tab(self) -> None:
         """Open the other tab. What was typed there before is still in it."""
@@ -1337,8 +1455,7 @@ class AutomationFormModal(_Page):
     """One automation with everything about it: name, when, what, how.
 
     With ``automation_id`` every change is saved at once and the buttons can
-    also run or delete it. Without, it first asks how to create the new one,
-    and dismisses with its settings.
+    also run or delete it. Without, it dismisses with the settings of a new one.
     """
 
     _DEFAULTS: Dict[str, Any] = {
@@ -1354,13 +1471,14 @@ class AutomationFormModal(_Page):
         self.values: Dict[str, Any] = {}
         self.when: Dict[str, Any] = {}
         self._load({**self._DEFAULTS, **(draft or {})})
-        # A new automation left before it was created: values, touched, assist.
+        # A new automation left before it was created. It is still there next time.
         self.unfinished = unfinished
         self.touched: set = set()
-        self.assist = False  # only the description is asked for; the model fills in the rest
+        if unfinished:
+            self._load(unfinished["values"])
+            self.touched = set(unfinished["touched"])
         self.problem = self.note = ""
         self.busy = False
-        self.conversation: List[Dict[str, str]] = []
 
     def _load(self, values: Dict[str, Any]) -> None:
         a = au.get_automation(self.automation_id) if self.automation_id else None
@@ -1394,8 +1512,6 @@ class AutomationFormModal(_Page):
                 yield _Section("What should it do")
                 yield _FormText(self.values["prompt"], id="f-prompt", tab_behavior="focus",
                                 placeholder="For example: Update the packages, run the tests and fix what breaks")
-                yield Static("", id="form-question")
-                yield _FormInput(placeholder="Write your answer here", id="f-answer")
                 yield _Section("How should it work")
                 yield _Rows(id="how")
                 yield _Section("Past runs", id="runs-title")
@@ -1403,17 +1519,16 @@ class AutomationFormModal(_Page):
             with Vertical(id="automations-footer"):
                 yield Static("", id="automations-help")
                 with Horizontal(id="automations-buttons"):
-                    for key in ("save", "run", "chat", "pause", "send", "undo", "manual"):
+                    for key in ("save", "run", "chat", "pause", "send", "undo"):
                         yield _Button(key)
+                yield _Button("edit", wide=True)
                 yield _Button("main", wide=True)
                 yield Static("", id="automations-hints")
 
     def on_mount(self) -> None:
-        self.query_one("#form-question").display = self.query_one("#f-answer").display = False
         super().on_mount()
         if self.is_new:
-            self.query_one("#when").focus()
-            self.call_after_refresh(self._ask_how_to_create)
+            self.query_one("#f-name").focus()
             return
         self.query_one(next((s for s in ("#waiting", "#live") if self.query_one(s).display), "#f-name")).focus()
         if self.connect_first:
@@ -1421,31 +1536,6 @@ class AutomationFormModal(_Page):
 
     def on_resize(self) -> None:
         self.set_class(self.size.height < 34, "is-small")
-
-    def _ask_how_to_create(self) -> None:
-        ways = {"ai": "With CMDAI CODE", "manual": "Manually"}
-        if self.unfinished:
-            ways = {"continue": "Continue the unfinished one", **ways}
-        notes = {"ai": "Describe the task in your own words. CMDAI CODE sets the rest.",
-                 "manual": "Choose the time, the task and all settings yourself.",
-                 "continue": "Go back to what you started before."}
-
-        def _chosen(way: Optional[str]) -> None:
-            if way is None:
-                self.dismiss(None)
-                return
-            if way == "continue" and self.unfinished:
-                self._load(self.unfinished["values"])
-                self.touched, self.assist = set(self.unfinished["touched"]), self.unfinished["assist"]
-                self.query_one("#f-name", Input).value = self.values["name"]
-                self.query_one("#f-prompt", TextArea).text = self.values["prompt"]
-            else:
-                self.assist = way == "ai"
-            self.redraw()
-            # After the closing window has given the focus back.
-            self.call_after_refresh(self.query_one("#f-prompt" if self.assist else "#f-name").focus)
-
-        self.open_over(_PickModal("How do you want to create it?", ways, "", notes=notes), _chosen)
 
     # ------------------------------------------------------------ drawing
 
@@ -1490,7 +1580,7 @@ class AutomationFormModal(_Page):
         v, w = self.values, self.when
         repeat = w["repeat"]
         self.query_one("#automations-title", Static).update(Text(
-            "Edit automation" if a else "Create with CMDAI CODE" if self.assist else "New automation", style=_DIM))
+            "Edit automation" if a else "New automation", style=_DIM))
 
         when = [("repeat", "How often", self._names("repeat")[repeat])]
         if repeat == "once":
@@ -1508,19 +1598,16 @@ class AutomationFormModal(_Page):
         def choice(key: str) -> Tuple[str, str, str]:
             return key, _CHOICES[key][0], _CHOICES[key][1][v[key]]
 
-        how = [("model", "AI model", v["model"].rsplit("/", 1)[-1] or "the one set in the app")]
-        if not self.assist:
-            how = [("where", "Where it runs", self._places()[v["where"]]), *how,
-                   ("workdir", "Project folder", v["workdir"]), choice("access")]
-            if v["access"] != "read":
-                how += [choice("apply"), choice("conflict"),
-                        ("check", "How to test the project", v["check"] or "Find it automatically")]
-            how += [choice("files"), choice("sync" if v["where"] == "github" else "missed"),
-                    ("max_minutes", "Time limit", self._names("max_minutes")[self._value("max_minutes")]),
-                    ("notify", "Tell me when it is done", "Yes" if v["notify"] else "No")]
+        how = [("where", "Where it runs", self._places()[v["where"]]),
+               ("model", "AI model", v["model"].rsplit("/", 1)[-1] or "the one set in the app"),
+               ("workdir", "Project folder", v["workdir"]), choice("access")]
+        if v["access"] != "read":
+            how += [choice("apply"), choice("conflict"),
+                    ("check", "How to test the project", v["check"] or "Find it automatically")]
+        how += [choice("files"), choice("sync" if v["where"] == "github" else "missed"),
+                ("max_minutes", "Time limit", self._names("max_minutes")[self._value("max_minutes")]),
+                ("notify", "Tell me when it is done", "Yes" if v["notify"] else "No")]
         self.query_one("#how", _Rows).put(how, keep)
-        for part in ("#name-title", "#f-name", "#when-title", "#when"):
-            self.query_one(part).display = not self.assist
         self._draw_waiting(a)
         self._draw_runs(a)
         self._draw_buttons(a)
@@ -1576,13 +1663,15 @@ class AutomationFormModal(_Page):
         button("pause", ("Pause" if a.enabled else "Resume") if a else "", "pause" if a and a.enabled else "resume")
         button("send", "Send files" if a and a.where == "github" else "")
         button("undo", "Undo changes" if runs and runs[0].apply_state == "applied" else "")
-        button("manual", "Set it up myself" if self.assist else "")
+        # Only a single connected model can do it.
+        able = self.values["model"] and self.values["provider"] not in ("", "orchestrator")
+        button("edit", ("Working…" if self.busy else "Edit with CMDAI CODE") if able else "")
         if a:
             button("main", "Delete", "delete")
         else:
-            button("main", "Continue" if self.assist else "Create automation", "fill" if self.assist else "create")
+            button("main", "Create automation", "create")
         self.query_one("#b-main").set_class(a is not None, "is-delete")
-        self.query_one("#automations-buttons").display = a is not None or self.assist
+        self.query_one("#automations-buttons").display = a is not None
         focused = self.focused
         if isinstance(focused, _Button) and not focused.display:
             self.query_one("#b-main").focus()
@@ -1592,23 +1681,20 @@ class AutomationFormModal(_Page):
         text = Text(no_wrap=True, overflow="ellipsis")
         a = au.get_automation(self.automation_id) if self.automation_id else None
         focused = self.focused
-        if self.assist:
-            text.append("Describe the task and when to do it, then press Continue.", style=_TEXT)
+        following = au.next_run(join_schedule(self.when))
+        if a is not None:
+            running = any(r.status == "running" for r in au.list_runs(a.id))
+            text.append(f"{au.describe_schedule(a.schedule)}.  {au.outlook(a, running, background.enabled())}.", style=_TEXT)
+        elif self.when["repeat"] == "once" and not following:
+            text.append("This date and time have passed. Choose a later one.", style=_ERROR)
         else:
-            following = au.next_run(join_schedule(self.when))
-            if a is not None:
-                running = any(r.status == "running" for r in au.list_runs(a.id))
-                text.append(f"{au.describe_schedule(a.schedule)}.  {au.outlook(a, running, background.enabled())}.", style=_TEXT)
-            elif self.when["repeat"] == "once" and not following:
-                text.append("This date and time have passed. Choose a later one.", style=_ERROR)
-            else:
-                text.append(au.describe_schedule(join_schedule(self.when)), style=_TEXT)
-                if following:
-                    text.append(f".  Next: {au.format_when(following)}", style=_TEXT)
+            text.append(au.describe_schedule(join_schedule(self.when)), style=_TEXT)
+            if following:
+                text.append(f".  Next: {au.format_when(following)}", style=_TEXT)
         if self.problem:
             text.append(f"\n{self.problem}", style=_ERROR)
         elif self.busy:
-            text.append("\nCMDAI CODE is choosing the settings…", style=_DIM)
+            text.append("\nCMDAI CODE is changing the settings…", style=_DIM)
         elif isinstance(focused, _Button):
             text.append(f"\n{_HELP.get(focused.key, '')}", style=_DIM)
         elif self.values["where"] == "github" and cloud.last_error() and a is not None:
@@ -1746,12 +1832,8 @@ class AutomationFormModal(_Page):
         self.problem = ""
         if key == "create":
             self._finish()
-        elif key == "fill":
-            self._fill()
-        elif key == "manual":
-            self.assist = False
-            self.redraw()
-            self.query_one("#f-name").focus()
+        elif key == "edit":
+            self._edit()
         elif au.get_automation(self.automation_id) is None:
             self.redraw()
         elif key == "save":
@@ -1839,7 +1921,7 @@ class AutomationFormModal(_Page):
             else:
                 self._in_background("Asking GitHub for a code…", cloud.start_browser_login, self._show_code)
 
-        self._ask(_ConfirmScreen(
+        self._ask(_QuestionModal(
             "Connect GitHub",
             "CMDAI CODE will create one private repository, CMDAI-Code-Cloud, for all your automations.\n\n"
             "GitHub has no narrower permission for this, so the login could also reach your other repositories. "
@@ -1875,68 +1957,76 @@ class AutomationFormModal(_Page):
 
     # ---------------------------------------------------- filled by a model
 
-    @on(Input.Submitted, "#f-answer")
-    def _fill(self) -> None:
-        if self.busy or not self.assist:
+    def switch(self, key: str) -> None:
+        self._set(key, "off" if self.values[key] else "on")
+
+    def _edit(self) -> None:
+        """Let the model change this automation the way the user asks."""
+        if self.busy:
             return
-        text = self.query_one("#f-prompt", TextArea).text.strip()
-        answer = self.query_one("#f-answer", Input).value.strip()
-        if not text:
-            self.query_one("#f-prompt").focus()
-            self._complain("First describe what it should do.")
-            return
-        provider, model = self.values["provider"], self.values["model"]
-        if provider == "orchestrator" or not model:
-            self._complain("Choose a single AI model first.")
-            return
-        if self.conversation and answer:
-            messages = self.conversation + [{"role": "user", "content": answer}]
-        else:
-            messages = [{"role": "user", "content": text}]
-        self.busy, self.problem = True, ""
-        self.summary()
-        app, folder = self.app, self.values["workdir"]
+
+        def _asked(wish: Optional[str]) -> None:
+            if wish:
+                self._send([{"role": "user", "content": wish}])
+
+        self.open_over(_RequestModal(
+            "Edit with CMDAI CODE", "Say what to set up or change. It can change the name, the time, the task, what the "
+            "agent may do and what happens when it finishes.", "For example: run it every Friday at 18:00"), _asked)
+
+    def _send(self, messages: List[Dict[str, str]]) -> None:
+        self._store_texts()
+        now = {"name": self.query_one("#f-name", Input).value.strip(),
+               "prompt": self.query_one("#f-prompt", TextArea).text.strip(), "schedule": join_schedule(self.when),
+               "access": self.values["access"], "apply": self.values["apply"]}
+        self.busy, self.problem, self.note = True, "", ""
+        self.redraw()
+        app, folder, provider, model = self.app, self.values["workdir"], self.values["provider"], self.values["model"]
 
         def _work() -> None:
             try:
-                result = au.draft_automation(messages, folder, provider, model)
+                result = au.draft_automation(messages, folder, provider, model, current=now)
             except Exception as exc:
                 result = {"error": str(exc)}
             try:
-                app.call_from_thread(self._filled, messages, result)
+                app.call_from_thread(self._edited, messages, now, result)
             except RuntimeError:
                 pass  # The app closed while the model was thinking.
 
-        threading.Thread(target=_work, daemon=True, name="cmdai-automation-draft").start()
+        threading.Thread(target=_work, daemon=True, name="cmdai-automation-edit").start()
 
-    def _filled(self, messages: List[Dict[str, str]], result: Dict[str, Any]) -> None:
+    def _edited(self, messages: List[Dict[str, str]], before: Dict[str, Any], result: Dict[str, Any]) -> None:
         if not self.is_attached:
             return
         self.busy = False
-        if not self.assist:
-            self.summary()  # The user went on by hand meanwhile.
-            return
+        self.redraw()
         if result.get("error"):
-            self._complain(f"{result['error']} Try again, or choose Set it up myself.")
+            self._complain(result["error"])
             return
-        question, answer = self.query_one("#form-question", Static), self.query_one("#f-answer", Input)
-        asked = str(result.get("question") or "")
-        question.display = answer.display = bool(asked)
-        question.update(Text(asked))
-        answer.value = ""
-        if asked:
-            self.conversation = messages + [{"role": "assistant", "content": asked}]
-            answer.focus()
-            self.summary()
+        if result.get("question"):
+            asked = str(result["question"])
+
+            def _answered(answer: Optional[str]) -> None:
+                if answer:
+                    self._send(messages + [{"role": "assistant", "content": asked}, {"role": "user", "content": answer}])
+
+            self.open_over(_RequestModal("CMDAI CODE asks", asked), _answered)
             return
-        self.conversation, self.assist = [], False
-        self.query_one("#f-name", Input).value = result["name"]
-        self.query_one("#f-prompt", TextArea).text = result["prompt"]
-        self.when = split_schedule(result["schedule"])
-        self.values.update(access=result["access"], apply=result["apply"])
-        self.note = "Check the settings, change what you want, then press Create automation."
-        self.redraw("repeat")
-        self.query_one("#when").focus()
+        change = {key: value for key, value in result.items() if key in before and value != before[key]}
+        if not change:
+            self.note = "CMDAI CODE changed nothing."
+        elif self._store(change):
+            if "name" in change:
+                self.query_one("#f-name", Input).value = change["name"]
+            if "prompt" in change:
+                self.query_one("#f-prompt", TextArea).text = change["prompt"]
+            if "schedule" in change:
+                self.when = split_schedule(change["schedule"])
+            self.values.update({k: v for k, v in change.items() if k != "schedule"})
+            self.touched.update(change)
+            names = {"name": "name", "prompt": "task", "schedule": "time", "access": "what it may do",
+                     "apply": "what happens when it finishes"}
+            self.note = f"Changed by CMDAI CODE: {', '.join(names[key] for key in change)}."
+        self.redraw()
 
     # ------------------------------------------------------------- closing
 
@@ -1945,7 +2035,7 @@ class AutomationFormModal(_Page):
         if self.is_new:
             name, prompt = self.query_one("#f-name", Input).value, self.query_one("#f-prompt", TextArea).text
             if name.strip() or prompt.strip() or self.touched:
-                self.unfinished = {"touched": self.touched, "assist": self.assist, "values": {
+                self.unfinished = {"touched": self.touched, "values": {
                     **self.values, "schedule": join_schedule(self.when), "name": name, "prompt": prompt}}
         self.dismiss(answer)
 
