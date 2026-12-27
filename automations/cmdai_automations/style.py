@@ -76,7 +76,7 @@ STYLE = """
 }
 
 /* Automations pages: the look of /settings. */
-AutomationsModal, AutomationFormModal, _ResultModal {
+AutomationsModal, AutomationFormModal, _DetailModal, _ResultModal {
     width: 100%;
     height: 100%;
     align: center top;
@@ -251,7 +251,9 @@ _ResultModal #automations-scroll {
 }
 
 #automations-help {
-    height: 2;
+    height: auto;
+    min-height: 1;
+    max-height: 2;
     margin-bottom: 1;
 }
 
@@ -270,7 +272,7 @@ _ResultModal #automations-scroll {
 }
 
 /* The first of the row, so its edge meets the wide button below. */
-#b-save, .automations-button.is-first {
+.automations-button.is-first {
     margin-left: 0;
 }
 

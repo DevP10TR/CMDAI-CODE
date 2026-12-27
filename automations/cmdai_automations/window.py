@@ -37,10 +37,6 @@ _TEXT, _DIM, _MUTED, _ERROR = "#c9d1d9", "#8b949e", "#6e7681", "#f85149"
 _CHOICES: Dict[str, Tuple[str, Dict[str, str]]] = {
     "access": ("What it may do", au.ACCESS),
     "apply": ("When it finishes", au.APPLY),
-    "files": ("Which files it uses", au.FILES),
-    "conflict": ("If you changed the same line", au.CONFLICT),
-    "sync": ("Sending files to GitHub", au.SYNC),
-    "missed": ("If the computer was off", au.MISSED),
 }
 
 # One plain sentence for every setting and button, always shown next to it.
@@ -57,20 +53,18 @@ _HELP: Dict[str, str] = {
     "workdir": "The folder with the project it works on.",
     "access": "Only look, change files, or also run commands such as tests.",
     "apply": "Ask you before it saves its changes, or save them by itself.",
-    "conflict": "Whose version stays when you both changed the same place.",
-    "check": "The command that checks that the project still works.",
-    "files": "Your files as they are now, or as in your last Git commit.",
-    "sync": "Send your new changes there by itself, or only when you say so.",
-    "missed": "Run it as soon as you open the app, or skip it.",
-    "max_minutes": "It stops when it works longer than this.",
-    "notify": "Shows a message in CMDAI CODE when it finishes.",
-    "view": "Compare every line, then save or reject.",
+    "notify": "Windows shows you a message when it finishes.",
+    "view": "Opens the diff editor. There you save or reject the changes.",
     "apply-now": "Puts the agent's changes into your project.",
     "apply-mine": "Saves the changes. Where both of you changed a line, yours stays.",
     "apply-theirs": "Saves the changes. Where both of you changed a line, the agent's stays.",
     "reject": "Throws the changes away. Your project stays as it is.",
     "background": "Windows then starts automations by itself. The computer must be on.",
+    "f-name": "The name you see in the list and in messages.",
+    "f-prompt": "Say in your own words what the agent should do.",
+    "more": "What it may do, when it asks you, and the message at the end.",
     # Buttons
+    "edit": "Change its name, task, time and settings.",
     "improve": "The AI model corrects the task above and gives it a fitting name.",
     "original": "Takes back what CMDAI CODE wrote.",
     "web": "Shows this run on github.com.",
@@ -79,14 +73,13 @@ _HELP: Dict[str, str] = {
     "no": "",
     "yes": "",
     "create": "Saves the new automation. You can change everything later.",
-    "save": "Saves everything and goes back to the list.",
+    "save": "Saves everything and goes back.",
     "run": "Starts it right now, without waiting for its time.",
     "stop": "Stops the current run after the step it is doing.",
-    "chat": "Shows everything it did. You can ask about it or continue the work.",
+    "chat": "Opens this run as a chat with everything it did. You can continue the work there.",
     "pause": "It stops starting by itself until you press Resume.",
     "resume": "It starts by itself again at its time.",
-    "send": "Sends the newest files of the project to GitHub.",
-    "undo": "Takes the last saved changes out of your project again.",
+    "undo": "Takes these changes out of your project again.",
     "delete": "Deletes this automation and its results. Your project stays.",
 }
 # The same for single values, shown in the list of choices.
@@ -107,28 +100,6 @@ _VALUE_HELP: Dict[str, Dict[str, str]] = {
         "tests": "Saves the changes if the tests pass. Otherwise it asks you.",
         "auto": "Saves the changes without asking. You can still undo them.",
     },
-    "conflict": {
-        "ask": "You decide each time it happens.",
-        "mine": "Your lines stay as you wrote them.",
-        "theirs": "The agent's lines replace yours.",
-    },
-    "files": {
-        "latest": "Also the changes you have not committed yet.",
-        "commit": "Without the changes you have not committed yet.",
-    },
-    "sync": {
-        "auto": "New changes go to GitHub by themselves.",
-        "manual": "Nothing is sent until you press Send files.",
-    },
-    "missed": {
-        "once": "It runs once, as soon as you open CMDAI CODE.",
-        "skip": "It waits for its next time.",
-    },
-    "check": {
-        "auto": "CMDAI CODE looks for the tests in your project.",
-        "type": "For example: npm test",
-    },
-    "notify": {"on": "You see a message when it finishes.", "off": "It works quietly."},
     "where": {
         "local": "Works only while this computer is on.",
         "github": "Works also when this computer is off. Files go to a private repository.",
@@ -257,7 +228,6 @@ _OLD_REPEAT = {
     "manual": "Only when I start it",
     "cron": "Cron",
 }
-_LIMITS = {"0": "No limit", "15": "15 minutes", "30": "30 minutes", "60": "1 hour", "120": "2 hours", "300": "5 hours"}
 _INTERVALS = {"5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes", "1h": "hour", "2h": "2 hours",
               "3h": "3 hours", "6h": "6 hours", "12h": "12 hours"}
 _WEEK = {"mon": "Monday", "tue": "Tuesday", "wed": "Wednesday", "thu": "Thursday", "fri": "Friday",
@@ -317,11 +287,18 @@ class _PickModal(_ListModal):
                 yield Static(Text(self.pick_title, style="bold white"), id="modal-title")
                 yield Static("[dim]esc done[/]" if self.many else "[dim]esc[/]", id="modal-esc")
             yield OptionList(id="modal-list")
-            yield Static(Text("↑↓ Move   Enter On or off   Esc Done" if self.many else "↑↓ Move   Enter Choose   Esc Back", style=_DIM),
-                         id="automations-info")
+            yield Static("", id="automations-info")
+
+    @on(OptionList.OptionHighlighted)
+    def _marked(self) -> None:
+        text = Text(style=_DIM)
+        if any(self.notes.values()):
+            text.append(f"{self.notes.get(self.selected(), '')}\n\n", style=_TEXT)
+        text.append("↑↓ Move   Enter On or off   Esc Done" if self.many else "↑↓ Move   Enter Choose   Esc Back")
+        self.query_one("#automations-info", Static).update(text)
 
     def _show(self, keep: str) -> None:
-        rows = [_row(f"{'● ' if k in self.current else '○ '}{name}" if self.many else name, id=k, note=self.notes.get(k, ""))
+        rows = [_row(f"{'● ' if k in self.current else '○ '}{name}" if self.many else name, id=k)
                 for k, name in self.names.items()]
         self.fill(rows, keep)
 
@@ -650,11 +627,11 @@ class _TimeModal(ModalScreen[Optional[str]]):
 
 
 # Settings that are only on or off.
-_SWITCHES = {"background", "notify"}
+_SWITCHES = {"background", "notify", "more"}
 
 
 class _Rows(OptionList):
-    """Settings one below the other: name and value, with a description under them.
+    """Settings one below the other: name and value. The page describes the marked one at the bottom.
 
     The page holds several of these with text between them, so the arrows walk
     from one into the next. Left and right turn a setting on or off.
@@ -701,7 +678,6 @@ class _Rows(OptionList):
         line.append(f"  {name}", style="bold #ffffff" if active else "#e6edf3")
         line.append(" " * max(2, width - len(name) - len(value) - 2))
         line.append(value, style="bold #ffffff" if active else _TEXT)
-        line.append(f"\n  {self.notes.get(key, '')}", style=_DIM if active else _MUTED)
         return line
 
     def draw(self) -> None:
@@ -885,6 +861,13 @@ class _Page(ModalScreen[Any]):
         for tab in self.query(".automations-tab.is-active"):
             tab.styles.color = accent
 
+    def description(self) -> str:
+        """What the marked setting or button does."""
+        focused = self.focused
+        if isinstance(focused, _Rows):
+            return focused.notes.get(focused.key, "")
+        return _HELP.get(focused.key if isinstance(focused, _Button) else focused.id or "", "") if focused else ""
+
     def footer(self, text: Text, hints: str) -> None:
         self.query_one("#automations-help", Static).update(Text(self._working, style=_TEXT) if self._working else text)
         self.query_one("#automations-hints", Static).update(Text(hints, style=_MUTED))
@@ -895,8 +878,8 @@ class _Page(ModalScreen[Any]):
         if not rows.has_focus:
             return
         self.summary()
-        # One line more on each side, so a heading above stays in view.
-        region = Region(0, rows.virtual_region.y + event.option_index * 2 - 2, 1, 6)
+        # Some lines more on each side, so a heading above stays in view.
+        region = Region(0, rows.virtual_region.y + event.option_index - 2, 1, 5)
         self.call_after_refresh(self.query_one("#automations-scroll").scroll_to_region, region, animate=False)
 
     def on_descendant_focus(self) -> None:
@@ -1135,7 +1118,7 @@ class _ResultModal(_Page):
             with Vertical(id="automations-footer"):
                 yield Static("", id="automations-help")
                 with Horizontal(id="automations-buttons"):
-                    for key in ("apply-now", "apply-mine", "apply-theirs", "reject", "web"):
+                    for key in ("apply-now", "apply-mine", "apply-theirs", "reject", "undo", "chat", "web"):
                         yield _Button(key)
                 yield _Button("back", wide=True)
                 yield Static("", id="automations-hints")
@@ -1159,20 +1142,22 @@ class _ResultModal(_Page):
             return
         self.query_one("#automations-title", Static).update(Text(
             f"{run.name}, {au.format_when(run.started_at)}", style=_DIM))
-        items, notes = [("", "Report", "")], {"": "What the agent says about it"}
+        items, notes = [("", "Report", "")], {"": "What the agent says about it."}
         kinds = {"A": "New file", "D": "Deleted", "M": "Changed"}
         for item in run.changed_files:
-            path = item["path"]
-            folder, _, name = path.rpartition("/")
-            lines = self.diffs.get(path)
+            path, lines = item["path"], self.diffs.get(item["path"])
+            name = path.rpartition("/")[2]
             count = "" if not isinstance(lines, list) else \
                 f"+{sum(kind == '+' for kind, _, _ in lines)} -{sum(kind == '-' for kind, _, _ in lines)}"
             items.append((path, name if len(name) < 19 else f"{name[:17]}…", count))
-            notes[path] = kinds.get(item["status"], "Changed") + (f" in {folder}" if folder else "")
+            notes[path] = f"{kinds.get(item['status'], 'Changed')}: {path}"
         self.query_one("#files", _Rows).put(items, notes=notes)
         offered = dict(_decisions(run))
         for key in ("apply-now", "apply-mine", "apply-theirs", "reject"):
             self.query_one(f"#b-{key}", _Button).show(offered.get(key, ""))
+        newest = au.list_runs(run.automation_id)[0].id == run.id
+        self.query_one("#b-undo", _Button).show("Undo" if run.apply_state == "applied" and newest else "")
+        self.query_one("#b-chat", _Button).show("Open chat" if run.status not in ("running", "skipped") else "")
         self.query_one("#b-web", _Button).show("Open on GitHub" if run.remote else "")
         shown = [b for b in self.query(_Button) if b.display and not b.wide]
         self.query_one("#automations-buttons").display = bool(shown)
@@ -1209,10 +1194,9 @@ class _ResultModal(_Page):
         run = au.get_run(self.run_id)
         if run is None:
             return
-        text = Text(f"{au.outcome_text(run)}. Took {au.format_duration(run.seconds)}.", style=_TEXT, no_wrap=True, overflow="ellipsis")
-        if isinstance(self.focused, _Button):
-            text.append(f"\n{_HELP.get(self.focused.key, '')}", style=_DIM)
-        self.footer(text, "↑↓ Move   → Lines   ← Files   PgUp PgDn Scroll   Enter Choose   Esc Back")
+        text = self.description() if isinstance(self.focused, _Button) and self.focused.key != "back" else \
+            f"{au.outcome_text(run)}. Took {au.format_duration(run.seconds)}."
+        self.footer(Text(text, style=_TEXT, no_wrap=True, overflow="ellipsis"), "↑↓ Move   → Lines   ← Files   PgUp PgDn Scroll   Enter Choose   Esc Back")
 
     @on(OptionList.OptionHighlighted, "#files")
     def _another_file(self) -> None:
@@ -1235,6 +1219,12 @@ class _ResultModal(_Page):
     def press(self, key: str) -> None:
         if key == "web":
             webbrowser.open(au.get_run(self.run_id).remote)
+        elif key == "chat":
+            self.dismiss("chat")
+        elif key == "undo":
+            if self._try(au.undo_run, self.run_id):
+                self.say("Undone. Your project is as it was before.")
+            self.redraw()
         elif key == "back" or self.decide(key):
             self.dismiss(None)
         else:
@@ -1264,7 +1254,8 @@ class _BackgroundModal(ModalScreen[None]):
         self.query_one("#b-back", _Button).show("Back")
         background.enabled(refresh=True)
         self.redraw()
-        self.query_one("#b-switch").focus()
+        # A second Enter by mistake must not turn it off.
+        self.query_one("#b-back" if background.enabled() else "#b-switch").focus()
         self.set_interval(2.0, self.redraw)
 
     def redraw(self, problem: str = "") -> None:
@@ -1338,7 +1329,7 @@ class _QuestionModal(ModalScreen[bool]):
 
 
 class AutomationsModal(_Page):
-    """`/automations`: all of them. Dismisses with an id when its chat should open."""
+    """`/automations`: all of them. Dismisses with the id of a run whose chat should open."""
 
     def __init__(self, workdir: str, provider: str = "", model: str = "") -> None:
         super().__init__()
@@ -1379,7 +1370,7 @@ class AutomationsModal(_Page):
             if run is not None and run.status == "running":
                 state = _running_text(run)
             elif run is not None and run.apply_state == "pending":
-                state = "Changes are waiting for you"
+                state = "Changes to review"
             else:
                 state = "Paused" if not a.enabled else au.outlook(a, background=True).split(",")[0]
             items.append((a.id, a.name, state))
@@ -1398,12 +1389,7 @@ class AutomationsModal(_Page):
         self.summary()
 
     def summary(self) -> None:
-        a = au.get_automation(self.target())
-        text = ""
-        if a is not None:
-            running = any(r.status == "running" for r in au.list_runs(a.id))
-            text = f"{a.name}: {au.outlook(a, running, background.enabled())}."
-        self.footer(Text(text, style=_TEXT), "↑↓ Move   Enter Open   ←→ On or off   Tab New automation   Esc Close")
+        self.footer(Text(self.description(), style=_TEXT), "↑↓ Move   Enter Open   ←→ On or off   Tab New automation   Esc Close")
 
     @on(OptionList.OptionSelected)
     def _selected(self, event: OptionList.OptionSelected) -> None:
@@ -1433,8 +1419,8 @@ class AutomationsModal(_Page):
 
     def _open(self, automation_id: str, connect: bool = False) -> None:
         def _closed(answer: Any) -> None:
-            if answer == "chat":
-                self.dismiss(automation_id)
+            if isinstance(answer, tuple):
+                self.dismiss(answer[1])  # The run whose chat should open.
                 return
             self.redraw()
             if answer == "new":
@@ -1444,7 +1430,7 @@ class AutomationsModal(_Page):
                 mine.focus()
                 mine.put(mine.items, automation_id, mine.notes)
 
-        self.app.push_screen(AutomationFormModal(automation_id=automation_id, connect=connect), _closed)
+        self.app.push_screen(_DetailModal(automation_id, connect), _closed)
 
     def _create(self, draft: Optional[Dict[str, Any]]) -> None:
         if not draft:
@@ -1460,11 +1446,140 @@ class AutomationsModal(_Page):
         self.dismiss(None)
 
 
-class AutomationFormModal(_Page):
-    """One automation with everything about it: name, when, what, how.
+class _DetailModal(_Page):
+    """One automation: its state, what waits for the user, its history and what can be done with it."""
 
-    With ``automation_id`` every change is saved at once and the buttons can
-    also run or delete it. Without, it dismisses with the settings of a new one.
+    def __init__(self, automation_id: str, connect: bool = False) -> None:
+        super().__init__()
+        self.automation_id, self.connect_first = automation_id, connect
+
+    def target(self) -> str:
+        return self.automation_id
+
+    def compose(self) -> ComposeResult:
+        yield from self._tabs(create=False)
+        with Vertical(id="automations-body"), Vertical(id="automations-column"):
+            with Horizontal(id="automations-head"):
+                yield Static("", id="automations-title")
+                yield Static(Text("esc", style=_MUTED), id="automations-esc")
+            with VerticalScroll(id="automations-scroll", can_focus=False):
+                yield Static("", id="live")
+                yield _Section("Waiting for you", id="waiting-title")
+                yield _Rows(id="waiting")
+                yield _Section("History", id="runs-title")
+                yield _Rows(id="runs")
+            with Vertical(id="automations-footer"):
+                yield Static("", id="automations-help")
+                with Horizontal(id="automations-buttons"):
+                    for key in ("run", "edit", "pause"):
+                        yield _Button(key)
+                yield _Button("delete", wide=True)
+                yield Static("", id="automations-hints")
+
+    def on_mount(self) -> None:
+        self.query_one("#b-edit", _Button).show("Edit")
+        self.query_one("#b-delete", _Button).show("Delete")
+        self.query_one("#b-delete").add_class("is-delete")
+        self.query_one("#b-run").add_class("is-first")
+        super().on_mount()
+        self._focus_first()
+        if self.connect_first:
+            self.call_after_refresh(self._edit, True)
+
+    def _focus_first(self) -> None:
+        self.query_one("#waiting" if self.query_one("#waiting").display else "#b-run").focus()
+
+    def redraw(self) -> None:
+        self._shown = self._state()
+        a = au.get_automation(self.automation_id)
+        if a is None:
+            self.dismiss(None)  # Deleted, here or in another window.
+            return
+        runs = au.list_runs(a.id)
+        working = [r for r in runs if r.status == "running"]
+        self.query_one("#automations-title", Static).update(Text(a.name, style="bold #e6edf3"))
+        state = Text(au.describe_schedule(a.schedule), style="#e6edf3")
+        state.append(f"\n{_running_text(working[0]) if working else au.outlook(a, False, background.enabled())}", style=_DIM)
+        self.query_one("#live", Static).update(state)
+        waiting = au.pending_run(a.id)
+        count = len(waiting.changed_files) if waiting else 0
+        self._fill_rows("waiting", [("view", "View changes", f"{count} file{'' if count == 1 else 's'}")] if waiting else [])
+        past = [r for r in runs if r.status != "running"][:5]
+        self._fill_rows("runs", [(r.id, au.format_when(r.started_at), "Skipped" if r.status == "skipped" else
+                                  f"{r.status.capitalize()}, {au.format_duration(r.seconds)}") for r in past],
+                        {r.id: f"{au.outcome_text(r)}." for r in past})
+        self.query_one("#b-run", _Button).show("Stop" if working else "Run now", "stop" if working else "run")
+        self.query_one("#b-pause", _Button).show("Pause" if a.enabled else "Resume", "pause" if a.enabled else "resume")
+        self.summary()
+
+    def _fill_rows(self, section: str, items: List[Tuple[str, str, str]], notes: Optional[Dict[str, str]] = None) -> None:
+        """Show a section only when it has something in it."""
+        rows = self.query_one(f"#{section}", _Rows)
+        had_focus = rows.has_focus
+        rows.put(items, notes=notes)
+        rows.display = self.query_one(f"#{section}-title").display = bool(items)
+        if had_focus and not items:
+            self._focus_first()
+
+    def summary(self) -> None:
+        self.footer(Text(self.description(), style=_TEXT, no_wrap=True, overflow="ellipsis"),
+                    "Arrows Move   Enter Choose   Tab New automation   Esc Back")
+
+    @on(OptionList.OptionSelected)
+    def _chosen(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        key = str(event.option.id)
+        run = au.pending_run(self.automation_id) if key == "view" else au.get_run(key)
+        if run is None:
+            self.redraw()
+            return
+
+        def _closed(answer: Optional[str]) -> None:
+            if answer == "chat":
+                self.dismiss(("chat", run.id))
+            else:
+                self.redraw()
+
+        self.app.push_screen(_ResultModal(run), _closed)
+
+    def _edit(self, connect: bool = False) -> None:
+        def _closed(answer: Any) -> None:
+            if answer == "new":
+                self.dismiss("new")
+            else:
+                self.redraw()
+
+        self.app.push_screen(AutomationFormModal(automation_id=self.automation_id, connect=connect), _closed)
+
+    def press(self, key: str) -> None:
+        if key == "edit":
+            self._edit()
+        elif key == "run":
+            self.run_now()
+        elif key == "stop":
+            for run in au.list_runs(self.automation_id):
+                if run.status == "running":
+                    self.stop(run)
+        elif key in ("pause", "resume"):
+            self._try(au.update_automation, self.automation_id, enabled=key == "resume")
+            self.redraw()
+        elif key == "delete":
+            self.delete()
+
+    def action_dismiss_modal(self) -> None:
+        self.dismiss(None)
+
+    show_mine = action_dismiss_modal
+
+    def action_switch_tab(self) -> None:
+        self.dismiss("new")
+
+
+class AutomationFormModal(_Page):
+    """The settings of one automation: what it does, when and where.
+
+    With ``automation_id`` every change is saved at once. Without, it
+    dismisses with the settings of a new one.
     """
 
     _DEFAULTS: Dict[str, Any] = {
@@ -1487,7 +1602,7 @@ class AutomationFormModal(_Page):
             self._load(unfinished["values"])
             self.touched = set(unfinished["touched"])
         self.problem = self.note = ""
-        self.busy = False
+        self.busy = self.more = False
         self.original: Optional[Dict[str, str]] = None  # what the user wrote, before CMDAI CODE improved it
 
     def _load(self, values: Dict[str, Any]) -> None:
@@ -1511,38 +1626,26 @@ class AutomationFormModal(_Page):
                 yield Static("", id="automations-title")
                 yield Static(Text("esc", style=_MUTED), id="automations-esc")
             with VerticalScroll(id="automations-scroll", can_focus=False):
-                yield _Section("Right now", id="live-title")
-                yield Static("", id="live")
-                yield _Section("Waiting for you", id="waiting-title")
-                yield _Rows(id="waiting")
-                yield _Section("Name", id="name-title")
+                yield _Section("Name")
                 yield _FormInput(value=self.values["name"], placeholder="For example: Weekly app update", id="f-name")
-                yield _Section("When should it run", id="when-title")
-                yield _Rows(id="when")
                 yield _Section("What should it do")
                 yield _FormText(self.values["prompt"], id="f-prompt", tab_behavior="focus",
                                 placeholder="For example: Update the packages, run the tests and fix what breaks")
                 with Horizontal(id="improve"):
                     yield _Button("improve", inline=True)
                     yield _Button("original", inline=True)
-                yield _Section("How should it work")
+                yield _Section("When should it run")
+                yield _Rows(id="when")
+                yield _Section("Settings")
                 yield _Rows(id="how")
-                yield _Section("Past runs", id="runs-title")
-                yield _Rows(id="runs")
             with Vertical(id="automations-footer"):
                 yield Static("", id="automations-help")
-                with Horizontal(id="automations-buttons"):
-                    for key in ("save", "run", "chat", "pause", "send", "undo"):
-                        yield _Button(key)
                 yield _Button("main", wide=True)
                 yield Static("", id="automations-hints")
 
     def on_mount(self) -> None:
         super().on_mount()
-        if self.is_new:
-            self.query_one("#f-name").focus()
-            return
-        self.query_one("#waiting" if self.query_one("#waiting").display else "#f-name").focus()
+        self.query_one("#f-name").focus()
         if self.connect_first:
             self.call_after_refresh(self._ask_to_send if cloud.connected_repo() else self._choose_connection)
 
@@ -1569,13 +1672,6 @@ class AutomationFormModal(_Page):
             return {current: _INTERVALS.get(current, current), **_INTERVALS}
         if key == "where":
             return self._places()
-        if key == "notify":
-            return {"on": "Yes", "off": "No"}
-        if key == "max_minutes":
-            return {**_LIMITS, current: _LIMITS.get(current, f"{current} minutes")}
-        if key == "check":
-            own = {current: current} if current else {}
-            return {"auto": "Find it automatically", **own, "type": "Write my own command"}
         return _CHOICES[key][1]
 
     def _value(self, key: str) -> Any:
@@ -1610,103 +1706,40 @@ class AutomationFormModal(_Page):
         def choice(key: str) -> Tuple[str, str, str]:
             return key, _CHOICES[key][0], _CHOICES[key][1][v[key]]
 
-        how = [("where", "Where it runs", self._places()[v["where"]]),
+        how = [("workdir", "Project folder", v["workdir"]), ("where", "Where it runs", self._places()[v["where"]]),
                ("model", "AI model", v["model"].rsplit("/", 1)[-1] or "the one set in the app"),
-               ("workdir", "Project folder", v["workdir"]), choice("access")]
-        if v["access"] != "read":
-            how += [choice("apply"), choice("conflict"),
-                    ("check", "How to test the project", v["check"] or "Find it automatically")]
-        how += [choice("files"), choice("sync" if v["where"] == "github" else "missed"),
-                ("max_minutes", "Time limit", self._names("max_minutes")[self._value("max_minutes")]),
-                ("notify", "Tell me when it is done", "Yes" if v["notify"] else "No")]
+               ("more", "More settings", "Hide" if self.more else "Show")]
+        if self.more:
+            how += [choice("access")] + ([choice("apply")] if v["access"] != "read" else []) + [
+                ("notify", "Tell me when it is done", "On" if v["notify"] else "Off")]
         self.query_one("#how", _Rows).put(how, keep)
-        self._draw_waiting(a)
-        self._draw_runs(a)
         self._draw_buttons(a)
         self.summary()
-
-    def _draw_waiting(self, a: Optional[au.Automation]) -> None:
-        waiting: List[Tuple[str, str, str]] = []
-        run = au.pending_run(a.id) if a else None
-        if run is not None:
-            count = len(run.changed_files)
-            waiting.append(("view", "View changes", f"{count} file{'' if count == 1 else 's'}"))
-            waiting += [(key, label, "") for key, label in _decisions(run)]
-        rows = self.query_one("#waiting", _Rows)
-        had_focus = rows.has_focus
-        rows.put(waiting)
-        rows.display = self.query_one("#waiting-title").display = bool(waiting)
-        if had_focus and not waiting:
-            self.query_one("#when").focus()
-
-    def _draw_runs(self, a: Optional[au.Automation]) -> None:
-        runs = au.list_runs(a.id) if a else []
-        working = [r for r in runs if r.status == "running"]
-        past = [r for r in runs if r.status != "running"][:10]
-        live = self.query_one("#live", Static)
-        live.update(Text("\n".join(_running_text(r) for r in working), style="#e6edf3"))
-        live.display = self.query_one("#live-title").display = bool(working)
-        rows = self.query_one("#runs", _Rows)
-        rows.put([(r.id, au.format_when(r.started_at), "Skipped" if r.status == "skipped" else
-                                   f"{r.status.capitalize()}, {au.format_duration(r.seconds)}") for r in past],
-                 notes={r.id: au.outcome_text(r) for r in past})
-        rows.display = self.query_one("#runs-title").display = bool(past)
 
     def _draw_buttons(self, a: Optional[au.Automation]) -> None:
         def button(id: str, label: str, key: str = "") -> None:
             self.query_one(f"#b-{id}", _Button).show(label, key)
 
-        runs = au.list_runs(a.id) if a else []
-        running = any(r.status == "running" for r in runs)
-        button("save", "Save" if a else "")
-        button("run", ("Stop" if running else "Run now") if a else "", "stop" if running else "run")
-        button("chat", "Open chat" if any(r.status not in ("running", "skipped") for r in runs) else "")
-        button("pause", ("Pause" if a.enabled else "Resume") if a else "", "pause" if a and a.enabled else "resume")
-        button("send", "Send files" if a and a.where == "github" else "")
-        button("undo", "Undo changes" if runs and runs[0].apply_state == "applied" else "")
         # Only a single connected model can do it.
         able = self.values["model"] and self.values["provider"] not in ("", "orchestrator")
         button("improve", ("Improving…" if self.busy else "Improve with CMDAI CODE") if able else "")
         button("original", "Use my text again" if self.original and not self.busy else "")
         self.query_one("#improve").display = bool(able or self.original)
-        if a:
-            button("main", "Delete", "delete")
-        else:
-            button("main", "Create automation", "create")
-        self.query_one("#b-main").set_class(a is not None, "is-delete")
-        self.query_one("#automations-buttons").display = a is not None
+        button("main", "Save" if a else "Create automation", "save" if a else "create")
         focused = self.focused
         if isinstance(focused, _Button) and not focused.display:
             self.query_one("#b-main").focus()
 
     def summary(self) -> None:
-        """When it runs next, then the focused button or what went wrong."""
-        text = Text(no_wrap=True, overflow="ellipsis")
-        a = au.get_automation(self.automation_id) if self.automation_id else None
-        focused = self.focused
-        following = au.next_run(join_schedule(self.when))
-        if a is not None:
-            running = any(r.status == "running" for r in au.list_runs(a.id))
-            text.append(f"{au.describe_schedule(a.schedule)}.  {au.outlook(a, running, background.enabled())}.", style=_TEXT)
-        elif self.when["repeat"] == "once" and not following:
-            text.append("This date and time have passed. Choose a later one.", style=_ERROR)
+        """What the marked setting does, or what went wrong."""
+        late = self.when["repeat"] == "once" and self.is_new and not au.next_run(join_schedule(self.when))
+        if self.problem or late:
+            text = Text(self.problem or "This date and time have passed. Choose a later one.", style=_ERROR)
+        elif self.values["where"] == "github" and not self.is_new and cloud.last_error():
+            text = Text(f"GitHub: {cloud.last_error()}", style=_ERROR)
         else:
-            text.append(au.describe_schedule(join_schedule(self.when)), style=_TEXT)
-            if following:
-                text.append(f".  Next: {au.format_when(following)}", style=_TEXT)
-        if self.problem:
-            text.append(f"\n{self.problem}", style=_ERROR)
-        elif self.busy:
-            text.append("\nCMDAI CODE is improving the task and the name…", style=_DIM)
-        elif self.note:
-            text.append(f"\n{self.note}", style=_TEXT)
-        elif isinstance(focused, _Button):
-            text.append(f"\n{_HELP.get(focused.key, '')}", style=_DIM)
-        elif self.values["where"] == "github" and cloud.last_error() and a is not None:
-            text.append(f"\nGitHub: {cloud.last_error()}", style=_ERROR)
-        elif a is not None and au.list_runs(a.id):
-            last = au.list_runs(a.id)[0]
-            text.append(f"\nLast run {au.format_when(last.started_at)}: {au.outcome_text(last)}", style=_DIM)
+            text = Text("CMDAI CODE is improving the task and the name…" if self.busy else self.note or self.description(),
+                        style=_TEXT)
         self.footer(text, "Arrows Move   Enter Choose   Tab My automations   Esc Back" if self.is_new
                     else "Arrows Move   Enter Choose   Tab New automation   Esc Back")
 
@@ -1734,7 +1767,7 @@ class AutomationFormModal(_Page):
             self.touched.add("schedule")
             change = {"schedule": join_schedule(self.when)}
         else:
-            self.values[key] = value == "on" if key == "notify" else int(value) if key == "max_minutes" else value
+            self.values[key] = value == "on" if key == "notify" else value
             self.touched.add(key)
             change = {key: self.values[key]}
         self.problem = ""
@@ -1783,12 +1816,8 @@ class AutomationFormModal(_Page):
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         event.stop()
         key = str(event.option.id)
-        if event.option_list.id == "waiting":
-            self._review(key)
-        elif event.option_list.id == "runs":
-            run = au.get_run(key)
-            if run is not None:
-                self._ask(_ResultModal(run), lambda _: self.redraw())
+        if key == "more":
+            self.switch(key)
         elif key == "where" and not self.is_new:
             self._choose_place()
         elif key == "days" and self.when["repeat"] == "days":
@@ -1844,39 +1873,8 @@ class AutomationFormModal(_Page):
             self.original = None
             self.redraw()
             self.query_one("#b-improve" if self.query_one("#b-improve").display else "#f-prompt").focus()
-        elif au.get_automation(self.automation_id) is None:
-            self.redraw()
         elif key == "save":
             self._leave(None)
-        elif key == "chat":
-            self._leave("chat")
-        elif key == "run":
-            self._store_texts()
-            self.run_now()
-        elif key in ("pause", "resume"):
-            self._try(au.update_automation, self.automation_id, enabled=key == "resume")
-            self.redraw()
-        elif key == "delete":
-            self.delete()
-        elif key == "send":
-            self._in_background("Sending files to GitHub…", lambda: cloud.sync(self.automation_id),
-                                lambda sent: self.say("Sent." if sent else "GitHub already has the newest files."))
-        elif key == "stop":
-            for run in au.list_runs(self.automation_id):
-                if run.status == "running":
-                    self.stop(run)
-        elif key == "undo":
-            if self._try(au.undo_run, au.list_runs(self.automation_id)[0].id):
-                self.say("Undone.")
-            self.redraw()
-
-    def _review(self, choice: str) -> None:
-        run = au.pending_run(self.automation_id)
-        if choice == "view" and run is not None:
-            self._ask(_ResultModal(run), lambda _: self.redraw())
-            return
-        self.decide(choice)
-        self.redraw()
 
     # -------------------------------------------------------------- places
 
@@ -1959,7 +1957,11 @@ class AutomationFormModal(_Page):
     # ---------------------------------------------------- filled by a model
 
     def switch(self, key: str) -> None:
-        self._set(key, "off" if self.values[key] else "on")
+        if key == "more":
+            self.more = not self.more
+            self.redraw(key)
+        else:
+            self._set(key, "off" if self.values[key] else "on")
 
     def _texts(self) -> Dict[str, str]:
         return {"name": self.query_one("#f-name", Input).value, "prompt": self.query_one("#f-prompt", TextArea).text}
@@ -2066,7 +2068,7 @@ class AutomationNoticeModal(_ListModal):
                 yield Static("[bold white]While you were away[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield OptionList(*[Option(self._line(r, False), id=r.id) for r in self.runs], id="modal-list")
-            yield Static(Text("↑↓ select   Enter open chat   Esc later", style=_DIM), id="automations-info")
+            yield Static(Text("↑↓ select   Enter Open chat   Esc Later", style=_DIM), id="automations-info")
 
     def on_mount(self) -> None:
         self.listing.focus()
@@ -2102,7 +2104,7 @@ class AutomationNoticeModal(_ListModal):
     @on(OptionList.OptionSelected)
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self.dismiss(self.runs[event.option_index].automation_id)
+        self.dismiss(self.runs[event.option_index].id)
 
     def action_dismiss_modal(self) -> None:
         self.dismiss(None)

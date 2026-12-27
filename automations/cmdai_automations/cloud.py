@@ -959,6 +959,7 @@ def _import(github: GitHub, repo: str, automation: au.Automation, number: str, p
         au._save_run(run)
     if done:
         au.settle_run(run_id, run.status)
+        au.tell_done(au.get_run(run_id) or run)
         au._prune_runs(automation.id)
     return done
 

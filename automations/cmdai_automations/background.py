@@ -1,4 +1,4 @@
-"""Starting automations while CMDAI CODE is closed.
+"""Starting automations while CMDAI CODE is closed, and telling that one is done.
 
 There is no server that stays on. Like OpenCode's scheduler, this leaves the
 clock to the system: a Windows Task Scheduler entry looks once a minute
@@ -7,6 +7,7 @@ whether something is due. It exists only after the user turned it on.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -130,3 +131,57 @@ def check() -> None:
     except Exception as exc:
         with open(au.root_dir() / "background.log", "w", encoding="utf-8") as log:
             log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(exc).__name__}: {exc}\n")
+
+
+# ---------------------------------------------------------------- messages
+
+_SENDER = "CMDAI.CODE.Automations"
+_SENDER_KEY = rf"Software\Classes\AppUserModelId\{_SENDER}"
+_TOAST = """
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{xml}')))
+$toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{sender}').Show($toast)
+"""
+
+
+def _clean(text: str, limit: int) -> str:
+    """Fit for XML: no control characters."""
+    return escape("".join(c if c.isprintable() else " " for c in text)[:limit])
+
+
+def show_message(title: str, text: str) -> bool:
+    """Show a normal Windows message. Nothing depends on it, so it never fails."""
+    if not supported():
+        return False
+    xml = (f"<toast><visual><binding template='ToastGeneric'><text>{_clean(title, 100)}</text>"
+           f"<text>{_clean(text, 300)}</text></binding></visual></toast>")
+    script = _TOAST.replace("{xml}", base64.b64encode(xml.encode("utf-8")).decode()).replace("{sender}", _SENDER)
+    try:
+        import winreg
+
+        # Without it Windows would not know the name to show above the message.
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _SENDER_KEY) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "CMDAI CODE")
+        return _powershell(script).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _powershell(script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(script.encode("utf-16-le")).decode()],
+        capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def forget_messages() -> None:
+    """Take the name for the messages out of Windows again."""
+    if not supported():
+        return
+    import winreg
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _SENDER_KEY)
+    except OSError:
+        pass

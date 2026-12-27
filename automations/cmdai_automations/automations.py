@@ -71,6 +71,8 @@ _EDIT_TOOLS = _READ_TOOLS + ["write", "edit", "multi_edit"]
 _NEVER_TOOLS = ["schedule", "subagent", "memory", "enter_plan_mode", "exit_plan_mode"]
 
 _PRIVATE_DIRS = {".cmdaicode", ".cmdai", ".cmdai_code_project"}
+# Made by tools while they work, so never a change to review.
+_CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 _MAX_FILE_BYTES = 100 * 1024 * 1024
 _MISSED_AFTER = 600.0
 _KEEP_RUNS = 50
@@ -115,10 +117,6 @@ class Automation:
     queued: bool = False  # its time came while the previous run was still working
     created_at: float = field(default_factory=time.time)
 
-    @property
-    def chat_id(self) -> str:
-        return f"automation_{self.id}"
-
 
 @dataclass
 class Run:
@@ -141,10 +139,13 @@ class Run:
     conflicts: List[str] = field(default_factory=list)
     check_output: str = ""
     seen: bool = False
-    in_chat: bool = False
     remote: str = ""  # web address of a run on GitHub
     checks_ok: bool = False
     files_at: float = 0.0  # when the project copy on GitHub last changed
+
+    @property
+    def chat_id(self) -> str:
+        return f"automation_{self.id}"
 
     @property
     def seconds(self) -> float:
@@ -556,7 +557,7 @@ def _collect_changes(work: Path, base: str, run_id: str) -> List[Dict[str, str]]
     for name in ("base", "new"):
         _rmtree(folder / name)
     for status, rel in zip(items[0::2], items[1::2]):
-        if _is_private(rel) or (work / rel).is_symlink():
+        if _is_private(rel) or _CACHE_DIRS & set(rel.split("/")) or (work / rel).is_symlink():
             continue
         if status != "A":
             _write_bytes(folder / "base" / rel, _git(["cat-file", "blob", f"{base}:{rel}"], work))
@@ -715,6 +716,9 @@ def run_diff(run: Run) -> Dict[str, str]:
 # --------------------------------------------------------------------- run
 
 
+_ALONE = "\n\n---\nThis is a scheduled automation."
+
+
 def _task_prompt(automation: Automation) -> str:
     rights = {
         "read": "You may only read. Do not try to change anything; the report is the result.",
@@ -722,9 +726,7 @@ def _task_prompt(automation: Automation) -> str:
         "full": "You may read and edit files and run commands.",
     }[automation.access]
     return (
-        f"{automation.prompt}\n\n"
-        "---\n"
-        "This is a scheduled automation. Nobody is watching, so do not ask questions: "
+        f"{automation.prompt}{_ALONE} Nobody is watching, so do not ask questions: "
         "make a sensible choice and mention it in the report.\n"
         f"You work in a private copy of the project. {rights} Stay inside the current folder. "
         "Do not commit; your file changes are collected automatically.\n"
@@ -797,7 +799,18 @@ def execute_run(run_id: str, completion_fn: Optional[Callable[..., Tuple[str, st
         else:
             path.unlink(missing_ok=True)
     _prune_runs(automation.id)
-    return get_run(run_id) or finished
+    finished = get_run(run_id) or finished
+    if apply:
+        tell_done(finished)
+    return finished
+
+
+def tell_done(run: Run) -> None:
+    """Let the system show that a run is over, if the user wants to know."""
+    automation = get_automation(run.automation_id)
+    if automation is not None and automation.notify:
+        from . import background
+        background.show_message(run.name, f"{outcome_text(run)}.")
 
 
 def settle_run(run_id: str, status: str) -> None:
@@ -872,7 +885,10 @@ def _execute(run: Run, automation: Automation, folder: Path, work: Path,
         if event.get("type") == "tool_start":
             steps.append(_step_label(str(event.get("tool") or ""), event.get("args")))
 
+    talked: List[Dict[str, Any]] = list(saved.get("messages") or [])
+
     def on_checkpoint(messages: List[Dict[str, Any]], _cost: float) -> None:
+        talked[:] = messages
         _write_json(folder / "messages.json", {"messages": messages, "steps": steps,
                                                "seconds": used + time.monotonic() - began})
 
@@ -900,6 +916,7 @@ def _execute(run: Run, automation: Automation, folder: Path, work: Path,
     )
     if result.get("stop_reason") == "stopped" and not stop_file.exists():
         raise _Paused
+    _write_json(folder / "chat.json", {"messages": [m for m in talked if m.get("role") != "system"]})
     report, changes = split_report(result.get("response") or "")
     files = _collect_changes(work, base, run.id) if automation.access != "read" else []
     if not changes and files:
@@ -1145,54 +1162,58 @@ def outcome_text(run: Run) -> str:
 # -------------------------------------------------------------------- chat
 
 
-def sync_chat(automation_id: str) -> str:
-    """Add finished runs to the automation's conversation and return its id."""
-    from cmdai.core.sessions import SessionManager
+def open_chat(run_id: str) -> str:
+    """Make a run a normal conversation, with its tools and results, and return the id.
 
-    automation = get_automation(automation_id)
-    if automation is None:
-        raise ValueError("That automation no longer exists.")
+    Every run has its own one, made when it is first opened: a single one for
+    all runs would grow with each of them and mix old work into new questions.
+    """
+    from cmdai.core.sessions import SessionManager, transcript_from_messages
+
+    run = get_run(run_id)
+    automation = get_automation(run.automation_id) if run else None
+    if run is None or automation is None:
+        raise ValueError("That run no longer exists.")
+    if run.status in ("running", "skipped"):
+        raise ValueError("There is nothing to show yet.")
     manager = SessionManager(project_dir=automation.workdir)
-    chat = manager.load_session(automation.chat_id) or {}
-    messages = list(chat.get("messages") or [])
-    fresh = [r for r in reversed(list_runs(automation_id))
-             if r.status not in ("running", "skipped") and (not r.in_chat or not messages)]
-    if not fresh and messages:
-        return automation.chat_id
-    for run in fresh:
-        messages.append({"role": "user", "content":
-                         f"Automation run, {time.strftime('%d.%m.%Y %H:%M', time.localtime(run.started_at))}\n\n"
-                         f"{automation.prompt}"})
-        messages.append({"role": "assistant", "content": _run_message(run)})
-    if not messages:
-        raise ValueError("This automation has not run yet.")
+    if (manager.load_session(run.chat_id) or {}).get("messages"):
+        return run.chat_id  # The user may have continued it.
+    try:
+        messages = json.loads((_run_dir(run_id) / "chat.json").read_text(encoding="utf-8"))["messages"]
+    except (OSError, ValueError, KeyError, TypeError):
+        messages = []
+    if messages:
+        # The instructions about working alone are not for the reader, nor for the work after it.
+        messages[0]["content"] = str(messages[0].get("content") or "").split(_ALONE)[0]
+        transcript = transcript_from_messages(messages)
+    else:
+        # From GitHub or an older version: only the names of the steps are known.
+        messages = [{"role": "user", "content": automation.prompt}]
+        transcript = transcript_from_messages(messages)
+        for step in run.steps[-50:]:
+            tool, _, target = step.partition(" ")
+            transcript.append({"kind": "tool", "tool": tool, "target": target, "result": {"success": True, "content": ""}})
+    answer = _run_message(run)
+    messages.append({"role": "assistant", "content": answer})
+    transcript.append({"kind": "assistant", "text": answer})
     # No model is stored: opening a session switches the whole app to its model.
     if not manager.save_session(
-        session_id=automation.chat_id, messages=messages, model_id="",
-        title=automation.name, transcript=chat.get("transcript"),
-        workdir=automation.workdir, agent_mode="auto",
+        session_id=run.chat_id, messages=messages, model_id="", transcript=transcript, workdir=automation.workdir,
+        title=f"{run.name}, {time.strftime('%d.%m %H:%M', time.localtime(run.started_at))}", agent_mode="auto",
     ):
         raise ValueError("The conversation could not be saved.")
-    for run in fresh:
-        _update_run(run.id, in_chat=True)
-    return automation.chat_id
+    return run.chat_id
 
 
 def _run_message(run: Run) -> str:
     parts = [run.report or outcome_text(run)]
     if run.changes:
         parts.append("**What changed**\n" + "\n".join(f"- {line}" for line in run.changes))
-    if run.changed_files:
-        names = [f"- `{f['path']}`" for f in run.changed_files[:30]]
-        more = len(run.changed_files) - len(names)
-        parts.append("**Files**\n" + "\n".join(names) + (f"\n- and {more} more" if more else ""))
-    if run.steps:
-        parts.append("**Steps**\n" + "\n".join(f"- `{s.replace('`', '')}`" for s in run.steps[-20:]))
     if run.check_output:
         parts.append("**Tests**\n" + run.check_output.splitlines()[0])
-    parts.append(f"{outcome_text(run)}. Took {format_duration(run.seconds)}.")
     if run.apply_state == "pending":
-        parts.append("The files above are not in your project yet. Open `/automations` to apply or reject them.")
+        parts.append("These changes are not in your project yet. Open `/automations` to review them.")
     return "\n\n".join(parts)
 
 
