@@ -80,17 +80,18 @@ _CHANGES_MARKER = "WHAT CHANGED:"
 
 
 def connected_places() -> List[Tuple[str, str]]:
-    """Places a run can happen, in the order the picker shows them."""
-    places = [("local", "This computer")]
-    from .cloud import connected_repo
-    repo = connected_repo()
-    if repo:
-        places.append(("github", f"GitHub ({repo})"))
-    return places
+    """Places a run can happen, in the order the picker shows them. Every GitHub account is one."""
+    from .cloud import accounts
+    return [("local", "This computer"), *((f"github:{login}", f"GitHub ({login})") for login in accounts())]
 
 
-def place_label(where: str) -> str:
-    return dict(connected_places()).get(where, "GitHub (not connected)" if where == "github" else where)
+def place_of(automation: "Automation") -> str:
+    from .cloud import account_of
+    return f"github:{account_of(automation)}" if automation.where == "github" else automation.where
+
+
+def place_label(place: str) -> str:
+    return dict(connected_places()).get(place, "GitHub (not connected)")
 
 
 @dataclass
@@ -102,6 +103,7 @@ class Automation:
     schedule: str = "manual"
     enabled: bool = True
     where: str = "local"
+    account: str = ""  # which GitHub account it runs on
     provider: str = ""
     model: str = ""
     access: str = "full"
@@ -371,12 +373,14 @@ def create_automation(name: str, prompt: str, workdir: str, schedule: str = "man
 def _check_options(options: Dict[str, Any]) -> None:
     allowed = {f.name for f in fields(Automation)} - {"id", "created_at", "next_run_at", "queued"}
     choices = {"access": ACCESS, "apply": APPLY, "conflict": CONFLICT, "files": FILES,
-               "missed": MISSED, "sync": SYNC, "where": dict(connected_places())}
+               "missed": MISSED, "sync": SYNC, "where": ("local", "github")}
     for key, value in options.items():
         if key not in allowed:
             raise ValueError(f"Unknown setting: {key}")
         if key in choices and value not in choices[key]:
             raise ValueError(f"Unknown value for {key}: {value}")
+    if options.get("where") == "github" and len(connected_places()) == 1:
+        raise ValueError("Connect a GitHub account first.")
 
 
 def update_automation(automation_id: str, **changes: Any) -> Automation:
@@ -1055,8 +1059,8 @@ def tick(now: Optional[float] = None, spawn: bool = True) -> List[str]:
                 run.reason = "Stopped by the user." if stopping else "The run was interrupted."
             _save_run(run)
         busy = {r.automation_id for r in runs if r.status == "running"}
-        from .cloud import load_state
-        on_github = set(load_state().get("sent") or {})
+        from .cloud import sent_ids
+        on_github = sent_ids()
         for automation in list_automations():
             due = automation.next_run_at
             is_due = automation.enabled and 0 < due <= current

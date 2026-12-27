@@ -6,7 +6,10 @@ files in ``page/`` and sends what the user does there to ``answer``.
 
 from __future__ import annotations
 
+import os
+import threading
 import time
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -86,11 +89,11 @@ def _list(_data: Dict[str, Any]) -> Dict[str, Any]:
 def _choices(_data: Dict[str, Any]) -> Dict[str, Any]:
     """Everything the form offers, with the same words as in the terminal."""
     places = dict(au.connected_places())
-    places.setdefault("github", "GitHub")
+    places["github"] = "GitHub" if len(places) == 1 else "Another GitHub account"  # Connects one first.
     return {
         "repeat": REPEAT, "old_repeat": OLD_REPEAT, "week": WEEK, "every": INTERVALS, "access": au.ACCESS, "apply": au.APPLY,
         "where": places, "notes": VALUE_HELP, "when": split_schedule("daily 09:00"),
-        "github": cloud.connected_repo(), "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
+        "ways": _ways(), "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
     }
 
 
@@ -108,11 +111,13 @@ def _show(data: Dict[str, Any]) -> Dict[str, Any]:
             note = au.outlook(a, False, True)
         elif a.where == "local" and not background.enabled():
             note = "Starts only if CMDAI CODE is open then."
+        elif a.where == "github":
+            note = cloud.readiness(a)
     return {
         "now": time.time(), "id": a.id, "enabled": a.enabled, "when": au.describe_schedule(a.schedule), "note": note,
         "next_run_at": a.next_run_at if a.enabled else 0, "once_at": once_at if a.enabled else 0,
-        "values": {**{key: getattr(a, key) for key in _EDITABLE}, "where": a.where, "when": split_schedule(a.schedule)},
-        "place": au.place_label(a.where), "problem": cloud.last_error() if a.where == "github" else "",
+        "values": {**{key: getattr(a, key) for key in _EDITABLE}, "where": au.place_of(a), "when": split_schedule(a.schedule)},
+        "place": au.place_label(au.place_of(a)), "problem": cloud.last_error(cloud.account_of(a)) if a.where == "github" else "",
         "running": {"id": running.id, "started_at": running.started_at} if running else None,
         "waiting": {"id": waiting.id, "files": len(waiting.changed_files)} if waiting else None,
         "last": {"id": last.id, "outcome": au.outcome_text(last), "report": last.report, "changes": last.changes,
@@ -189,7 +194,7 @@ def _settings(data: Dict[str, Any]) -> Dict[str, Any]:
         values["schedule"] = join_schedule({**split_schedule("daily 09:00"), **dict(data.get("when") or {})})
     except (KeyError, TypeError) as exc:
         raise ValueError("Choose when it should run.") from exc
-    if data.get("where") == "github":
+    if str(data.get("where")).startswith("github"):
         cloud.cron_for(values["schedule"])  # Refuses what GitHub cannot run.
     return values
 
@@ -221,7 +226,7 @@ def _save(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def _tell_github(automation: au.Automation) -> None:
     """Bring a change to GitHub at once, when the automation is or was there."""
-    if automation.where == "github" and cloud.connected_repo():
+    if automation.where == "github" and cloud.accounts():
         cloud.sync_in_background()
 
 
@@ -295,12 +300,23 @@ def _background(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def _part(_data: Dict[str, Any]) -> Dict[str, Any]:
     """What the settings show: the start in the background and the GitHub account."""
-    return {"background": {"supported": background.supported(), "on": background.enabled(refresh=True)}, "repo": cloud.connected_repo(),
-            "new_token": cloud.NEW_TOKEN_URL}
+    return {"background": {"supported": background.supported(), "on": background.enabled(refresh=True)},
+            "accounts": [{"login": login, "repo": account["repo"], "problem": str(account.get("error") or ""),
+                          "automations": [a.name for a in cloud.using(login)]} for login, account in cloud.accounts().items()],
+            "ways": _ways(), "new_token": cloud.NEW_TOKEN_URL, "folder": str(au.root_dir()), "explorer": os.name == "nt"}
 
 
-def _disconnect(_data: Dict[str, Any]) -> Dict[str, Any]:
-    cloud.disconnect()
+def _folder(_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Show the folder with the automations in the File Explorer."""
+    if os.name != "nt":
+        raise ValueError("The folder can't be opened on this computer.")
+    au.root_dir().mkdir(parents=True, exist_ok=True)
+    os.startfile(au.root_dir())
+    return {}
+
+
+def _disconnect(data: Dict[str, Any]) -> Dict[str, Any]:
+    cloud.disconnect(str(data.get("login") or ""), move=data.get("move") is True, force=data.get("force") is True)
     return {}
 
 
@@ -311,8 +327,45 @@ def _connect(data: Dict[str, Any]) -> Dict[str, Any]:
     return {"repo": cloud.connect(token)}
 
 
+# The login that waits for its code to be typed on github.com. Only the newest counts.
+_login: Dict[str, Any] = {}
+
+
+def _ways() -> List[str]:
+    """How one can sign in, besides an access token."""
+    return [way for way, able in (("click", cloud.CLIENT_ID and cloud.LOGIN_SERVER), ("code", cloud.CLIENT_ID)) if able]
+
+
+def _start_login(data: Dict[str, Any]) -> Dict[str, Any]:
+    global _login
+    click = cloud.ClickLogin() if data.get("how") == "click" else None
+    asked = {} if click else cloud.start_browser_login()
+    mine = _login = {"id": uuid.uuid4().hex, "repo": "", "problem": "", "seen": time.monotonic()}
+
+    def wait() -> None:
+        try:
+            # The page asks all the time. When it stops, the window was closed.
+            def closed() -> bool:
+                return _login is not mine or time.monotonic() - mine["seen"] > 60
+            mine["repo"] = cloud.connect(click.wait(closed) if click else cloud.wait_for_browser_login(asked, closed))
+        except Exception as exc:
+            mine["problem"] = str(exc) or type(exc).__name__
+
+    threading.Thread(target=wait, daemon=True, name="cmdai-github-login").start()
+    return {"id": mine["id"], "code": str(asked.get("user_code") or ""), "page": click.url if click else f"{cloud.GIT_URL}/login/device"}
+
+
+def _check_login(data: Dict[str, Any]) -> Dict[str, Any]:
+    if _login.get("id") != data.get("id"):
+        raise ValueError("This login was replaced by a newer one.")
+    _login["seen"] = time.monotonic()
+    if _login["problem"]:
+        raise ValueError(_login["problem"])
+    return {"repo": _login["repo"]}
+
+
 def _preview(data: Dict[str, Any]) -> Dict[str, Any]:
-    plan = cloud.preview(_automation(data).id)
+    plan = cloud.preview(_automation(data).id, str(data.get("account") or ""))
     return {**plan, "files": plan["files"][:1000], "count": len(plan["files"]), "skipped": plan["skipped"][:1000]}
 
 
@@ -321,7 +374,7 @@ def _send(data: Dict[str, Any]) -> Dict[str, Any]:
     a = _automation(data)
     if str(data.get("workdir") or "") != a.workdir:
         raise ValueError("The project folder changed meanwhile. Look at the files again.")
-    cloud.move_to_github(a.id, a.workdir)
+    cloud.move_to_github(a.id, a.workdir, str(data.get("account") or ""))
     return {}
 
 
@@ -329,6 +382,6 @@ _ACTIONS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "list": _list, "choices": _choices, "show": _show, "news": _news, "seen": _seen, "chat": _chat, "changes": _changes,
     "create": _create, "save": _save, "pause": _switch(False), "resume": _switch(True), "run": _run, "stop": _stop,
     "delete": _delete, "apply": _apply, "reject": _reject, "undo": _undo, "improve": _improve,
-    "background": _background, "part": _part, "connect": _connect, "disconnect": _disconnect,
+    "background": _background, "part": _part, "connect": _connect, "disconnect": _disconnect, "login": _start_login, "login-check": _check_login, "folder": _folder,
     "preview": _preview, "send": _send,
 }

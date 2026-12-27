@@ -46,6 +46,8 @@ button.au-row:focus-visible { outline: 2px solid var(--accent-blue); outline-off
 .au-dialog-body details > :not(summary) { margin: 0 14px 12px; }
 .au-steps { padding-left: 20px; list-style: decimal; }
 .au-steps li + li { margin-top: 6px; }
+.au-code { padding: 14px; border: 1px solid var(--border-hairline); border-radius: var(--r-md); background: var(--bg-stage); color: var(--text-primary); font-family: var(--font-mono); font-size: 26px; letter-spacing: 0.12em; text-align: center; user-select: all; }
+.au-wait { color: var(--text-muted); }
 /* Its own layer: Edge otherwise forgets to draw the buttons after a list above them unfolds. */
 .au-dialog-foot { will-change: transform; flex-shrink: 0; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .au-files { max-height: 200px; padding-top: 10px; border-top: 1px solid var(--border-hairline); overflow-y: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }

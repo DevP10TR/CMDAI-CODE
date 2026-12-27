@@ -17,23 +17,30 @@ import io
 import json
 import os
 import re
+import secrets
 import subprocess
 import tarfile
 import tempfile
 import time
 import zipfile
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from . import automations as au
 from .sealed import seal
 
 API_URL = "https://api.github.com"
 GIT_URL = "https://github.com"
-# Browser login needs an OAuth app registered on GitHub with device flow on.
-# The id is public by design; without one, the other two ways still work.
-CLIENT_ID = os.environ.get("CMDAI_GITHUB_CLIENT_ID", "").strip()
+# The app registered on GitHub for CMDAI CODE. The id is public by design. With it
+# people sign in by typing a short code. With the address of the server from
+# ``login-server/`` as well, one click is enough. An access token always works.
+_OWN_CLIENT_ID = ""
+_OWN_LOGIN_SERVER = ""
+CLIENT_ID = os.environ.get("CMDAI_GITHUB_CLIENT_ID", "").strip() or _OWN_CLIENT_ID
+LOGIN_SERVER = os.environ.get("CMDAI_GITHUB_LOGIN_SERVER", "").strip() or _OWN_LOGIN_SERVER
 SCOPES = "repo workflow"
 
 _REPO_NAME = "cmdai-code-cloud"
@@ -61,23 +68,43 @@ def _state_path() -> Path:
 
 
 def load_state() -> Dict[str, Any]:
+    """``accounts`` holds what is known about every GitHub account, by its name."""
     try:
         data = json.loads(_state_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("repo"):  # From the time when there was only one account.
+        login = str(data["repo"]).split("/")[0]
+        known = {key: data[key] for key in ("repo", "sent", "keys", "salt", "error") if key in data}
+        agreed = {i: {"account": login, "workdir": folder} for i, folder in (data.get("approved") or {}).items()}
+        return {"accounts": {login: known}, "approved": agreed}
+    return data
 
 
 def _save_state(state: Dict[str, Any]) -> None:
     au._write_json(_state_path(), state)
 
 
-def connected_repo() -> str:
-    return str(load_state().get("repo") or "")
+def accounts() -> Dict[str, Dict[str, Any]]:
+    """The connected GitHub accounts, in the order they were connected."""
+    return load_state().get("accounts") or {}
 
 
-def last_error() -> str:
-    return str(load_state().get("error") or "")
+def account_of(automation: au.Automation, known: Optional[Dict[str, Any]] = None) -> str:
+    """The account an automation runs on. Older ones do not name it."""
+    return automation.account or next(iter(accounts() if known is None else known), "")
+
+
+def sent_ids(state: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """Automations that GitHub has now, with the account each one is on."""
+    known = accounts() if state is None else state.get("accounts") or {}
+    return {i: login for login, account in known.items() for i in account.get("sent") or {}}
+
+
+def last_error(login: str) -> str:
+    return str(accounts().get(login, {}).get("error") or "")
 
 
 # ------------------------------------------------------------------- login
@@ -99,7 +126,7 @@ def start_browser_login() -> Dict[str, Any]:
     return data
 
 
-def wait_for_browser_login(data: Dict[str, Any], cancelled: Callable[[], bool] = lambda: False) -> str:
+def wait_for_browser_login(data: Dict[str, Any], cancelled: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
     import requests
 
     wait = max(1, int(data.get("interval") or 5))
@@ -114,12 +141,124 @@ def wait_for_browser_login(data: Dict[str, Any], cancelled: Callable[[], bool] =
         except (requests.RequestException, ValueError):
             continue
         if answer.get("access_token"):
-            return str(answer["access_token"])
+            return answer
         if answer.get("error") == "slow_down":
             wait += 5
         elif answer.get("error") != "authorization_pending":
             raise CloudError(str(answer.get("error_description") or "GitHub refused the login."))
     raise CloudError("The login was not finished in time.")
+
+
+_DONE_PAGE = """<!doctype html><meta charset="utf-8"><title>CMDAI CODE</title>
+<body style="font:16px system-ui;background:#111114;color:#eee;display:grid;place-items:center;height:100vh;margin:0">
+<p>%s You can close this page and go back to CMDAI CODE.</p>"""
+
+
+class ClickLogin:
+    """Sign in with one click: GitHub sends the browser back to this computer.
+
+    ``url`` is the page to open. The answer is only taken with the ``state`` made
+    here, and the code in it is worth nothing without ``_verifier``.
+    """
+
+    def __init__(self) -> None:
+        if not (CLIENT_ID and LOGIN_SERVER):
+            raise CloudError("This way to sign in is not set up in this version of CMDAI CODE.")
+        self._state, self._verifier, self._answer = secrets.token_urlsafe(32), secrets.token_urlsafe(48), {}
+        login = self
+
+        class Page(BaseHTTPRequestHandler):
+            timeout = 5
+
+            def do_GET(self) -> None:
+                address = urlsplit(self.path)
+                asked = dict(parse_qsl(address.query))
+                if address.path != "/callback" or not secrets.compare_digest(asked.get("state", "").encode(), login._state.encode()):
+                    self.send_error(404)
+                    return
+                login._answer = asked
+                body = (_DONE_PAGE % ("Signed in." if asked.get("code") else "Nothing was connected.")).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_: Any) -> None:
+                pass  # The address holds the code.
+
+        self._server = HTTPServer(("127.0.0.1", 0), Page)
+        self._server.timeout = 0.5
+        self._back = f"http://127.0.0.1:{self._server.server_port}/callback"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(self._verifier.encode()).digest()).decode().rstrip("=")
+        self.url = f"{GIT_URL}/login/oauth/authorize?" + urlencode({
+            "client_id": CLIENT_ID, "redirect_uri": self._back, "scope": SCOPES, "state": self._state,
+            "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account"})
+
+    def wait(self, cancelled: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
+        deadline = time.monotonic() + 600
+        try:
+            while not self._answer and time.monotonic() < deadline and not cancelled():
+                self._server.handle_request()
+        finally:
+            self._server.server_close()
+        if not self._answer:
+            raise CloudError("The login was not finished in time.")
+        if not self._answer.get("code"):
+            raise CloudError("You did not allow it on GitHub, so nothing was connected.")
+        return {**_ask_login_server({"code": self._answer["code"], "code_verifier": self._verifier, "redirect_uri": self._back}),
+                "by_server": True}
+
+
+def _ask_login_server(data: Dict[str, str]) -> Dict[str, Any]:
+    import requests
+
+    try:
+        answer = requests.post(LOGIN_SERVER, json=data, timeout=30).json()
+    except (requests.RequestException, ValueError) as exc:
+        raise CloudError("The login server of CMDAI CODE did not answer. Sign in with a code instead.") from exc
+    if not isinstance(answer, dict) or not answer.get("access_token"):
+        detail = answer.get("error_description") if isinstance(answer, dict) else ""
+        raise CloudError(str(detail or "GitHub refused the login."))
+    return answer
+
+
+def _login_text(answer: Dict[str, Any]) -> str:
+    """A login as it is stored: only the token, or with what renews it when it expires."""
+    if not answer.get("refresh_token"):
+        return str(answer["access_token"])
+    return json.dumps({"token": answer["access_token"], "refresh": answer["refresh_token"],
+                       "until": int(time.time() + int(answer.get("expires_in") or 28800)), "by_server": bool(answer.get("by_server"))})
+
+
+def _renewed(login: str) -> str:
+    """The token of this account. One that is about to expire is replaced first."""
+    import keyring
+
+    def stored() -> Dict[str, Any]:
+        text = keyring.get_password(*_login_store(login)) or keyring.get_password(*_KEYRING) or ""
+        return json.loads(text) if text.startswith("{") else {"token": text}
+
+    known = stored()
+    if known.get("until", time.time() + 9999) - time.time() > 600:
+        return str(known["token"])
+    with au._lock(".login", wait=60.0, stale=120.0):
+        known = stored()  # Another window may have renewed it: the old one works only once.
+        if known["until"] - time.time() > 600:
+            return str(known["token"])
+        if known["by_server"]:
+            answer = _ask_login_server({"refresh_token": known["refresh"]})
+        else:
+            import requests
+            try:
+                answer = requests.post(f"{GIT_URL}/login/oauth/access_token", headers={"Accept": "application/json"}, timeout=20, data={
+                    "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": known["refresh"]}).json()
+            except (requests.RequestException, ValueError) as exc:
+                raise CloudError(f"No connection to GitHub: {type(exc).__name__}") from exc
+        if not answer.get("access_token"):
+            raise CloudError("GitHub login has expired. Connect GitHub again in /automations.")
+        keyring.set_password(*_login_store(login), _login_text({**answer, "by_server": known["by_server"]}))
+        return str(answer["access_token"])
 
 
 class GitHub:
@@ -151,22 +290,28 @@ class GitHub:
         raise CloudError(f"GitHub answered {reply.status_code}: {detail or path}"[:300])
 
 
-def _client() -> GitHub:
-    state = load_state()
-    if not state.get("repo"):
+def _login_store(login: str) -> Tuple[str, str]:
+    return _KEYRING[0], f"{_KEYRING[1]}:{login}"
+
+
+def _client(login: str) -> Tuple[GitHub, str]:
+    """GitHub with the login of this account, and the account's repository."""
+    account = accounts().get(login)
+    if not account:
         raise CloudError("GitHub is not connected.")
     try:
-        import keyring
-        return GitHub(keyring.get_password(*_KEYRING) or "")
+        token = _renewed(login)
     except CloudError:
         raise
     except Exception as exc:
         raise CloudError(f"The system password store is not available: {exc}") from exc
+    return GitHub(token), str(account["repo"])
 
 
-def connect(token: str) -> str:
+def connect(answer: Union[str, Dict[str, Any]]) -> str:
     """Check the login of the user's own account, find or create the private repository, remember both."""
-    github = GitHub(token)
+    answer = {"access_token": answer} if isinstance(answer, str) else answer
+    github = GitHub(str(answer["access_token"]))
     who = github.call("GET", "/user")
     scopes = who.headers.get("X-OAuth-Scopes")
     if scopes:
@@ -194,27 +339,51 @@ def connect(token: str) -> str:
 
     try:
         import keyring
-        keyring.set_password(*_KEYRING, token)
+        keyring.set_password(*_login_store(login), _login_text(answer))
     except Exception as exc:
         raise CloudError(f"The login could not be stored safely: {exc}") from exc
     with au._lock(".cloud", wait=30.0, stale=2400.0):
-        old = load_state()
-        state = old if old.get("repo") == repo else {"sent": {}, "keys": {}}
-        state.update(repo=repo, error="")
+        state = load_state()
+        known = state.setdefault("accounts", {})
+        if known.get(login, {}).get("repo") != repo:
+            known[login] = {"sent": {}, "keys": {}}
+        known[login].update(repo=repo, error="")
         _save_state(state)
     return repo
 
 
-def disconnect() -> None:
-    if any(a.where == "github" for a in au.list_automations()) or load_state().get("sent"):
-        raise CloudError("Some automations still run on GitHub. Move or delete them first.")
-    try:
-        import keyring
-        keyring.delete_password(*_KEYRING)
-    except Exception:
-        pass
+def using(login: str) -> List[au.Automation]:
+    """Automations that run on this account."""
+    sent = sent_ids()
+    return [a for a in au.list_automations() if a.where == "github" and account_of(a) == login or sent.get(a.id) == login]
+
+
+def disconnect(login: str, move: bool = False, force: bool = False) -> None:
+    """Sign out of an account. ``move`` first brings its automations back to this computer.
+
+    ``force`` also signs out when GitHub cannot be told, for example because the
+    login was withdrawn there. The automations then keep running on GitHub.
+    """
+    if using(login) and not move:
+        raise CloudError("Some automations still run on this account. Move or delete them first.")
+    for automation in using(login):
+        if automation.where == "github":
+            au.update_automation(automation.id, where="local")
+    if login in sent_ids().values() and not force:
+        sync("all")
+        if login in sent_ids().values():
+            raise CloudError(last_error(login) or "GitHub still has some automations. Check the internet connection and try again.")
     with au._lock(".cloud", wait=30.0, stale=2400.0):
-        _state_path().unlink(missing_ok=True)
+        state = load_state()
+        state.get("accounts", {}).pop(login, None)
+        state["approved"] = {i: a for i, a in (state.get("approved") or {}).items() if a["account"] != login}
+        _save_state(state) if state.get("accounts") else _state_path().unlink(missing_ok=True)
+    for name in (_login_store(login), *(() if accounts() else (_KEYRING,))):
+        try:
+            import keyring
+            keyring.delete_password(*name)
+        except Exception:
+            pass  # It is not there.
 
 
 # ---------------------------------------------------------------- schedule
@@ -403,26 +572,32 @@ def files_to_send(automation: au.Automation, project: Optional[Path] = None) -> 
     return send, skipped
 
 
-def preview(automation_id: str) -> Dict[str, Any]:
+def preview(automation_id: str, login: str = "") -> Dict[str, Any]:
     """What would go to GitHub, for the user to agree to. Sends nothing."""
     automation = au.get_automation(automation_id)
     if automation is None:
         raise CloudError("That automation no longer exists.")
+    login = login or account_of(automation)
+    if login not in accounts():
+        raise CloudError("GitHub is not connected.")
     cron_for(automation.schedule)
     provider = _model_of(automation)[0]
     send, skipped = files_to_send(automation)
     folder = Path(automation.workdir)
-    return {"files": send, "skipped": skipped, "provider": provider, "repo": connected_repo(),
+    return {"files": send, "skipped": skipped, "provider": provider, "repo": accounts()[login]["repo"], "account": login,
             "workdir": automation.workdir, "bytes": sum((folder / rel).stat().st_size for rel in send)}
 
 
-def move_to_github(automation_id: str, workdir: str) -> None:
-    """The user agreed to send this folder. Any other folder needs a new yes."""
+def move_to_github(automation_id: str, workdir: str, login: str = "") -> None:
+    """The user agreed to send this folder to this account. Any other needs a new yes."""
+    login = login or next(iter(accounts()), "")
     with au._lock(".cloud", wait=600.0, stale=2400.0):
         state = load_state()
-        state.setdefault("approved", {})[automation_id] = workdir
+        if login not in state.get("accounts", {}):
+            raise CloudError("GitHub is not connected.")
+        state.setdefault("approved", {})[automation_id] = {"account": login, "workdir": workdir}
         _save_state(state)
-    au.update_automation(automation_id, where="github")
+    au.update_automation(automation_id, where="github", account=login)
     sync(automation_id)
 
 
@@ -593,88 +768,142 @@ def _files_due(automation: au.Automation, sent: Dict[str, Any], now: bool) -> st
     return signature if time.monotonic() - since >= _QUIET_SECONDS else ""
 
 
+def _described(automation: au.Automation, settled: List[str]) -> Tuple[Dict[str, Any], str, str, str]:
+    """Settings, workflow, key, and a mark that changes with anything GitHub has to know."""
+    settings, key = _settings_for(automation, settled)
+    workflow = workflow_text(automation, settings["provider"])
+    mark = hashlib.sha256(json.dumps([settings, workflow, _runner_signature()]).encode()).hexdigest()
+    return settings, workflow, key, mark
+
+
 def sync(now: str = "") -> bool:
     """Make GitHub match this computer. ``now`` skips the quiet time: an id or "all".
 
     Returns whether anything was sent. Problems with one automation are
     remembered for its settings screen and do not hold up the others.
     """
-    if not connected_repo():
+    if not accounts():
         return False
     with au._lock(".cloud", wait=600.0 if now else 0.0, stale=2400.0):
         state = load_state()
-        repo, sent = str(state["repo"]), state.setdefault("sent", {})
-        wanted = {a.id: a for a in au.list_automations() if a.where == "github"}
-        changed: Dict[str, Dict[str, Any]] = {}
-        problems: List[str] = []
-        github: Optional[GitHub] = None
-        store: Optional[_Store] = None
-
-        def online() -> Tuple[GitHub, _Store]:
-            nonlocal github, store
-            if github is None or store is None:
-                github = _client()
-                if not github.call("GET", f"/repos/{repo}").json().get("private"):
-                    raise CloudError(f"{repo} is no longer private, so nothing is sent there.")
-                store = _Store(repo, github.token)
-            return github, store
-
-        for automation in wanted.values():
-            before = dict(sent.get(automation.id) or {})
-            try:
-                if (state.get("approved") or {}).get(automation.id) != automation.workdir:
-                    raise CloudError("the folder changed. Choose GitHub under Where it runs again to agree to its files.")
-                files = _files_due(automation, before, now in ("all", automation.id))
-                # A decision only counts together with the files it changed.
-                settled = _settled(automation.id) if files or not before else list(before.get("settled") or [])
-                if not files and automation.sync == "auto" and _signature(automation) == before.get("files"):
-                    settled = _settled(automation.id)
-                settings, key = _settings_for(automation, settled)
-                workflow = workflow_text(automation, settings["provider"])
-                mark = hashlib.sha256(json.dumps([settings, workflow, _runner_signature()]).encode()).hexdigest()
-                salt = str(state.get("salt") or "")
-                key_mark = hashlib.pbkdf2_hmac("sha256", key.encode(), salt.encode(), 100_000).hex()
-                key_known = (state.get("keys") or {}).get(_secret_name(settings["provider"])) == key_mark
-                if not files and mark == before.get("mark") and key_known:
-                    continue
-                hub, git = online()
-                _put_key(hub, repo, state, settings["provider"], key)
-                entry = {**before, "mark": mark, "settled": settled}
-                if files:
-                    tree = _snapshot(git, automation)
-                    if tree != before.get("tree"):
-                        commit = git.commit(tree, "Project files")
-                        git.git("push", "-q", "--force", git.url, f"{commit}:refs/heads/project/{automation.id}")
-                        git.git("update-ref", f"refs/sent/{automation.id}", commit)
-                    entry.update(tree=tree, files=files, sent_at=time.time())
-                changed[automation.id] = {"entry": entry, "settings": settings, "workflow": workflow}
-            except (CloudError, RuntimeError, OSError, ValueError) as exc:
-                problems.append(f"{automation.name}: {exc}")
-        gone = [i for i in sent if i not in wanted]
-        try:
-            if changed or gone:
-                hub, git = online()
-                _publish(git, changed, gone)
-                for automation_id in gone:
-                    _end_runs(hub, repo, automation_id)
-                    state.get("approved", {}).pop(automation_id, None)
-                    hub.call("DELETE", f"/repos/{repo}/git/refs/heads/project/{automation_id}", ok=(404, 422))
-                    sent.pop(automation_id)
-                sent.update({i: c["entry"] for i, c in changed.items()})
-        except (CloudError, RuntimeError, OSError) as exc:
-            problems.append(str(exc))
-        state["error"] = "\n".join(problems)
-        if state != load_state():
+        before = json.dumps(state)
+        known = state.get("accounts") or {}
+        home = {a.id: account_of(a, known) for a in au.list_automations() if a.where == "github"}
+        # Accounts that lose an automation come first, so it is never on two of them.
+        order = sorted(known, key=lambda login: all(home.get(i) == login for i in known[login].get("sent") or {}))
+        problems: Dict[str, List[str]] = {}
+        sent = [_sync_account(state, login, home, now, problems.setdefault(login, [])) for login in order]
+        for login, texts in problems.items():
+            known[login]["error"] = "\n".join(texts)
+        if json.dumps(state) != before:
             _save_state(state)
-        if problems and now:
-            raise CloudError(problems[0])
-        return bool(changed or gone)
+        first = [text for login in ([home[now]] if now in home else order) for text in problems.get(login, [])]
+        if first and now:
+            raise CloudError(first[0])
+        return any(sent)
+
+
+def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: str, problems: List[str]) -> bool:
+    account = state["accounts"][login]
+    repo, sent = str(account["repo"]), account.setdefault("sent", {})
+    elsewhere = {i for i, on in sent_ids(state).items() if on != login}
+    changed: Dict[str, Dict[str, Any]] = {}
+    github: Optional[GitHub] = None
+    store: Optional[_Store] = None
+
+    def online() -> Tuple[GitHub, _Store]:
+        nonlocal github, store
+        if github is None or store is None:
+            github = _client(login)[0]
+            if not github.call("GET", f"/repos/{repo}").json().get("private"):
+                raise CloudError(f"{repo} is no longer private, so nothing is sent there.")
+            store = _Store(repo, github.token)
+        return github, store
+
+    for automation in au.list_automations():
+        if home.get(automation.id) != login:
+            continue
+        before = dict(sent.get(automation.id) or {})
+        try:
+            if automation.id in elsewhere:
+                raise CloudError("it could not leave the other GitHub account yet. It is tried again.")
+            if (state.get("approved") or {}).get(automation.id) != {"account": login, "workdir": automation.workdir}:
+                raise CloudError("the folder changed. Choose GitHub under Where it runs again to agree to its files.")
+            files = _files_due(automation, before, now in ("all", automation.id))
+            # A decision only counts together with the files it changed.
+            settled = _settled(automation.id) if files or not before else list(before.get("settled") or [])
+            if not files and automation.sync == "auto" and _signature(automation) == before.get("files"):
+                settled = _settled(automation.id)
+            settings, workflow, key, mark = _described(automation, settled)
+            salt = str(account.get("salt") or "")
+            key_mark = hashlib.pbkdf2_hmac("sha256", key.encode(), salt.encode(), 100_000).hex()
+            key_known = (account.get("keys") or {}).get(_secret_name(settings["provider"])) == key_mark
+            if not files and mark == before.get("mark") and key_known:
+                continue
+            hub, git = online()
+            _put_key(hub, repo, account, settings["provider"], key)
+            entry = {**before, "mark": mark, "settled": settled}
+            if files:
+                tree = _snapshot(git, automation)
+                if tree != before.get("tree"):
+                    commit = git.commit(tree, "Project files")
+                    git.git("push", "-q", "--force", git.url, f"{commit}:refs/heads/project/{automation.id}")
+                    git.git("update-ref", f"refs/sent/{automation.id}", commit)
+                entry.update(tree=tree, files=files, sent_at=time.time())
+            changed[automation.id] = {"entry": entry, "settings": settings, "workflow": workflow}
+        except (CloudError, RuntimeError, OSError, ValueError) as exc:
+            problems.append(f"{automation.name}: {exc}")
+    gone = [i for i in sent if home.get(i) != login]
+    try:
+        if changed or gone:
+            hub, git = online()
+            _publish(git, changed, gone)
+            for automation_id in gone:
+                _end_runs(hub, repo, automation_id)
+                if (state.get("approved") or {}).get(automation_id, {}).get("account") == login:
+                    state["approved"].pop(automation_id)
+                hub.call("DELETE", f"/repos/{repo}/git/refs/heads/project/{automation_id}", ok=(404, 422))
+                sent.pop(automation_id)
+            sent.update({i: c["entry"] for i, c in changed.items()})
+    except (CloudError, RuntimeError, OSError) as exc:
+        problems.append(str(exc))
+    return bool(changed or gone)
+
+
+_looked: Dict[str, Tuple[float, str]] = {}
+
+
+def readiness(automation: au.Automation) -> str:
+    """Whether the computer may be turned off, for an automation on GitHub."""
+    login = account_of(automation)
+    if login not in accounts():
+        return "Its GitHub account is signed out. Choose another place in Edit."
+    if last_error(login):
+        return ""  # The problem itself is shown.
+    entry = (accounts()[login].get("sent") or {}).get(automation.id)
+    if not entry:
+        return "Sending it to GitHub. Keep the computer on."
+    at, text = _looked.get(automation.id, (0.0, ""))
+    if text and time.monotonic() - at < 10:
+        return text
+    try:
+        if _described(automation, list(entry.get("settled") or []))[3] != entry.get("mark"):
+            text = "GitHub does not have your last change yet. Keep the computer on."
+        elif _signature(automation) != entry.get("files"):
+            text = "The project has newer files. They are sent when you stop changing them for 2 minutes." \
+                if automation.sync == "auto" else "The project has newer files. They are sent when you press Run now."
+        else:
+            text = "Ready. You can turn off this computer."
+    except (CloudError, RuntimeError, OSError, ValueError) as exc:
+        text = str(exc)
+    _looked[automation.id] = (time.monotonic(), text)
+    return text
 
 
 def _end_runs(github: GitHub, repo: str, automation_id: str) -> None:
     """Runs still going on GitHub when their automation leaves it."""
     for run in au.list_runs(automation_id):
-        if run.remote and run.status == "running":
+        if f"/{repo}/actions/" in run.remote and run.status == "running":
             github.call("POST", f"/repos/{repo}/actions/runs/{int(run.remote.rsplit('/', 1)[-1])}/cancel", ok=(404, 409))
             au._update_run(run.id, status="stopped", finished_at=time.time(), reason="The automation left GitHub.")
 
@@ -776,9 +1005,9 @@ def _publish(store: _Store, changed: Dict[str, Dict[str, Any]], gone: List[str])
 
 def moving() -> bool:
     """Whether an automation still has to arrive on GitHub or leave it."""
-    if not connected_repo():
+    if not accounts():
         return False
-    return {a.id for a in au.list_automations() if a.where == "github"} != set(load_state().get("sent") or {})
+    return {a.id: account_of(a) for a in au.list_automations() if a.where == "github"} != sent_ids()
 
 
 def sync_in_background() -> None:
@@ -787,7 +1016,7 @@ def sync_in_background() -> None:
 
 def sync_on_exit() -> None:
     """Send the last changes after CMDAI CODE closes, without making it wait."""
-    if connected_repo() and (moving() or any(a.where == "github" and a.sync == "auto" for a in au.list_automations())):
+    if accounts() and (moving() or any(a.where == "github" and a.sync == "auto" for a in au.list_automations())):
         sync_in_background()
 
 
@@ -809,19 +1038,20 @@ def delete_everything() -> None:
     automations = au.list_automations()
     if any(r.status == "running" and not r.remote for r in au.list_runs()):
         raise CloudError("An automation is working right now. Stop it first.")
-    if load_state().get("sent"):
+    if sent_ids():
         for automation in automations:
             if automation.where == "github":
                 au.update_automation(automation.id, where="local")
         sync("all")
-        if load_state().get("sent"):
+        if sent_ids():
             raise CloudError("GitHub still has some automations. Check the internet connection and try again.")
     for automation in automations:
         for run in au.list_runs(automation.id):
             if run.status == "running":
                 au._update_run(run.id, status="stopped", finished_at=time.time())
         au.delete_automation(automation.id)
-    disconnect()
+    for login in accounts():
+        disconnect(login)
     au._rmtree(au.root_dir())
 
 
@@ -831,7 +1061,7 @@ def delete_everything() -> None:
 def start(automation_id: str) -> None:
     """Send the newest files and start a run on GitHub."""
     sync(automation_id)
-    github, repo = _client(), connected_repo()
+    github, repo = _client(account_of(au.get_automation(automation_id)))
     for attempt in range(8):
         reply = github.call("POST", f"/repos/{repo}/actions/workflows/{automation_id}.yml/dispatches",
                             ok=(404, 422), json={"ref": "main"})
@@ -845,7 +1075,9 @@ def stop(run_id: str) -> None:
     run = au.get_run(run_id)
     if run is not None and run.remote:
         number = run.remote.rstrip("/").rsplit("/", 1)[-1]
-        _client().call("POST", f"/repos/{connected_repo()}/actions/runs/{int(number)}/cancel", ok=(409,))
+        login = next((name for name, a in accounts().items() if f"/{a['repo']}/actions/" in run.remote), "")
+        github, repo = _client(login)
+        github.call("POST", f"/repos/{repo}/actions/runs/{int(number)}/cancel", ok=(409,))
 
 
 # ----------------------------------------------------------------- results
@@ -860,28 +1092,49 @@ def _timestamp(text: Any) -> float:
 
 def fetch_results() -> List[str]:
     """Bring runs from GitHub into the local history. Returns finished run ids."""
-    wanted = [a for a in au.list_automations() if a.id in (load_state().get("sent") or {})]
+    sent, clients, failed = sent_ids(), {}, {}
+    wanted = [a for a in au.list_automations() if a.id in sent]
     if not wanted:
         return []
     finished: List[str] = []
     with au._lock(".results", wait=0.0, stale=1800.0):
-        github, repo = _client(), connected_repo()
         for automation in wanted:
-            reply = github.call("GET", f"/repos/{repo}/actions/workflows/{automation.id}.yml/runs?per_page=30", ok=(404,))
-            if reply.status_code == 404:
+            login = sent[automation.id]
+            if login in failed:
                 continue
-            # Runs that were removed from the history must not come back as new.
-            history = au.list_runs(automation.id)
-            kept = [int(r.id[3:]) for r in history if r.id.startswith("gh-")]
-            oldest = min(kept, default=0) if len(history) >= au._KEEP_RUNS else 0
-            sessions: Dict[str, List[Dict[str, Any]]] = {}
-            for item in reply.json().get("workflow_runs") or []:
-                title = str(item.get("display_title") or "")
-                # A continued run carries the number of the run it continues.
-                sessions.setdefault(title if title.isdigit() else str(item["id"]), []).append(item)
-            for number, parts in sorted(sessions.items(), key=lambda s: int(s[0])):
-                if int(number) >= oldest and _import(github, repo, automation, number, sorted(parts, key=lambda p: int(p["id"]))):
-                    finished.append(f"gh-{number}")
+            try:
+                clients[login] = clients.get(login) or _client(login)
+                github, repo = clients[login]
+                finished += _fetch(github, repo, automation)
+            except CloudError as exc:
+                failed[login] = str(exc)  # The other accounts still work.
+    if failed:
+        with au._lock(".cloud", wait=30.0, stale=2400.0):
+            state = load_state()
+            for login, text in failed.items():
+                if login in state.get("accounts", {}):
+                    state["accounts"][login]["error"] = text
+            _save_state(state)
+    return finished
+
+
+def _fetch(github: GitHub, repo: str, automation: au.Automation) -> List[str]:
+    reply = github.call("GET", f"/repos/{repo}/actions/workflows/{automation.id}.yml/runs?per_page=30", ok=(404,))
+    if reply.status_code == 404:
+        return []
+    finished = []
+    # Runs that were removed from the history must not come back as new.
+    history = au.list_runs(automation.id)
+    kept = [int(r.id[3:]) for r in history if r.id.startswith("gh-")]
+    oldest = min(kept, default=0) if len(history) >= au._KEEP_RUNS else 0
+    sessions: Dict[str, List[Dict[str, Any]]] = {}
+    for item in reply.json().get("workflow_runs") or []:
+        title = str(item.get("display_title") or "")
+        # A continued run carries the number of the run it continues.
+        sessions.setdefault(title if title.isdigit() else str(item["id"]), []).append(item)
+    for number, parts in sorted(sessions.items(), key=lambda s: int(s[0])):
+        if int(number) >= oldest and _import(github, repo, automation, number, sorted(parts, key=lambda p: int(p["id"]))):
+            finished.append(f"gh-{number}")
     return finished
 
 
@@ -924,6 +1177,23 @@ def _safe_name(rel: str) -> bool:
         and not re.search(r'[\\:*?"<>|\x00-\x1f]', rel) and not any(p.endswith((" ", ".")) for p in path.parts)
 
 
+def _keep_chat(data: Optional[bytes], folder: Path) -> None:
+    """The conversation, only as texts and tool names in the shape the chat window reads."""
+    try:
+        rows = json.loads(data or b"{}")["messages"]
+        kept = []
+        for row in rows[:5000]:
+            message = {key: str(row[key]) for key in ("role", "content", "name", "tool_call_id") if row.get(key)}
+            calls = [{"id": str(c.get("id") or ""), "function": {key: str(c["function"].get(key) or "") for key in ("name", "arguments")}}
+                     for c in row.get("tool_calls") or []]
+            if message.get("role") in ("user", "assistant", "tool"):
+                kept.append({**message, **({"tool_calls": calls} if calls else {})})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return  # The names of the steps are shown instead.
+    if kept:
+        au._write_json(folder / "chat.json", {"messages": kept})
+
+
 def _unpack(archive: bytes, run: au.Run) -> None:
     """Read a result. It was written next to a working agent, so nothing in it is trusted."""
     try:
@@ -944,6 +1214,7 @@ def _unpack(archive: bytes, run: au.Run) -> None:
             data = json.loads(read("run.json") or b"{}")
             files = []
             folder = au._run_dir(run.id)
+            _keep_chat(read("chat.json"), folder)
             for item in data.get("changed_files") or []:
                 rel, status = str(item.get("path") or ""), str(item.get("status") or "")[:1]
                 if status not in ("A", "M", "D") or not _safe_name(rel):
@@ -977,7 +1248,7 @@ _fetched_at = 0.0
 def update() -> None:
     """Everything the open app does for GitHub, in one background step."""
     global _fetched_at
-    if not connected_repo():
+    if not accounts():
         return
     try:
         sync()
@@ -986,9 +1257,3 @@ def update() -> None:
             fetch_results()
     except TimeoutError:
         pass  # Another window is doing it.
-    except CloudError as exc:
-        try:
-            with au._lock(".cloud", wait=0.0, stale=2400.0):
-                _save_state({**load_state(), "error": str(exc)})
-        except TimeoutError:
-            pass

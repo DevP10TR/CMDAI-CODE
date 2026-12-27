@@ -361,7 +361,7 @@ export function start(app) {
       if (!folders.some((p) => p.path === v.workdir)) folders.unshift({ name: v.workdir ? folderName(v.workdir) : "Choose a folder", path: v.workdir });
       const rows = [
         row("workdir", "Project folder", shownPath(v.workdir) || HELP.workdir, `<select data-folder aria-label="Project folder">${folders.map((p) => `<option value="${esc(p.path)}"${p.path === v.workdir ? " selected" : ""}>${esc(p.name)}</option>`).join("")}<option value="?">Another folder...</option></select>`),
-        row("where", "Where it runs", note("where", v.where), pick("where", c.where, v.where, "Where it runs")),
+        row("where", "Where it runs", note("where", v.where.split(":")[0]), pick("where", c.where, v.where, "Where it runs")),
         row("model", "AI model", HELP.model, pick("model", options, key(v), "AI model")),
         row("access", "What it may do", note("access", v.access), pick("access", c.access, v.access, "What it may do")),
       ];
@@ -449,8 +449,7 @@ export function start(app) {
       try {
         const done = await ask(isNew ? "create" : "save", { ...v, id });
         if (isNew) unfinished = null;
-        const wantsGithub = v.where === "github" && saved?.where !== "github";
-        if (wantsGithub) await moveToGithub(done.id);
+        if (v.where !== "local" && v.where !== saved?.where) await moveToGithub(done.id, v.where.slice(7));
         if (mine === shown) app.openView("show", done.id);
       } catch (err) {
         complain(err.message);
@@ -630,12 +629,13 @@ export function start(app) {
   /* -------------------------------------------------------------- GitHub */
 
   /** Connect if needed, show every file that would leave the computer, and send only after a yes. */
-  async function moveToGithub(id) {
-    const stays = () => toast("It stays on this computer. You can change that in Edit.");
+  async function moveToGithub(id, account) {
+    const stays = () => toast("It stays where it was. You can change that in Edit.");
     try {
-      if (!choices.github && !(await connectGithub(choices.new_token))) return stays();
+      account = account || (await connectGithub(choices));
+      if (!account) return stays();
       toast("Checking the files...");
-      const plan = await ask("preview", { id });
+      const plan = await ask("preview", { id, account });
       const list = (files) => `<div class="au-files">${files.map((f) => `<div>${esc(f)}</div>`).join("")}</div>`;
       const yes = await dialog("Send this project to GitHub?", `
         <p>${plural(plan.count, "file")}, ${(plan.bytes / 1048576).toFixed(1)} MB, go to ${esc(plan.repo)}, visible only to you. Your ${esc(plan.provider)} API key is stored there as an encrypted secret, and the agent can use it. A separate key only for this is safest.</p>
@@ -644,7 +644,7 @@ export function start(app) {
         [{ key: "", label: "Cancel" }, { key: "send", label: "Send", look: "primary" }]);
       if (yes !== "send") return stays();
       toast("Sending files to GitHub...");
-      await ask("send", { id, workdir: plan.workdir });
+      await ask("send", { id, account, workdir: plan.workdir });
       toast("Ready. It now runs on GitHub, also when this computer is off.", "ok");
     } catch (err) {
       toast(err.message, "error");
@@ -652,17 +652,78 @@ export function start(app) {
     }
   }
 
-  /** Everyone gives the login of their own account. Nothing on the computer is used on its own. */
-  async function connectGithub(newToken) {
+  const ABOUT_GITHUB = `<details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p></details>`;
+
+  /** Everyone signs in to their own account. Gives its name, or "" when nothing was connected. */
+  async function connectGithub({ ways, new_token }) {
+    // One click ends on the computer CMDAI CODE runs on, so it cannot start on a phone.
+    const here = ["127.0.0.1", "localhost"].includes(location.hostname);
+    const offered = [
+      ways.includes("click") && here && ["click", "Sign in with GitHub", "You only press Authorize on GitHub."],
+      ways.includes("code") && ["code", "Sign in with a code", "You paste a short code on GitHub."],
+    ].filter(Boolean);
+    let how = "token";
+    if (offered.length) {
+      how = await dialog("Connect your GitHub account", `
+        <div class="ag-card-group">${offered.map(([key, title, help]) => `<button type="button" class="au-row" data-way="${key}"><span><b>${title}</b><small>${help}</small></span>${ICON_NEXT}</button>`).join("")}</div>${offered[0][0] === "click" ? ABOUT_GITHUB.replace("</p>", " Sign in with GitHub passes the login through a small server of CMDAI CODE, which does not keep it.</p>") : ABOUT_GITHUB}`,
+        [{ key: "", label: "Cancel" }, { key: "token", label: "Use an access token" }],
+        (overlay, close) => {
+          overlay.querySelectorAll("[data-way]").forEach((b) => b.addEventListener("click", () => close(b.dataset.way)));
+          requestAnimationFrame(() => overlay.querySelector("[data-way]").focus());
+        });
+    }
+    const repo = !how ? "" : how === "token" ? await signInWithToken(new_token) : await signInOnGithub(how);
+    if (!repo) return "";
+    toast(`Connected. Automations will use ${repo}.`, "ok");
+    return repo.split("/")[0];
+  }
+
+  /** The page of GitHub opens and this window waits for the answer. */
+  async function signInOnGithub(how) {
+    const { id, code, page } = await ask("login", { how });
+    const show = () => window.open(page, "_blank", "noopener");
+    let repo = "";
+    let timer = 0;
+    if (!code) show();
+    await dialog(code ? "Enter this code on GitHub" : "Sign in with GitHub", `
+      ${code ? `<div class="au-code">${esc(code)}</div>` : "<p>GitHub opens in a new tab. Sign in to your account and press <b>Authorize</b>.</p>"}
+      <p class="au-wait" role="status">Waiting for GitHub...</p>`,
+      [{ key: "", label: "Cancel" }, { key: "open", label: code ? "Copy code and open GitHub" : "Open GitHub again", look: code ? "primary" : "" }],
+      (overlay, close) => {
+        const open = overlay.querySelector("[data-key=open]");
+        // Stays open: the answer comes from GitHub.
+        open.addEventListener("click", (e) => {
+          e.stopImmediatePropagation();
+          if (code) navigator.clipboard?.writeText(code).catch(() => {});
+          show();
+        }, true);
+        const check = async () => {
+          if (!overlay.isConnected) return;
+          try {
+            repo = (await ask("login-check", { id })).repo;
+          } catch (err) {
+            overlay.querySelector(".au-wait").textContent = err.message;
+            open.disabled = true;
+            return;
+          }
+          if (repo) close("done");
+          else timer = setTimeout(check, 1500);
+        };
+        timer = setTimeout(check, 1500);
+      });
+    clearTimeout(timer);
+    return repo;
+  }
+
+  async function signInWithToken(newToken) {
     let token = "";
-    const how = await dialog("Connect your GitHub account", `
+    const key = await dialog("Connect your GitHub account", `
       <ol class="au-steps">
         <li><a href="${esc(newToken)}" target="_blank" rel="noopener">Open GitHub</a> and sign in to your account.</li>
         <li>Press <b>Generate token</b> at the bottom of that page and copy the token.</li>
         <li>Paste it here.</li>
       </ol>
-      <label class="np-field"><span>Access token</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" placeholder="ghp_..." /></label>
-      <details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the token could also reach your other repositories. CMDAI CODE does not use them, and the token is stored only on this computer.</p></details>`,
+      <label class="np-field"><span>Access token</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" placeholder="ghp_..." /></label>${ABOUT_GITHUB}`,
       [{ key: "", label: "Cancel" }, { key: "yes", label: "Connect", look: "primary" }],
       (overlay, close) => {
         const go = overlay.querySelector("[data-key=yes]");
@@ -674,12 +735,28 @@ export function start(app) {
         });
         input.addEventListener("keydown", (e) => e.key === "Enter" && token && close("yes"));
       });
-    if (how !== "yes") return false;
+    if (key !== "yes") return "";
     toast("Connecting...");
-    const { repo } = await ask("connect", { token });
-    if (choices) choices.github = repo;
-    toast(`Connected. Automations will use ${repo}.`, "ok");
-    return true;
+    return (await ask("connect", { token })).repo;
+  }
+
+  /** Its automations come back to this computer first. */
+  async function signOut(account) {
+    const { login, repo, automations } = account;
+    if (automations.length) {
+      const yes = await dialog(`Sign out of ${login}?`, `<p>${plural(automations.length, "automation")} will come back to this computer: ${esc(automations.join(", "))}.</p>`,
+        [{ key: "", label: "Cancel" }, { key: "yes", label: "Sign out", look: "primary" }]);
+      if (!yes) return;
+    }
+    try {
+      await ask("disconnect", { login, move: true });
+    } catch (err) {
+      const yes = await dialog("GitHub could not be told", `<p>${esc(err.message)}</p><p>You can sign out anyway. The automations then keep running on GitHub until you delete the repository ${esc(repo)} there.</p>`,
+        [{ key: "", label: "Cancel" }, { key: "yes", label: "Sign out anyway", look: "danger-soft" }]);
+      if (!yes) return;
+      await ask("disconnect", { login, move: true, force: true });
+    }
+    toast(`Signed out of ${login}.`, "ok");
   }
 
   /* ------------------------------------------------------ changes and chat */
@@ -753,8 +830,13 @@ export function start(app) {
       <div class="ag-card-group">
         ${row("Installed", "Open them in the menu on the left.", button("update", "Check for updates"))}
         ${data.background.supported ? row("Start when CMDAI CODE is closed", "Windows looks once a minute whether something should start. The computer must be on.", `<input type="checkbox" class="toggle-check" aria-label="Start when CMDAI CODE is closed"${data.background.on ? " checked" : ""} />`) : ""}
-        ${row("GitHub account", data.repo ? `Connected. Automations on GitHub use ${data.repo}.` : "Only for automations that should run when this computer is off. Everyone connects their own account.", data.repo ? button("disconnect", "Disconnect") : button("connect", "Connect"))}
+        ${row("Where they are saved", data.folder, data.explorer && ["127.0.0.1", "localhost"].includes(location.hostname) ? button("folder", "Open folder") : "")}
         ${row("Remove", "Takes the automations out of CMDAI CODE. You choose whether to keep the ones you made.", button("remove", "Remove", "danger-soft"))}
+      </div>
+      <h2 class="mx-h2 mx-h2-gap">GitHub accounts</h2>
+      <div class="ag-card-group">
+        ${data.accounts.map((a, i) => row(esc(a.login), a.problem || `${a.automations.length ? plural(a.automations.length, "automation") : "No automations"} in ${a.repo}`, `<button type="button" class="ed-action-btn" data-account="${i}">Sign out</button>`)).join("")}
+        ${row(data.accounts.length ? "Another account" : "No account yet", "For automations that should run when this computer is off.", button("connect", "Connect"))}
       </div></div>`;
     const again = () => showSettings(box);
     const call = async (path, body) => {
@@ -769,13 +851,14 @@ export function start(app) {
       check.checked = done ? done.on : !check.checked;
     });
     on("connect", async (b) => {
-      await busy(b, "", () => connectGithub(data.new_token));
+      await busy(b, "", () => connectGithub(data));
       again();
     }, box);
-    on("disconnect", async (b) => {
-      if (await busy(b, "", () => ask("disconnect"))) toast("GitHub is disconnected.", "ok");
+    on("folder", (b) => busy(b, "", () => ask("folder")), box);
+    box.querySelectorAll("[data-account]").forEach((b) => b.addEventListener("click", async () => {
+      await busy(b, "", () => signOut(data.accounts[b.dataset.account]));
       again();
-    }, box);
+    }));
     on("update", async (b) => {
       const found = await busy(b, "Checking...", () => call("update", {}));
       if (!found) return;

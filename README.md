@@ -68,7 +68,7 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 
 On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should start. You can switch it off.
 
-On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. Everyone connects their own account with an access token that they create on github.com. The login of Git on the computer is not used. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
+On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. Everyone signs in to their own account, and you can connect several. You sign in on github.com with one click or with a short code, or you use an access token. The login of Git on the computer is not used. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
 
 ## How it works
 
@@ -89,9 +89,10 @@ automations/
 │   ├── window.py, style.py          the terminal windows
 │   ├── review.py                    the diff editor with the changes of a run
 │   └── webpage.py                   the server side of the web page
-└── page/
-    ├── automations.js               the web page
-    └── automations.css
+├── page/
+│   ├── automations.js               the web page
+│   └── automations.css
+└── login-server/worker.js           signing in to GitHub with one click
 ```
 
 The web UI has only the **Automations** button. It loads the page from `automations/page/`, so an update of this part does not need a new build of the web UI.

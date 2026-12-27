@@ -123,7 +123,7 @@ def run(pause_after: float = _SESSION_SECONDS) -> None:
     if paused:
         _pack(folder, ["run.json", "start.json", "messages.json", "work"])
     else:
-        _pack(folder, ["run.json", "base", "new"])
+        _pack(folder, ["run.json", "chat.json", "base", "new"])
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"paused={'true' if paused else 'false'}\n")
     print("Paused, continuing in a new session." if paused

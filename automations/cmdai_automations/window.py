@@ -830,9 +830,8 @@ class _Page(ModalScreen[Any]):
     # ------------------------------------------------------------ helpers
 
     def _state(self) -> Tuple[Any, ...]:
-        github = cloud.load_state()
-        sent = [entry.get("sent_at") for entry in (github.get("sent") or {}).values()]
-        return (github.get("repo"), github.get("error"), sent, *((r.id, r.status, r.apply_state) for r in au.list_runs()))
+        github = [(name, a.get("error"), [e.get("sent_at") for e in (a.get("sent") or {}).values()]) for name, a in cloud.accounts().items()]
+        return (github, *((r.id, r.status, r.apply_state) for r in au.list_runs()))
 
     def _refresh_if_changed(self) -> None:
         # The countdown and the time of a running automation change on their own.
@@ -1097,7 +1096,7 @@ class AutomationsModal(_Page):
 
         self.app.push_screen(form, _closed)
 
-    def _open(self, automation_id: str, connect: bool = False) -> None:
+    def _open(self, automation_id: str, connect: str = "") -> None:
         def _closed(answer: Any) -> None:
             self.redraw()
             if answer == "new":
@@ -1117,7 +1116,7 @@ class AutomationsModal(_Page):
         created = self._try(au.create_automation, **draft)
         if created is not None:
             self.redraw()
-            self._open(created.id, connect=where == "github")
+            self._open(created.id, connect="" if where == "local" else where)
 
     def action_dismiss_modal(self) -> None:
         self.dismiss(None)
@@ -1126,7 +1125,7 @@ class AutomationsModal(_Page):
 class _DetailModal(_Page):
     """One automation: its state, what waits for the user, its history and what can be done with it."""
 
-    def __init__(self, automation_id: str, connect: bool = False) -> None:
+    def __init__(self, automation_id: str, connect: str = "") -> None:
         super().__init__()
         self.automation_id, self.connect_first = automation_id, connect
 
@@ -1164,7 +1163,7 @@ class _DetailModal(_Page):
         super().on_mount()
         self._focus_first()
         if self.connect_first:
-            self.call_after_refresh(self._edit, True)
+            self.call_after_refresh(self._edit, self.connect_first)
 
     def _focus_first(self) -> None:
         self.query_one("#waiting" if self.query_one("#waiting").display else "#b-run").focus()
@@ -1189,6 +1188,8 @@ class _DetailModal(_Page):
         elif a.where == "local" and not background.enabled():
             state.append("\nStarts only if CMDAI CODE is open then. You can change that in /settings, System, Automations."
                          if background.supported() else "\nStarts only if CMDAI CODE is open then.", style=_DIM)
+        elif a.where == "github" and cloud.readiness(a):
+            state.append(f"\n{cloud.readiness(a)}", style=_DIM)
         self.query_one("#live", Static).update(state)
         waiting = au.pending_run(a.id)
         count = len(waiting.changed_files) if waiting else 0
@@ -1270,7 +1271,7 @@ class _DetailModal(_Page):
 
         self.app.push_screen(review.ReviewScreen(run.id), _closed)
 
-    def _edit(self, connect: bool = False) -> None:
+    def _edit(self, connect: str = "") -> None:
         def _closed(answer: Any) -> None:
             if answer == "new":
                 self.dismiss("new")
@@ -1316,7 +1317,7 @@ class AutomationFormModal(_Page):
         "provider": "", "model": "", "name": "", "prompt": "", "where": "local", "workdir": "",
     }
 
-    def __init__(self, draft: Optional[Dict[str, Any]] = None, automation_id: str = "", connect: bool = False,
+    def __init__(self, draft: Optional[Dict[str, Any]] = None, automation_id: str = "", connect: str = "",
                  unfinished: Optional[Dict[str, Any]] = None) -> None:
         super().__init__()
         self.automation_id, self.connect_first = automation_id, connect
@@ -1336,7 +1337,7 @@ class AutomationFormModal(_Page):
     def _load(self, values: Dict[str, Any]) -> None:
         a = au.get_automation(self.automation_id) if self.automation_id else None
         if a is not None:
-            values = {key: getattr(a, key) for key in self._DEFAULTS}
+            values = {**{key: getattr(a, key) for key in self._DEFAULTS}, "where": au.place_of(a)}
         self.values = dict(values)
         self.when = split_schedule(self.values.pop("schedule"))
 
@@ -1375,7 +1376,7 @@ class AutomationFormModal(_Page):
         super().on_mount()
         self.query_one("#f-name").focus()
         if self.connect_first:
-            self.call_after_refresh(self._ask_to_send if cloud.connected_repo() else self._choose_connection)
+            self.call_after_refresh(self._go_to, self.connect_first)
 
     def on_resize(self) -> None:
         self.set_class(self.size.height < 34, "is-small")
@@ -1384,8 +1385,8 @@ class AutomationFormModal(_Page):
 
     def _places(self) -> Dict[str, str]:
         places = dict(au.connected_places())
-        if self.is_new:
-            places.setdefault("github", "GitHub (connect after creating)")
+        if self.is_new and len(places) == 1:
+            places["github"] = "GitHub (connect after creating)"
         elif self.values["where"] not in places:
             places[self.values["where"]] = au.place_label(self.values["where"])
         return places
@@ -1461,8 +1462,8 @@ class AutomationFormModal(_Page):
         late = self.when["repeat"] == "once" and self.is_new and not au.next_run(join_schedule(self.when))
         if self.problem or late:
             text = Text(self.problem or "This date and time have passed. Choose a later one.", style=_ERROR)
-        elif self.values["where"] == "github" and not self.is_new and cloud.last_error():
-            text = Text(f"GitHub: {cloud.last_error()}", style=_ERROR)
+        elif self.values["where"] != "local" and not self.is_new and cloud.last_error(self.values["where"][7:]):
+            text = Text(f"GitHub: {cloud.last_error(self.values['where'][7:])}", style=_ERROR)
         else:
             text = Text("CMDAI CODE is improving the task and the name…" if self.busy else self.note or self.description(),
                         style=_TEXT)
@@ -1624,29 +1625,38 @@ class AutomationFormModal(_Page):
         def _chosen(place: Optional[str]) -> None:
             if place == "connect":
                 self._choose_connection()
-            elif place == "github":
-                self._ask_to_send()
+            elif place and place != "local":
+                self._go_to(place)
             elif place:
                 self._set("where", place)
 
-        self._ask(_PickModal("Where it runs", {**self._places(), "connect": "+ Connect another place"}, self.values["where"],
-                             notes={**VALUE_HELP["where"], "connect": "Set up a new place to run."}), _chosen)
+        self._ask(_PickModal("Where it runs", {**self._places(), "connect": "GitHub accounts..."}, self.values["where"],
+                             notes={**{place: VALUE_HELP["where"][place[:6].rstrip(":")] for place in self._places()},
+                                    "connect": "Connect a GitHub account or sign out of one."}), _chosen)
+
+    def _go_to(self, place: str) -> None:
+        """Move to GitHub: to this account, or first connect one."""
+        login = place[7:]
+        self._ask_to_send(login) if login else self._choose_connection()
 
     def _choose_connection(self) -> None:
         ways = {}
-        notes = {"github-browser": "Shows a code to type on github.com.",
+        notes = {"github-click": "Opens github.com. There you only press Authorize.",
+                 "github-browser": "Opens github.com. There you paste a short code.",
                  "github-token": "Your own account. The page to create its access token opens in the browser."}
+        if cloud.CLIENT_ID and cloud.LOGIN_SERVER:
+            ways["github-click"] = "Sign in with GitHub"
         if cloud.CLIENT_ID:
-            ways["github-browser"] = "GitHub, with a code in the browser"
-        ways["github-token"] = "GitHub, with an access token"
-        if cloud.connected_repo():
-            ways["github-off"] = "Disconnect GitHub"
-            notes["github-off"] = f"Now connected: {cloud.connected_repo()}"
-        self._ask(_PickModal("Connect another place", ways, "", notes=notes), lambda how: how and self._connect(how))
+            ways["github-browser"] = "Sign in with a code"
+        ways["github-token"] = "Sign in with an access token"
+        for login, account in cloud.accounts().items():
+            ways[f"off:{login}"] = f"Sign out of {login}"
+            notes[f"off:{login}"] = f"Uses {account['repo']}. Its automations come back to this computer."
+        self._ask(_PickModal("GitHub accounts", ways, "", notes=notes), lambda how: how and self._connect(how))
 
     def _connect(self, how: str) -> None:
-        if how == "github-off":
-            self._in_background("Disconnecting…", cloud.disconnect, lambda _: self.say("GitHub is disconnected."))
+        if how.startswith("off:"):
+            self._sign_out(how[4:])
             return
 
         def _agreed(yes: Optional[bool]) -> None:
@@ -1656,6 +1666,12 @@ class AutomationFormModal(_Page):
                 webbrowser.open(cloud.NEW_TOKEN_URL)
                 self._ask(_TokenScreen("GitHub access token"), lambda token: token and self._in_background(
                     "Connecting…", lambda: cloud.connect(token), self._connected))
+            elif how == "github-click":
+                login = self._try(cloud.ClickLogin)
+                if login is not None:
+                    webbrowser.open(login.url)
+                    self._in_background("Press Authorize on the page of GitHub that opened…",
+                                        lambda: cloud.connect(login.wait(lambda: not self.is_attached)), self._connected)
             else:
                 self._in_background("Asking GitHub for a code…", cloud.start_browser_login, self._show_code)
 
@@ -1666,6 +1682,33 @@ class AutomationFormModal(_Page):
             "CMDAI CODE does not use them, and the login is stored only on this computer.",
             "Connect"), _agreed)
 
+    def _sign_out(self, login: str) -> None:
+        def _out(_: Any) -> None:
+            self._load(self._DEFAULTS)
+            self.redraw("where")
+            self.say(f"Signed out of {login}.")
+
+        def _go(force: bool) -> None:
+            self._in_background("Signing out…", lambda: self._leave_account(login, force), lambda problem: self._ask(_QuestionModal(
+                "GitHub could not be told", f"{problem}\n\nYou can sign out anyway. The automations then keep running on GitHub until "
+                f"you delete the repository {cloud.accounts()[login]['repo']} there.", "Sign out"),
+                lambda yes: yes and _go(True)) if problem else _out(None))
+
+        names = ", ".join(a.name for a in cloud.using(login))
+        if names:
+            self._ask(_QuestionModal(f"Sign out of {login}?", f"These automations come back to this computer: {names}.", "Sign out"),
+                      lambda yes: yes and _go(False))
+        else:
+            _go(False)
+
+    @staticmethod
+    def _leave_account(login: str, force: bool) -> str:
+        try:
+            cloud.disconnect(login, move=True, force=force)
+        except cloud.CloudError as exc:
+            return str(exc)
+        return ""
+
     def _show_code(self, data: Dict[str, Any]) -> None:
         webbrowser.open(str(data.get("verification_uri") or f"{cloud.GIT_URL}/login/device"))
         self._in_background(
@@ -1675,9 +1718,9 @@ class AutomationFormModal(_Page):
 
     def _connected(self, repo: str) -> None:
         self.say(f"Connected. Automations will use {repo}.")
-        self._ask_to_send()
+        self._ask_to_send(repo.split("/")[0])
 
-    def _ask_to_send(self) -> None:
+    def _ask_to_send(self, login: str) -> None:
         subject = self.automation_id
 
         def _moved(_: Any) -> None:
@@ -1688,9 +1731,9 @@ class AutomationFormModal(_Page):
         def _answered(plan: Dict[str, Any], yes: Optional[str]) -> None:
             if yes == "send":
                 self._in_background("Sending files to GitHub…",
-                                    lambda: cloud.move_to_github(subject, plan["workdir"]), _moved)
+                                    lambda: cloud.move_to_github(subject, plan["workdir"], login), _moved)
 
-        self._in_background("Checking the files…", lambda: cloud.preview(subject), lambda plan: self._ask(
+        self._in_background("Checking the files…", lambda: cloud.preview(subject, login), lambda plan: self._ask(
             _SendModal(plan), lambda yes: _answered(plan, yes)))
 
     # ---------------------------------------------------- filled by a model
@@ -1780,7 +1823,7 @@ class AutomationFormModal(_Page):
             schedule = join_schedule(self.when)
             if schedule.startswith("once ") and not au.next_run(schedule):
                 raise ValueError("This date and time have passed. Choose a later one.")
-            if self.values["where"] == "github":
+            if self.values["where"] != "local":
                 cloud.cron_for(schedule)
         except ValueError as exc:
             self._complain(exc)
