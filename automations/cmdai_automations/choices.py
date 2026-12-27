@@ -15,6 +15,11 @@ VALUE_HELP: Dict[str, Dict[str, str]] = {
         "weekly": "One day of the week that you choose.",
         "monthly": "One day of the month that you choose.",
     },
+    "project": {
+        "folder": "You see the changes here and save them in the folder.",
+        "cloud": "A copy of your folder in the cloud. Works with this computer off.",
+        "repo": "Takes the newest files itself. Its changes become a pull request.",
+    },
     "access": {
         "read": "It reads and writes you a report. Nothing changes.",
         "edit": "It can change files, but cannot run anything.",
@@ -32,6 +37,7 @@ VALUE_HELP: Dict[str, Dict[str, str]] = {
     },
 }
 
+PROJECT = {"folder": "Folder on this computer", "cloud": "CMDAI Code Cloud", "repo": "Repository on GitHub"}
 REPEAT = {
     "once": "Custom (choose a date)",
     "daily": "Every day",

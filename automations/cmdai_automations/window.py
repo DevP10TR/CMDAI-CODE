@@ -31,7 +31,7 @@ from cmdai.tui.widgets.helpers import copy_text_to_clipboard
 
 from . import automations as au
 from . import background, cloud, servers
-from .choices import INTERVALS, OLD_REPEAT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
+from .choices import INTERVALS, OLD_REPEAT, PROJECT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
 from .style import STYLE
 
 _TEXT, _DIM, _MUTED, _ERROR = "#c9d1d9", "#8b949e", "#6e7681", "#f85149"
@@ -52,11 +52,14 @@ _HELP: Dict[str, str] = {
     "time": "The time it starts. Enter lets you choose the hour and minutes.",
     "where": "On this computer it must stay on. On GitHub or your server it may be off.",
     "model": "The AI that does the work.",
-    "workdir": "The folder with the project it works on.",
+    "project": "A folder here, a copy of it in the cloud, or a repository on GitHub.",
+    "workdir": "The project it works on. Enter lets you choose another one.",
+    "branch": "Every run starts from the newest files of this branch.",
     "access": "Only look, change files, or also run commands such as tests.",
     "apply": "Ask you before it saves its changes, or save them by itself.",
     "notify": "Windows shows you a message when it finishes.",
-    "view": "Opens the diff editor. There you save or reject the changes.",
+    "view": "Opens the diff editor. There you decide about the changes.",
+    "pull": "Shows the pull request with these changes on github.com.",
     "f-name": "The name you see in the list and in messages.",
     "f-prompt": "Say in your own words what the agent should do.",
     # Buttons
@@ -84,6 +87,12 @@ def _row(label: str, value: str = "", id: str = "", style: str = _TEXT, note: st
     if note:
         line.append(f"\n  {note}", style=_DIM)
     return Option(line, id=id or None)  # Only one row may have a given id.
+
+
+def _place_note(place: str, workdir: str) -> str:
+    if au.repo_of(workdir)[0] and place != "local":
+        return "Also works with this computer off."
+    return VALUE_HELP["where"][place.partition(":")[0]]
 
 
 def _heading(label: str) -> Option:
@@ -219,7 +228,20 @@ class _SendModal(_ListModal):
         self.plan = plan
 
     def compose(self) -> ComposeResult:
+        project = self.plan.get("project")
         with Vertical(id="modal-dialog", classes="automations-dialog"):
+            if project:
+                with Horizontal(id="modal-header"):
+                    yield Static(Text("Work on this repository?", style="bold white"), id="modal-title")
+                    yield Static("[dim]esc[/]", id="modal-esc")
+                yield OptionList(id="modal-list")
+                yield Static(Text(
+                    f"{project}\n\nEvery run takes the newest files from there"
+                    f"{', with a key that can only read this one repository' if self.plan['private'] else ''}. The agent works on a copy. "
+                    "Its changes go there as a pull request, and only when you say so.\n\n"
+                    f"Your {self.plan['provider']} API key is stored in {self.plan['repo']} as an encrypted secret, and the agent can use it. "
+                    "A separate key only for this is safest.", style=_DIM), id="automations-info")
+                return
             with Horizontal(id="modal-header"):
                 yield Static(Text(f"Send this project to {'your server' if '@' in self.plan['repo'] else 'GitHub'}?", style="bold white"), id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
@@ -231,6 +253,10 @@ class _SendModal(_ListModal):
                 style=_DIM), id="automations-info")
 
     def on_mount(self) -> None:
+        if self.plan.get("project"):
+            self.fill([_row("Yes, work on it", id="send"), _row("Cancel", id="cancel")], "send")
+            self.listing.focus()
+            return
         files, skipped, shown = self.plan["files"], self.plan["skipped"], 1000
         size = self.plan["bytes"]
         size = f"{size / 1_048_576:.1f} MB" if size > 104_857 else f"{-(-size // 1024)} KB"
@@ -258,9 +284,10 @@ class _PickModal(_ListModal):
     entries on and off, and closing returns all that are on."""
 
     def __init__(self, title: str, names: Dict[str, str], current: Any, many: bool = False,
-                 notes: Optional[Dict[str, str]] = None) -> None:
+                 notes: Optional[Dict[str, str]] = None, find: bool = False) -> None:
         super().__init__()
         self.notes = notes or {}
+        self.find, self.search = find, ""  # a long list: typing makes it shorter
         self.pick_title, self.names, self.current, self.many = title, names, current, many
         self.beside = False
         if many:
@@ -280,7 +307,23 @@ class _PickModal(_ListModal):
         note = "" if self.beside else self.notes.get(self.selected(), "")
         if note:
             text.append(f"{note}\n\n", style=_DIM)
-        self.query_one("#automations-info", Static).update(text.append_text(_hints(Enter="On or off" if self.many else "Choose")))
+        if self.search:
+            text.append(f"Search: {self.search}   ", style=_TEXT)
+        keys = {"Enter": "On or off" if self.many else "Choose", **({"Type": "Search"} if self.find and not self.search else {})}
+        self.query_one("#automations-info", Static).update(text.append_text(_hints(**keys)))
+
+    def on_key(self, event: events.Key) -> None:
+        if not self.find:
+            return
+        if event.key == "backspace" and self.search:
+            self.search = self.search[:-1]
+        elif event.is_printable and event.character and event.character != " ":
+            self.search += event.character
+        else:
+            return
+        event.stop()
+        self._show(str(self.current))
+        self._marked()
 
     def _show(self, keep: str) -> None:
         wide = max(map(len, self.names.values())) + 3
@@ -289,6 +332,8 @@ class _PickModal(_ListModal):
         self.beside = all(wide + len(self.notes.get(k, "")) <= room for k in self.names)
         rows = []
         for key, name in self.names.items():
+            if self.search.lower() not in name.lower():
+                continue
             line = Text(no_wrap=True, overflow="ellipsis")
             chosen = key in (self.current if self.many else [self.current])
             line.append("• " if chosen else "  ", style="bold #58a6ff")
@@ -296,7 +341,7 @@ class _PickModal(_ListModal):
             if self.beside:
                 line.append(self.notes.get(key, ""), style=_DIM)
             rows.append(Option(line, id=key))
-        self.fill(rows, keep)
+        self.fill(rows or [_heading("  Nothing found")], keep)
 
     def on_mount(self) -> None:
         self._show("" if self.many else str(self.current))
@@ -1294,7 +1339,8 @@ class _DetailModal(_Page):
         if last is not None:
             report.show(_report_text(last))
         self._fill_rows("last", [row for row, wanted in (
-            (("undo", "Undo changes", ""), last.apply_state == "applied"),
+            (("undo", "Undo changes", ""), last.apply_state == "applied" and not last.pull),
+            (("pull", "See the pull request", ""), last.pull.startswith("https://")),
             (("chat", "Open chat", ""), True),
             (("web", "Open on GitHub", ""), last.remote.startswith("https://")),
         ) if wanted] if last else [])
@@ -1329,6 +1375,8 @@ class _DetailModal(_Page):
             _open_chat(self.app, last.id)
         elif key == "web" and last:
             webbrowser.open(last.remote)
+        elif key == "pull" and last:
+            webbrowser.open(last.pull)
         elif key == "undo" and last:
             if self._try(au.undo_run, last.id):
                 self.say("Undone. Your project is as it was before.")
@@ -1479,11 +1527,13 @@ class AutomationFormModal(_Page):
 
     def _places(self) -> Dict[str, str]:
         places = dict(au.connected_places())
-        if self.is_new:
+        if au.repo_of(self.values["workdir"])[0]:
+            places = {key: name for key, name in places.items() if key.startswith("github:")}  # The only place for it.
+        elif self.is_new:
             for kind, name in (("github", "GitHub"), ("server", "Your own server")):
                 if not any(place.startswith(f"{kind}:") for place in places):
                     places[kind] = f"{name} (connect later)"
-        elif self.values["where"] not in places:
+        if self.values["where"] not in places:
             places[self.values["where"]] = au.place_label(self.values["where"])
         return places
 
@@ -1531,9 +1581,10 @@ class AutomationFormModal(_Page):
         def choice(key: str) -> Tuple[str, str, str]:
             return key, _CHOICES[key][0], _CHOICES[key][1][v[key]]
 
-        how = [("workdir", "Project folder", v["workdir"]), ("where", "Where it runs", self._places()[v["where"]]),
+        repo, branch = au.repo_of(v["workdir"])
+        how = [("project", "Project", PROJECT[self._kind()]), ("workdir", "Repository" if repo else "Folder", repo or v["workdir"])] + ([("branch", "Branch", branch)] if repo else []) + [("where", "Where it runs", self._places()[v["where"]]),
                ("model", "AI model", v["model"].rsplit("/", 1)[-1] or "the one set in the app"),
-               choice("access")] + ([choice("apply")] if v["access"] != "read" else []) + [
+               choice("access")] + ([choice("apply")] if v["access"] != "read" and not repo else []) + [
                    ("notify", "Tell me when it is done", "On" if v["notify"] else "Off")]
         self.query_one("#how", _Rows).put(how, keep)
         self._draw_buttons(a)
@@ -1658,15 +1709,86 @@ class AutomationFormModal(_Page):
             self._ask(_CalendarModal(self.when[key]), lambda day: day and self._set(key, day))
         elif key == "time":
             self._ask(_TimeModal(self.when["time"]), lambda time: time and self._set("time", time))
+        elif key == "project":
+            self._ask(_PickModal("Which project", PROJECT, self._kind(), notes=VALUE_HELP["project"]),
+                      lambda kind: kind and self._choose_kind(kind))
         elif key == "workdir":
-            self._choose_folder()
+            {"repo": self._choose_repo, "cloud": self._choose_in_cloud}.get(self._kind(), self._choose_folder)()
+        elif key == "branch":
+            repo = au.repo_of(self.values["workdir"])[0]
+            login = self.values["where"].partition(":")[2]
+            self._in_background("Looking up the branches…", lambda: cloud.branches(repo, login), self._choose_branch)
         elif key != "cron":
             title = next(name for k, name, _ in event.option_list.items if k == key)
             self._ask(_PickModal(title, self._names(key), self._value(key) or "auto", notes=VALUE_HELP.get(key)),
                       lambda new: new is not None and self._picked(key, new))
 
-    def _choose_folder(self) -> None:
-        """The folder window of Windows, or our own list where there is none."""
+    def _kind(self) -> str:
+        """Which of the three kinds of project it has now."""
+        if au.repo_of(self.values["workdir"])[0]:
+            return "repo"
+        return "cloud" if self.values["where"].startswith("github") else "folder"
+
+    def _choose_kind(self, kind: str) -> None:
+        now = self._kind()
+        if kind == "repo":
+            self._choose_repo()
+            return
+        if kind == "cloud":
+            self._choose_in_cloud()
+        elif now == "repo":
+            self._choose_folder("local")
+        elif now == "cloud":
+            self._move_project(self.values["workdir"], "local")
+
+    def _choose_in_cloud(self) -> None:
+        """A project that is already in the private repository, or a new one from this computer."""
+        place = self.values["where"] if self.values["where"].startswith("github") else next(
+            (place for place in self._places() if place.startswith("github")), "github")
+        now = "" if self._kind() == "repo" else self.values["workdir"]
+        there = cloud.folders_there()
+        copied = {os.path.normcase(folder) for folder in there}
+
+        def _which(kind: Optional[str]) -> None:
+            if kind == "there":
+                self._pick_there(there, now, place) if there \
+                    else self._complain("There is no project in the cloud yet. Choose New project.")
+            elif kind == "new":
+                self._choose_folder(place)
+
+        count = f"{len(there)} project{'' if len(there) == 1 else 's'} in your private repository" if there else "Nothing there yet"
+        self._ask(_PickModal("CMDAI Code Cloud", {"there": "Already in the cloud", "new": "New project"},
+                             "there" if os.path.normcase(now) in copied or there and not now else "new",
+                             notes={"there": count, "new": "Send a folder from this computer"}), _which)
+
+    def _pick_there(self, folders: List[str], now: str, place: str) -> None:
+        """One of the projects in the private repository, by name."""
+        short = [os.path.basename(folder) or folder for folder in folders]
+        names = {folder: name if short.count(name) == 1 else f"{name} ({os.path.dirname(folder)})" for folder, name in zip(folders, short)}
+
+        def _chosen(folder: Optional[str]) -> None:
+            if folder and (os.path.normcase(folder) != os.path.normcase(now) or self._kind() != "cloud"):
+                self._move_project(folder, place)
+
+        self._ask(_PickModal("Already in the cloud", names, next((f for f in folders if os.path.normcase(f) == os.path.normcase(now)), ""),
+                             notes={folder: folder for folder in folders}, find=True), _chosen)
+
+    def _move_project(self, folder: str, place: str) -> None:
+        """Another folder in another place. To the cloud only after a look at its files."""
+        if self.is_new:
+            self.values.update(workdir=folder, where=place)
+            self.touched |= {"workdir", "where"}
+        elif ":" in place:
+            self._ask_to_send(place, folder)
+            return
+        elif self._store({"workdir": folder, "where": "local"}):
+            self.values.update(workdir=folder, where="local")
+            if place != "local":
+                self._go_to(place)  # Connects an account first.
+        self.redraw("project")
+
+    def _choose_folder(self, place: str = "") -> None:
+        """The folder window of Windows, or our own list where there is none. ``place`` is where it should run then."""
         def _chosen(folder: Optional[str]) -> None:
             if folder is None:
                 self._ask(_FolderModal(self.values["workdir"]), _chosen_here)
@@ -1674,14 +1796,54 @@ class AutomationFormModal(_Page):
                 _chosen_here(folder)
 
         def _chosen_here(folder: Optional[str]) -> None:
-            if folder:
+            if folder and place:
+                self._move_project(folder, place)
+            elif folder:
                 self._set("workdir", folder)
+                if not self.is_new and self.values["where"] != "local":
+                    self._ask_to_send(self.values["where"])  # Other files need a new yes.
 
         if not background.supported():
             _chosen(None)
             return
-        start = self.values["workdir"]
+        start = "" if self._kind() == "repo" else self.values["workdir"]
         self._in_background("Choose the folder in the Explorer window.", lambda: folder_window.ask_folder(start), _chosen)
+
+    def _choose_repo(self) -> None:
+        """One of the user's repositories on GitHub. Without an account, connect one first."""
+        if not cloud.accounts():
+            self._new_account(lambda _repo: self._choose_repo())
+            return
+
+        def _listed(found: List[Dict[str, Any]]) -> None:
+            if not found:
+                self._complain("This account has no repository that an automation could work on.")
+                return
+            repos = {item["name"]: item for item in found}
+            self._ask(_PickModal("Repository on GitHub", {name: name for name in repos}, au.repo_of(self.values["workdir"])[0],
+                                 notes={n: "Private" if r["private"] else "Public" for n, r in repos.items()}, find=True),
+                      lambda name: name and self._use_repo(name, repos[name]["branch"], repos[name]["account"]))
+
+        self._in_background("Looking up your repositories…", cloud.repositories, _listed)
+
+    def _choose_branch(self, names: List[str]) -> None:
+        repo, branch = au.repo_of(self.values["workdir"])
+        self._ask(_PickModal("Branch", {name: name for name in names} or {branch: branch}, branch, find=True),
+                  lambda name: name and name != branch and self._use_repo(repo, name, self.values["where"].partition(":")[2]))
+
+    def _use_repo(self, repo: str, branch: str, login: str) -> None:
+        try:
+            project = au.repo_url(repo, branch)
+        except ValueError as exc:
+            self._complain(exc)
+            return
+        login = login or next(iter(cloud.accounts()), "")
+        if not self.is_new:
+            self._ask_to_send(f"github:{login}", project)  # Nothing changes before a yes.
+            return
+        self.values.update(workdir=project, where=f"github:{login}")
+        self.touched |= {"workdir", "where"}
+        self.redraw("workdir")
 
     def _picked(self, key: str, new: str) -> None:
         if key == "check":
@@ -1734,8 +1896,9 @@ class AutomationFormModal(_Page):
             elif place:
                 self._set("where", place)
 
-        self._ask(_PickModal("Where it runs", {**self._places(), "connect": "GitHub accounts...", "servers": "Your servers..."}, self.values["where"],
-                             notes={**{place: VALUE_HELP["where"][place[:6].rstrip(":")] for place in self._places()},
+        more = {"connect": "GitHub accounts...", **({} if au.repo_of(self.values["workdir"])[0] else {"servers": "Your servers..."})}
+        self._ask(_PickModal("Where it runs", {**self._places(), **more}, self.values["where"],
+                             notes={**{place: _place_note(place, self.values["workdir"]) for place in self._places()},
                                     "connect": "Connect a GitHub account or sign out of one.",
                                     "servers": "Connect a rented server or your other computer, or disconnect one."}), _chosen)
 
@@ -1815,8 +1978,10 @@ class AutomationFormModal(_Page):
     def _connect(self, how: str) -> None:
         if how.startswith("off:"):
             self._sign_out(how[4:])
-            return
+        else:
+            self._new_account(self._connected)
 
+    def _new_account(self, done: Any) -> None:
         def _agreed(yes: Optional[bool]) -> None:
             if not yes:
                 return
@@ -1826,7 +1991,7 @@ class AutomationFormModal(_Page):
                 "GitHub opened in the browser with the permissions already selected. Choose how long the token should work, "
                 "press Generate token at the bottom, copy it and paste it here.",
                 [("Access token", "ghp_...", "")], "Connect", hidden=True), lambda typed: typed and self._in_background(
-                    "Connecting…", lambda: cloud.connect(typed[0]), self._connected))
+                    "Connecting…", lambda: cloud.connect(typed[0]), done))
 
         self._ask(_QuestionModal(
             "Connect your GitHub account",
@@ -1866,10 +2031,12 @@ class AutomationFormModal(_Page):
         self.say(f"Connected. Automations will use {repo}.")
         self._ask_to_send(f"github:{repo.split('/')[0]}")
 
-    def _ask_to_send(self, place: str) -> None:
+    def _ask_to_send(self, place: str, project: str = "") -> None:
+        """Show what would go there, and move only after a yes. ``project`` is a repository chosen instead of the present one."""
         subject = self.automation_id
         kind, _, name = place.partition(":")
         look, move = (servers.preview, servers.move_to_server) if kind == "server" else (cloud.preview, cloud.move_to_github)
+        repo = bool(au.repo_of(project or self.values["workdir"])[0])
 
         def _moved(_: Any) -> None:
             self._load(self._DEFAULTS)
@@ -1878,9 +2045,10 @@ class AutomationFormModal(_Page):
 
         def _answered(plan: Dict[str, Any], yes: Optional[str]) -> None:
             if yes == "send":
-                self._in_background("Sending the files…", lambda: move(subject, plan["workdir"], name), _moved)
+                self._in_background("Setting it up on GitHub…" if repo else "Sending the files…", lambda: move(subject, plan["workdir"], name), _moved)
 
-        self._in_background("Checking the files…", lambda: look(subject, name), lambda plan: self._ask(
+        self._in_background("Checking the repository…" if repo else "Checking the files…",
+                            lambda: look(subject, name, project) if project else look(subject, name), lambda plan: self._ask(
             _SendModal(plan), lambda yes: _answered(plan, yes)))
 
     # ---------------------------------------------------- filled by a model

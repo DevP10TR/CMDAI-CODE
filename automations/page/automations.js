@@ -9,6 +9,7 @@ const HELP = {
   every: "The time between two runs.",
   time: "The time it starts.",
   workdir: "The folder with the project it works on.",
+  branch: "Every run starts from its newest files.",
   model: "The AI that does the work.",
   notify: "Windows shows you a message when it finishes.",
 };
@@ -232,8 +233,8 @@ export function start(app) {
         <p class="au-when">${esc(a.when)} <span class="au-left"></span></p>
         ${a.running ? `<p class="mx-sub au-running"></p>` : a.note ? `<p class="mx-sub">${esc(a.note)}${a.note.startsWith("Starts only if") ? ` <button type="button" class="au-link" data-au="settings">Change in Settings</button>` : ""}</p>` : ""}
         ${a.problem ? `<p class="au-problem">${esc(a.problem)}</p>` : ""}
-        ${a.waiting ? `<h2 class="mx-h2 mx-h2-gap">Waiting for you</h2><div class="ag-card-group"><button type="button" class="au-row" data-au="view"><span><b>View changes</b><small>Look at them, then save or reject.</small></span><i>${plural(a.waiting.files, "file")}</i>${ICON_NEXT}</button></div>` : ""}
-        ${r ? `<h2 class="mx-h2 mx-h2-gap">Last report</h2><div class="ag-card-group"><div class="au-report assistant-md">${formatMd(report)}</div><button type="button" class="au-row au-open" data-au="chat">${ICONS.chat}<span><b>Open chat</b><small>See step by step what the agent did.</small></span>${ICON_NEXT}</button>${/^https:\/\//.test(r.web) ? `<a class="au-row au-open" href="${esc(r.web)}" target="_blank" rel="noopener">${ICON_GITHUB}<span><b>Open on GitHub</b><small>See this run on github.com.</small></span>${ICON_OUT}</a>` : ""}${r.can_undo ? `<div class="au-report-foot">
+        ${a.waiting ? `<h2 class="mx-h2 mx-h2-gap">Waiting for you</h2><div class="ag-card-group"><button type="button" class="au-row" data-au="view"><span><b>View changes</b><small>Look at them, then decide.</small></span><i>${plural(a.waiting.files, "file")}</i>${ICON_NEXT}</button></div>` : ""}
+        ${r ? `<h2 class="mx-h2 mx-h2-gap">Last report</h2><div class="ag-card-group"><div class="au-report assistant-md">${formatMd(report)}</div>${r.pull ? `<a class="au-row au-open" href="${esc(r.pull)}" target="_blank" rel="noopener">${ICON_GITHUB}<span><b>See the pull request</b><small>Look at it and merge it on github.com.</small></span>${ICON_OUT}</a>` : ""}<button type="button" class="au-row au-open" data-au="chat">${ICONS.chat}<span><b>Open chat</b><small>See step by step what the agent did.</small></span>${ICON_NEXT}</button>${/^https:\/\//.test(r.web) ? `<a class="au-row au-open" href="${esc(r.web)}" target="_blank" rel="noopener">${ICON_GITHUB}<span><b>Open on GitHub</b><small>See this run on github.com.</small></span>${ICON_OUT}</a>` : ""}${r.can_undo ? `<div class="au-report-foot">
           <button type="button" class="ed-action-btn" data-au="undo" title="Takes these changes out of your project again.">Undo changes</button></div>` : ""}</div>` : ""}
         ${a.runs.length ? `<h2 class="mx-h2 mx-h2-gap">History</h2><div class="ag-card-group">${a.runs.map((x) => `<div class="au-row"><span><b>${esc(x.when)}</b><small>${esc(x.outcome)}</small></span><i>${esc(x.result)}</i></div>`).join("")}</div>` : ""}
         <button type="button" class="ed-action-btn danger-soft au-wide" data-au="delete">Delete</button>`;
@@ -359,26 +360,90 @@ export function start(app) {
       const options = Object.fromEntries(models.map((m) => [key(m), m.name]));
       if (!options[key(v)]) options[key(v)] = v.model ? v.model.split("/").pop() : "The one set in the app";
       const folders = app.projects().filter((p) => p.path && !same(p.path, c.home)).map((p) => ({ name: p.name, path: same(p.path, v.workdir) ? v.workdir : p.path }));
-      if (!folders.some((p) => p.path === v.workdir)) folders.unshift({ name: v.workdir ? folderName(v.workdir) : "Choose a folder", path: v.workdir });
+      const repo = repoOf(v.workdir);
+      const kind = repo ? "repo" : v.where.startsWith("github") ? "cloud" : "folder";
+      if (!repo && !folders.some((p) => p.path === v.workdir)) folders.unshift({ name: v.workdir ? folderName(v.workdir) : "Choose a folder", path: v.workdir });
+      const copied = (path) => c.in_cloud.some((p) => same(p, path));
+      const there = kind === "cloud" && copied(v.workdir);
+      if (kind === "cloud") {
+        folders.splice(0, folders.length, ...c.in_cloud.map((path) => ({ name: folderName(path), path: same(path, v.workdir) ? v.workdir : path })));
+      }
+      const places = repo ? Object.fromEntries(Object.entries(c.where).filter(([k]) => k.startsWith("github:") || k === v.where)) : c.where;
       const rows = [
-        row("workdir", "Project folder", shownPath(v.workdir) || HELP.workdir, `<select data-folder aria-label="Project folder">${folders.map((p) => `<option value="${esc(p.path)}"${p.path === v.workdir ? " selected" : ""}>${esc(p.name)}</option>`).join("")}<option value="?">Another folder...</option></select>`),
-        row("where", "Where it runs", note("where", v.where.split(":")[0]), pick("where", c.where, v.where, "Where it runs")),
+        row("project", "Project", note("project", kind), `<select data-kind aria-label="Project">${Object.entries(c.project).map(([k, text]) => `<option value="${k}"${k === kind ? " selected" : ""}>${esc(text)}</option>`).join("")}</select>`),
+        ...(kind === "cloud" ? [row("from", "Which one", there ? "It is already in your private repository." : c.in_cloud.length ? "A folder from this computer is sent there." : "Nothing is in the cloud yet, so a folder from this computer is sent there.",
+          `<select data-from aria-label="Which one"><option value="there"${there ? " selected" : ""}>Already in the cloud</option><option value="new"${there ? "" : " selected"}>New project</option></select>`)] : []),
+        repo ? row("workdir", "Repository", "The project it works on.", `<button type="button" class="sel-btn" data-repo-pick aria-haspopup="dialog"><span>${esc(repo.name)}</span></button>`)
+          : kind === "cloud" && !there ? row("workdir", "Folder", shownPath(v.workdir) || HELP.workdir, `<button type="button" class="sel-btn" data-new-folder aria-haspopup="dialog"><span>${esc(v.workdir ? folderName(v.workdir) : "Choose a folder")}</span></button>`)
+          : row("workdir", "Folder", shownPath(v.workdir) || HELP.workdir, `<select data-folder aria-label="Folder">${folders.map((p) => `<option value="${esc(p.path)}"${p.path === v.workdir ? " selected" : ""}>${esc(p.name)}</option>`).join("")}${there ? "" : `<option value="?">Another folder...</option>`}</select>`),
+        ...(repo ? [row("branch", "Branch", HELP.branch, `<select data-branch aria-label="Branch">${[...new Set([repo.branch, ...(branches[repo.name] || [])])].map((b) => `<option${b === repo.branch ? " selected" : ""}>${esc(b)}</option>`).join("")}</select>`)] : []),
+        row("where", "Where it runs", repo && v.where !== "local" ? "Also works with this computer off." : note("where", v.where.split(":")[0]), pick("where", places, v.where, "Where it runs")),
         row("model", "AI model", HELP.model, pick("model", options, key(v), "AI model")),
         row("access", "What it may do", note("access", v.access), pick("access", c.access, v.access, "What it may do")),
       ];
-      if (v.access !== "read") rows.push(row("apply", "When it finishes", note("apply", v.apply), pick("apply", c.apply, v.apply, "When it finishes")));
+      if (v.access !== "read" && !repo) rows.push(row("apply", "When it finishes", note("apply", v.apply), pick("apply", c.apply, v.apply, "When it finishes")));
       if (c.explorer) rows.push(row("notify", "Tell me when it is done", HELP.notify, `<input type="checkbox" class="toggle-check" data-set="notify"${v.notify ? " checked" : ""} aria-label="Tell me when it is done" />`));
       fill("how", rows);
-      form.querySelector("[data-folder]").addEventListener("change", (e) => {
+      if (repo && !branches[repo.name]) {
+        branches[repo.name] = [repo.branch];
+        ask("branches", { project: v.workdir, account: v.where.split(":")[1] || "" }).then((found) => {
+          branches[repo.name] = found.branches;
+          if (mine === shown && repoOf(v.workdir)?.name === repo.name) drawHow();
+        }, (err) => {
+          delete branches[repo.name];
+          if (mine === shown) complain(err.message);
+        });
+      }
+      form.querySelector("[data-branch]")?.addEventListener("change", (e) => {
+        complain();
+        v.workdir = repoUrl(repo.name, e.target.value);
+        drawHow();
+      });
+      const take = (project) => {
+        v.workdir = project;
+        if (mine === shown) drawHow();
+      };
+      const pickRepo = () => chooseRepo().then((found) => {
+        if (!found || mine !== shown) return;
+        c.where[`github:${found.account}`] ||= `GitHub (${found.account})`;
+        v.where = `github:${found.account}`;
+        take(repoUrl(found.name, found.branch));
+      }, (err) => mine === shown && complain(err.message));
+      form.querySelector("[data-repo-pick]")?.addEventListener("click", () => {
+        complain();
+        pickRepo();
+      });
+      form.querySelector("[data-kind]").addEventListener("change", (e) => {
         complain();
         const picked = e.target.value;
-        const take = (folder) => {
-          v.workdir = folder;
-          if (mine === shown) drawHow();
-        };
-        if (picked !== "?") return take(picked);
+        if (picked === "repo") {
+          drawHow(); // shows the project that is still set
+          return pickRepo();
+        }
+        if (repo) v.workdir = folders[0]?.path || "";
+        if (picked === "cloud") v.where = v.where.startsWith("github") ? v.where : Object.keys(c.where).find((k) => k.startsWith("github:")) || "github";
+        else if (v.where.startsWith("github")) v.where = "local";
+        drawHow();
+      });
+      form.querySelector("[data-new-folder]")?.addEventListener("click", () => {
+        complain();
+        pickFolder(v.workdir, take);
+      });
+      form.querySelector("[data-from]")?.addEventListener("change", (e) => {
+        complain();
+        if (e.target.value === "new") {
+          drawHow(); // stays as it is until a folder is chosen
+          return pickFolder("", take);
+        }
+        if (c.in_cloud.length) return take(c.in_cloud[0]);
+        drawHow();
+        complain("There is no project in the cloud yet. Choose New project.");
+      });
+      form.querySelector("[data-folder]")?.addEventListener("change", (e) => {
+        complain();
+        if (e.target.value !== "?") return take(e.target.value);
         drawHow(); // shows the folder that is still set
-        app.pickFolder(v.workdir, take);
+        pickFolder(v.workdir, take);
       });
     };
 
@@ -450,7 +515,7 @@ export function start(app) {
       try {
         const done = await ask(isNew ? "create" : "save", { ...v, id });
         if (isNew) unfinished = null;
-        if (v.where !== "local" && v.where !== saved?.where) await moveTo(done.id, v.where);
+        if (v.where !== "local" && (v.where !== saved?.where || v.workdir !== saved?.workdir)) await moveTo(done.id, v.where);
         if (mine === shown) app.openView("show", done.id);
       } catch (err) {
         complain(err.message);
@@ -460,6 +525,24 @@ export function start(app) {
     });
   }
 
+  /** The File Explorer. From another device, or where there is none, the folder window of the page. */
+  async function pickFolder(start, take) {
+    const here = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+    if (!choices.explorer || !here) return app.pickFolder(start, take);
+    toast("Choose the folder in the Explorer window.");
+    const reply = await fetch("/api/fs/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start }) }).catch(() => null);
+    if (!reply?.ok) return app.pickFolder(start, take);
+    const { folder } = await reply.json();
+    if (folder) take(folder);
+  }
+
+  const branches = {}; // of the repositories looked at, by name
+  const repoUrl = (name, branch) => `https://github.com/${name}/tree/${branch}`;
+  /** The repository and its branch, when the project is not a folder. */
+  const repoOf = (path) => {
+    const found = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/tree\/(.+)$/.exec(path || "");
+    return found && { name: found[1], branch: found[2] };
+  };
   const folderName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
   const shownPath = (path) => (/^[a-z]:/i.test(path) ? path.replace(/\//g, "\\") : path);
   const same = (a, b) => [a, b].map((p) => shownPath(p || "").replace(/[\\/]+$/, "").toLowerCase()).reduce((x, y) => x === y);
@@ -659,8 +742,20 @@ export function start(app) {
         if (!account) return stays();
         place = `${place}:${account}`;
       }
-      toast("Checking the files...");
+      const { values } = await ask("show", { id });
+      toast(repoOf(values.workdir) ? "Checking the repository..." : "Checking the files...");
       const plan = await ask("preview", { id, place });
+      if (plan.project) {
+        const agreed = await dialog("Work on this repository?", `
+          <p><b>${esc(plan.project)}</b></p>
+          <p>Every run takes the newest files from there${plan.private ? ", with a key that can only read this one repository" : ""}. The agent works on a copy. Its changes go there as a pull request, and only when you say so.</p>
+          <p>Your ${esc(plan.provider)} API key is stored in ${esc(plan.repo)} as an encrypted secret, and the agent can use it. A separate key only for this is safest.</p>`,
+          [{ key: "", label: "Cancel" }, { key: "send", label: "Yes, work on it", look: "primary" }]);
+        if (agreed !== "send") return toast("It cannot start yet. Open Edit to choose again.");
+        toast("Setting it up on GitHub...");
+        await ask("send", { id, place, workdir: plan.workdir });
+        return toast("Ready. It now runs there, also when this computer is off.", "ok");
+      }
       const list = (files) => `<div class="au-files">${fileTree(plan.folder, files)}</div>`;
       const yes = await dialog(`Send this project to ${own ? "your server" : "GitHub"}?`, `
         <p>The folder <b>${esc(plan.folder)}</b> (${plural(plan.count, "file")}, ${plan.bytes < 104858 ? `${Math.ceil(plan.bytes / 1024)} KB` : `${(plan.bytes / 1048576).toFixed(1)} MB`}) goes to ${esc(plan.repo)}${own ? "" : ", visible only to you"}. Your ${esc(plan.provider)} API key is stored there ${own ? "in a file only that user can read" : "as an encrypted secret"}, and the agent can use it. A separate key only for this is safest.</p>
@@ -675,6 +770,41 @@ export function start(app) {
       toast(err.message, "error");
       stays();
     }
+  }
+
+  /** One of the user's repositories, or null. Without an account it connects one first. */
+  async function chooseRepo() {
+    toast("Looking up your repositories...");
+    let { accounts, repos } = await ask("repos");
+    if (!accounts) {
+      if (!(await connectGithub(choices.new_token))) return null;
+      ({ repos } = await ask("repos"));
+    }
+    if (!repos.length) throw new Error("This account has no repository that an automation could work on.");
+    let picked = null;
+    await dialog("Choose a repository", `<input type="search" class="glass-input" placeholder="Search" aria-label="Search" autocomplete="off" spellcheck="false" autofocus />
+      <div class="au-repos" role="group" aria-label="Repositories"></div>`, [{ key: "", label: "Cancel" }], (overlay, close) => {
+      const input = overlay.querySelector("input");
+      const list = overlay.querySelector(".au-repos");
+      const draw = () => {
+        const found = repos.filter((r) => r.name.toLowerCase().includes(input.value.trim().toLowerCase()));
+        list.innerHTML = found.map((r) => `<button type="button" class="au-row" data-repo="${esc(r.name)}"><span><b>${esc(r.name)}</b></span><i>${r.private ? "Private" : "Public"}</i></button>`).join("") || `<div class="mx-empty">Nothing found</div>`;
+      };
+      const take = (button) => {
+        if (!button) return;
+        picked = repos.find((r) => r.name === button.dataset.repo);
+        close("yes");
+      };
+      input.addEventListener("input", draw);
+      input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        take(list.querySelector("[data-repo]"));
+      });
+      list.addEventListener("click", (e) => take(e.target.closest("[data-repo]")));
+      draw();
+    });
+    return picked;
   }
 
   const ABOUT_GITHUB = `<details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p></details>`;
@@ -794,7 +924,7 @@ export function start(app) {
     const leave = () => app.openView("show", run.automation);
     const buttons = !run.waiting ? "" : run.conflicts.length
       ? `<button type="button" class="ed-action-btn danger-soft" data-au="reject">Reject</button><button type="button" class="ed-action-btn" data-au="theirs">Save, use the agent's lines</button><button type="button" class="ed-action-btn primary" data-au="mine">Save, keep my lines</button>`
-      : `<button type="button" class="ed-action-btn danger-soft" data-au="reject">Reject</button><button type="button" class="ed-action-btn primary" data-au="save">Save to my project</button>`;
+      : `<button type="button" class="ed-action-btn danger-soft" data-au="reject">Reject</button><button type="button" class="ed-action-btn primary" data-au="save">${run.repo ? "Open pull request" : "Save to my project"}</button>`;
     const words = { A: "New", D: "Deleted" };
     host.innerHTML = `
       ${back(run.name)}
@@ -810,17 +940,17 @@ export function start(app) {
       b.setAttribute("aria-expanded", String(b.closest(".review-file").classList.toggle("open")));
     }));
     const save = (conflict) => async (button) => {
-      const done = await busy(button, "", () => ask("apply", { id: runId, conflict }));
+      const done = await busy(button, run.repo ? "Opening..." : "", () => ask("apply", { id: runId, conflict }));
       if (!done || mine !== shown) return;
       if (done.conflicts.length) return showChanges(runId);
-      toast("Saved to your project.", "ok");
+      toast(run.repo ? "The pull request is open on GitHub." : "Saved to your project.", "ok");
       leave();
     };
     on("save", save(""));
     on("mine", save("mine"));
     on("theirs", save("theirs"));
     on("reject", async (button) => {
-      const sure = await dialog("Reject these changes?", "<p>They are not saved to your project.</p>", [{ key: "", label: "Cancel" }, { key: "yes", label: "Reject", look: "danger-soft" }]);
+      const sure = await dialog("Reject these changes?", "<p>Your project stays as it is.</p>", [{ key: "", label: "Cancel" }, { key: "yes", label: "Reject", look: "danger-soft" }]);
       if (sure === "yes" && (await busy(button, "", () => ask("reject", { id: runId })))) leave();
     });
   }

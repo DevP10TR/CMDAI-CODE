@@ -7,6 +7,10 @@ One private repository holds everything and is used for nothing else:
 
 The project's own Git is only read. Results come back as workflow artifacts, so
 nothing on GitHub ever needs permission to write to the repository.
+
+A project can also be another repository on GitHub. Then no copy is kept: every
+run gets the newest files with a key that only reads that one repository. The
+changes go there as a pull request, from this computer, when the user says so.
 """
 
 from __future__ import annotations
@@ -205,9 +209,12 @@ def disconnect(login: str, move: bool = False, force: bool = False) -> None:
     for automation in using(login):
         if automation.where == "github":
             au.update_automation(automation.id, where="local")
-    if login in sent_ids().values() and not force:
+    def left() -> bool:
+        return login in sent_ids().values() or bool((accounts().get(login) or {}).get("repo_keys"))
+
+    if left() and not force:
         sync("all")
-        if login in sent_ids().values():
+        if left():
             raise CloudError(last_error(login) or "GitHub still has some automations. Check the internet connection and try again.")
     with au._lock(".cloud", wait=30.0, stale=2400.0):
         state = load_state()
@@ -305,7 +312,7 @@ jobs:
       - name: Get the project
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+@SOURCE@        run: |
           set -euo pipefail
           @GUARD@login=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           get() {
@@ -316,8 +323,7 @@ jobs:
             git -C "$2" checkout -q FETCH_HEAD
           }
           get main "$RUNNER_TEMP/box"
-          get "project/$AUTOMATION" "$RUNNER_TEMP/project"
-          python3 -m venv "$RUNNER_TEMP/venv"
+@PROJECT@          python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q psutil rich requests
           PYTHONPATH="$RUNNER_TEMP/box/runner" "$RUNNER_TEMP/venv/bin/python" -m cmdai_automations.cloud_runner prepare
       - name: Run the agent
@@ -349,6 +355,33 @@ jobs:
 '''
 
 
+_COPY = """          get "project/$AUTOMATION" "$RUNNER_TEMP/project"
+"""
+# The key is gone again before anything else runs, so the agent never sees it.
+_REPOSITORY = r"""          folder="$RUNNER_TEMP/project/${PROJECT#*/}"
+          mkdir -p "$folder"
+          git init -q "$folder"
+          echo '* -text -filter -ident -working-tree-encoding' > "$folder/.git/info/attributes"
+          from="https://github.com/$PROJECT"
+          if [ -n "$PROJECT_KEY" ]; then
+            from="git@github.com:$PROJECT.git"
+            (umask 077; printf '%s\n' "$PROJECT_KEY" > "$RUNNER_TEMP/key")
+            gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/hosts"
+          fi
+          unset PROJECT_KEY
+          got=0
+          GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts" \
+            git -C "$folder" fetch -q --depth 1 "$from" "refs/heads/$BRANCH" || got=$?
+          rm -f "$RUNNER_TEMP/key"
+          [ "$got" = 0 ] || { echo "The branch $BRANCH of $PROJECT could not be read."; exit 1; }
+          git -C "$folder" checkout -q FETCH_HEAD
+"""
+
+
+def _repo_secret(automation_id: str) -> str:
+    return f"CMDAI_REPO_{automation_id.upper()}"
+
+
 def _secret_name(provider: str) -> str:
     return "CMDAI_KEY_" + re.sub(r"[^A-Z0-9]", "_", provider.upper())
 
@@ -366,7 +399,11 @@ def workflow_text(automation: au.Automation, provider: str) -> str:
     schedule = f'  schedule:\n    - cron: "{cron}"\n      timezone: "{local_timezone()}"\n' if cron else ""
     # GitHub would evaluate an expression written into the name.
     name = json.dumps(automation.name.replace("${{", "$ {{"), ensure_ascii=False)
-    return (_WORKFLOW.replace("@SCHEDULE@", schedule).replace("@GUARD@", guard).replace("@ID@", automation.id)
+    repo, branch = au.repo_of(automation.workdir)
+    source = (f"          PROJECT: {json.dumps(repo)}\n          BRANCH: {json.dumps(branch, ensure_ascii=False)}\n"
+              f"          PROJECT_KEY: ${{{{ secrets.{_repo_secret(automation.id)} }}}}\n") if repo else ""
+    return (_WORKFLOW.replace("@PROJECT@", _REPOSITORY if repo else _COPY).replace("@SOURCE@", source)
+            .replace("@SCHEDULE@", schedule).replace("@GUARD@", guard).replace("@ID@", automation.id)
             .replace("@SECRET@", _secret_name(provider)).replace("@NAME@", name))
 
 
@@ -408,7 +445,7 @@ def files_to_send(automation: au.Automation, project: Optional[Path] = None) -> 
     return send, skipped
 
 
-def preview(automation_id: str, login: str = "") -> Dict[str, Any]:
+def preview(automation_id: str, login: str = "", workdir: str = "") -> Dict[str, Any]:
     """What would go to GitHub, for the user to agree to. Sends nothing."""
     automation = au.get_automation(automation_id)
     if automation is None:
@@ -417,19 +454,26 @@ def preview(automation_id: str, login: str = "") -> Dict[str, Any]:
     if login not in accounts():
         raise CloudError("GitHub is not connected.")
     cron_for(automation.schedule)
-    return {**plan_for(automation_id), "repo": accounts()[login]["repo"], "account": login}
+    box, workdir = accounts()[login]["repo"], workdir or automation.workdir
+    if au.repo_of(workdir)[0]:
+        private = _repository(_client(login)[0], workdir, str(box))["private"]
+        return {"files": [], "skipped": [], "bytes": 0, "provider": _model_of(automation)[0], "workdir": workdir,
+                "folder": folder_name(workdir), "project": au.project_label(workdir), "private": private,
+                "repo": box, "account": login}
+    return {**plan_for(automation_id, workdir), "repo": box, "account": login}
 
 
-def plan_for(automation_id: str) -> Dict[str, Any]:
+def plan_for(automation_id: str, workdir: str = "") -> Dict[str, Any]:
     """The files and the key that would leave this computer."""
     automation = au.get_automation(automation_id)
     if automation is None:
         raise CloudError("That automation no longer exists.")
     provider = _model_of(automation)[0]
-    send, skipped = files_to_send(automation)
-    folder = Path(automation.workdir)
+    workdir = workdir or automation.workdir
+    folder = Path(workdir)
+    send, skipped = files_to_send(automation, folder)
     return {"files": send, "skipped": skipped, "provider": provider,
-            "workdir": automation.workdir, "folder": folder_name(automation.workdir), "bytes": sum((folder / rel).stat().st_size for rel in send)}
+            "workdir": workdir, "folder": folder_name(workdir), "bytes": sum((folder / rel).stat().st_size for rel in send)}
 
 
 def move_to_github(automation_id: str, workdir: str, login: str = "") -> None:
@@ -441,7 +485,7 @@ def move_to_github(automation_id: str, workdir: str, login: str = "") -> None:
             raise CloudError("GitHub is not connected.")
         state.setdefault("approved", {})[automation_id] = {"account": login, "workdir": workdir}
         _save_state(state)
-    au.update_automation(automation_id, where="github", account=login)
+    au.update_automation(automation_id, where="github", account=login, workdir=workdir)
     from . import servers
     if automation_id in servers.sent_ids():
         servers.sync()
@@ -450,12 +494,16 @@ def move_to_github(automation_id: str, workdir: str, login: str = "") -> None:
 
 def folder_name(workdir: str) -> str:
     """The folder on GitHub that holds the project: named like the one on this computer."""
+    if au.repo_of(workdir)[0]:
+        return au.repo_of(workdir)[0].split("/")[1]
     name = re.sub(r'[\x00-\x1f\\/:]', "", Path(workdir).name).strip()
     return "project" if name.lower() in ("", ".", "..", ".git") else name
 
 
 def _signature(automation: au.Automation) -> str:
     """Changes whenever the files to send change, without reading them."""
+    if au.repo_of(automation.workdir)[0]:
+        return automation.workdir  # Every run gets the newest files by itself.
     project = Path(automation.workdir)
     if automation.files == "commit":
         return au._git(["rev-parse", "HEAD"], project).decode().strip()
@@ -579,9 +627,11 @@ def _settled(automation_id: str) -> List[str]:
 
 def _settings_for(automation: au.Automation, settled: List[str]) -> Tuple[Dict[str, Any], str]:
     provider, model, key, address = _model_of(automation)
+    repo, branch = au.repo_of(automation.workdir)
     return {
+        **({"project": {"repo": repo, "branch": branch}} if repo else {}),
         "id": automation.id, "name": automation.name, "prompt": automation.prompt, "access": automation.access,
-        "apply": automation.apply, "check": automation.check,
+        "apply": "ask" if repo else automation.apply, "check": automation.check,
         "max_minutes": automation.max_minutes, "provider": provider, "model": model, "address": address,
         "settled": settled, "schedule": automation.schedule, "enabled": automation.enabled,
         "folder": folder_name(automation.workdir),
@@ -595,16 +645,187 @@ def _put_key(github: GitHub, repo: str, state: Dict[str, Any], provider: str, ke
     mark = hashlib.pbkdf2_hmac("sha256", key.encode(), salt.encode(), 100_000).hex()
     if state.setdefault("keys", {}).get(name) == mark:
         return
+    _put_secret(github, repo, name, key)
+    state["keys"][name] = mark
+
+
+def _put_secret(github: GitHub, repo: str, name: str, value: str) -> None:
     target = github.call("GET", f"/repos/{repo}/actions/secrets/public-key").json()
     public_key = base64.b64decode(target["key"])
     try:
         from nacl.public import PublicKey, SealedBox
-        box = SealedBox(PublicKey(public_key)).encrypt(key.encode())
+        box = SealedBox(PublicKey(public_key)).encrypt(value.encode())
     except ImportError:
-        box = seal(public_key, key.encode())
+        box = seal(public_key, value.encode())
     github.call("PUT", f"/repos/{repo}/actions/secrets/{name}", json={
         "encrypted_value": base64.b64encode(box).decode(), "key_id": target["key_id"]})
-    state["keys"][name] = mark
+
+
+def folders_there() -> List[str]:
+    """Folders of this computer that have a copy in CMDAI Code Cloud."""
+    copies = {i for account in accounts().values() for i, entry in (account.get("sent") or {}).items() if entry.get("tree")}
+    found = [a.workdir for a in au.list_automations() if a.id in copies and os.path.isdir(a.workdir)]
+    return list({os.path.normcase(folder): folder for folder in found}.values())
+
+
+# -------------------------------------------- projects that are on GitHub
+
+
+def repositories() -> List[Dict[str, Any]]:
+    """Repositories an automation can work on: those of the connected accounts where a branch can be added."""
+    found: Dict[str, Dict[str, Any]] = {}
+    problem = ""
+    for login in accounts():
+        for page in range(1, 11):
+            try:
+                github, box = _client(login)
+                items = github.call("GET", f"/user/repos?per_page=100&sort=pushed&page={page}").json()
+            except CloudError as exc:
+                problem = str(exc)  # The other accounts still work.
+                break
+            for item in items:
+                rights, name = item.get("permissions") or {}, str(item["full_name"])
+                if rights.get("push") and not item.get("archived") and name != box \
+                        and (rights.get("admin") or not item.get("private")):
+                    found.setdefault(name, {"name": name, "private": bool(item.get("private")), "account": login,
+                                            "branch": str(item.get("default_branch") or "main")})
+            if len(items) < 100:
+                break
+    if problem and not found:
+        raise CloudError(problem)
+    return list(found.values())
+
+
+def branches(repo: str, login: str = "") -> List[str]:
+    github = _client(login or next(iter(accounts()), ""))[0]
+    names: List[str] = []
+    for page in range(1, 6):
+        items = github.call("GET", f"/repos/{repo}/branches?per_page=100&page={page}").json()
+        names += [str(item["name"]) for item in items]
+        if len(items) < 100:
+            break
+    return names
+
+
+def _repository(github: GitHub, workdir: str, box: str) -> Dict[str, Any]:
+    """The repository of a project, or why an automation cannot work on it."""
+    repo, branch = au.repo_of(workdir)
+    reply = github.call("GET", f"/repos/{repo}", ok=(404,))
+    if reply.status_code == 404:
+        raise CloudError(f"This account cannot see {repo}. Choose the project again.")
+    data = reply.json()
+    rights = data.get("permissions") or {}
+    if repo.lower() == box.lower():
+        raise CloudError("This repository holds the automations themselves. Choose another one.")
+    if data.get("archived") or not rights.get("push"):
+        raise CloudError(f"This account cannot add a branch to {repo}, so there could be no pull request.")
+    if data.get("private") and not rights.get("admin"):
+        raise CloudError(f"Only an administrator of {repo} can let an automation read it.")
+    if github.call("GET", f"/repos/{repo}/branches/{quote(branch, safe='')}", ok=(404,)).status_code == 404:
+        raise CloudError(f"{repo} has no branch {branch} any more. Choose the project again.")
+    return data
+
+
+def _let_in(github: GitHub, box: str, account: Dict[str, Any], automation: au.Automation) -> None:
+    """Give the runs a key that can only read this one repository. A public one needs none."""
+    repo = au.repo_of(automation.workdir)[0]
+    known = account.setdefault("repo_keys", {})
+    before = known.get(automation.id) or {}
+    if not _repository(github, automation.workdir, box).get("private"):
+        _shut_out(github, box, account, automation.id)
+        return
+    if before.get("repo") == repo and github.call("GET", f"/repos/{repo}/keys/{int(before['key'])}", ok=(404,)).status_code != 404:
+        return
+    _shut_out(github, box, account, automation.id)
+    from .servers import make_key
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        path = Path(tmp) / "key"
+        make_key(path)
+        added = github.call("POST", f"/repos/{repo}/keys", json={
+            "title": f"CMDAI CODE automation: {automation.name}"[:100], "read_only": True,
+            "key": path.with_suffix(".pub").read_text(encoding="utf-8").strip()}).json()
+        # Remembered first: whatever happens next, it can be taken away again.
+        known[automation.id] = {"repo": repo, "key": int(added["id"])}
+        try:
+            _put_secret(github, box, _repo_secret(automation.id), path.read_text(encoding="utf-8"))
+        except CloudError:
+            _shut_out(github, box, account, automation.id)
+            raise
+
+
+def _shut_out(github: GitHub, box: str, account: Dict[str, Any], automation_id: str) -> None:
+    """Take the reading key away from the repository and from ours."""
+    entry = (account.get("repo_keys") or {}).get(automation_id)
+    if entry:
+        github.call("DELETE", f"/repos/{entry['repo']}/keys/{int(entry['key'])}", ok=(403, 404))
+        github.call("DELETE", f"/repos/{box}/actions/secrets/{_repo_secret(automation_id)}", ok=(404,))
+        account["repo_keys"].pop(automation_id)
+
+
+def open_pull_request(run_id: str) -> au.Run:
+    """Put the changes of a run on a new branch of the project and ask to merge them. Nothing is merged here."""
+    with au._lock(".pull", wait=60.0, stale=300.0):
+        run = au.get_run(run_id)
+        automation = au.get_automation(run.automation_id) if run else None
+        if run is None or automation is None:
+            raise CloudError("That run no longer exists.")
+        if run.apply_state != "pending":
+            raise CloudError("This run has no changes waiting.")
+        repo, branch = au.repo_of(automation.workdir)
+        if not repo or run.project != automation.workdir or not run.commit:
+            raise CloudError("These changes were made for another project. Reject them and run it again.")
+        github, _box = _client(account_of(automation))
+        me = github.call("GET", "/user").json()
+        address = _pull(github, repo, branch, f"cmdai/{automation.id}-{run_id.split('-', 1)[-1]}", run, me)
+        return au._update_run(run_id, apply_state="applied", pull=address, conflicts=[]) or run
+
+
+def _pull(github: GitHub, repo: str, branch: str, name: str, run: au.Run, me: Dict[str, Any]) -> str:
+    base, folder = f"/repos/{repo}", au._run_dir(run.id)
+    root = str(github.call("GET", f"{base}/git/commits/{run.commit}").json()["tree"]["sha"])
+    listed: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    def inside(path: str) -> Dict[str, Dict[str, Any]]:
+        """What the project has in this folder, by name."""
+        if path not in listed:
+            above, _, last = path.rpartition("/")
+            sha = root if not path else str((inside(above).get(last) or {}).get("sha") or "")
+            rows = github.call("GET", f"{base}/git/trees/{sha}").json()["tree"] if sha else []
+            listed[path] = {str(row["path"]): row for row in rows}
+        return listed[path]
+
+    entries = []
+    for item in run.changed_files:
+        rel = item["path"]
+        above, _, last = rel.rpartition("/")
+        mode = str((inside(above).get(last) or {}).get("mode") or "100644")
+        sha = None
+        if item["status"] != "D":
+            data = au._read(folder / "new" / rel)
+            if data is None:
+                raise CloudError(f"The file {rel} of this run is missing. Run the automation again.")
+            sha = github.call("POST", f"{base}/git/blobs", json={
+                "content": base64.b64encode(data).decode(), "encoding": "base64"}).json()["sha"]
+        entries.append({"path": rel, "mode": mode if mode in ("100644", "100755") else "100644", "type": "blob", "sha": sha})
+    tree = github.call("POST", f"{base}/git/trees", json={"base_tree": root, "tree": entries}).json()["sha"]
+    # The address GitHub gives everyone, so the private one never shows.
+    author = {"name": str(me["login"]), "email": f"{me['id']}+{me['login']}@users.noreply.github.com"}
+    commit = github.call("POST", f"{base}/git/commits", json={
+        "message": run.name, "tree": tree, "parents": [run.commit], "author": author}).json()["sha"]
+    if github.call("POST", f"{base}/git/refs", ok=(422,), json={"ref": f"refs/heads/{name}", "sha": commit}).status_code == 422:
+        github.call("PATCH", f"{base}/git/refs/heads/{name}", json={"sha": commit, "force": True})  # Left from a try that failed.
+    changes = "\n".join(f"- {line}" for line in run.changes)
+    text = "\n\n".join(part for part in (run.report, f"**What changed**\n{changes}" if changes else "",
+                                         "Made by an automation of CMDAI CODE.") if part)
+    text = text.replace("@", "@\u200b")[:60_000]  # Nobody named in a report gets a message.
+    reply = github.call("POST", f"{base}/pulls", ok=(422,), json={"title": run.name, "head": name, "base": branch, "body": text})
+    if reply.status_code == 422:
+        owner = repo.split("/")[0]
+        found = github.call("GET", f"{base}/pulls?state=open&head={quote(f'{owner}:{name}')}").json()
+        if not found:
+            raise CloudError(f"GitHub refused the pull request: {reply.json().get('message') or 'unknown reason'}"[:300])
+        return str(found[0]["html_url"])
+    return str(reply.json()["html_url"])
 
 
 # When each project was last seen changing, so half-finished edits are not sent.
@@ -690,11 +911,11 @@ def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: 
             if automation.id in elsewhere:
                 raise CloudError("it could not leave its previous place yet. It is tried again.")
             if (state.get("approved") or {}).get(automation.id) != {"account": login, "workdir": automation.workdir}:
-                raise CloudError("the folder changed. Choose GitHub under Where it runs again to agree to its files.")
+                raise CloudError(f"the {'project' if au.repo_of(automation.workdir)[0] else 'folder'} changed. Choose GitHub under Where it runs again to agree to its files.")
             files = _files_due(automation, before, now in ("all", automation.id))
             # A decision only counts together with the files it changed.
             settled = _settled(automation.id) if files or not before else list(before.get("settled") or [])
-            if not files and automation.sync == "auto" and _signature(automation) == before.get("files"):
+            if not files and (automation.sync == "auto" or au.repo_of(automation.workdir)[0]) and _signature(automation) == before.get("files"):
                 settled = _settled(automation.id)
             settings, workflow, key, mark = _described(automation, settled)
             salt = str(account.get("salt") or "")
@@ -705,7 +926,12 @@ def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: 
             hub, git = online()
             _put_key(hub, repo, account, settings["provider"], key)
             entry = {**before, "mark": mark, "settled": settled}
-            if files:
+            if files and au.repo_of(automation.workdir)[0]:
+                _let_in(hub, repo, account, automation)
+                if before.get("tree"):  # It was a folder of this computer until now.
+                    hub.call("DELETE", f"/repos/{repo}/git/refs/heads/project/{automation.id}", ok=(404, 422))
+                entry.update(tree="", files=files, folder=folder_name(automation.workdir), sent_at=time.time())
+            elif files:
                 tree = _snapshot(git, automation)
                 if tree != before.get("tree"):
                     commit = git.commit(tree, "Project files")
@@ -716,6 +942,13 @@ def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: 
         except (CloudError, RuntimeError, OSError, ValueError) as exc:
             problems.append(f"{automation.name}: {exc}")
     gone = [i for i in sent if home.get(i) != login]
+    projects = {a.id: au.repo_of(a.workdir)[0] for a in au.list_automations() if home.get(a.id) == login}
+    for automation_id, key in list((account.get("repo_keys") or {}).items()):
+        if projects.get(automation_id) != key["repo"]:
+            try:
+                _shut_out(github or _client(login)[0], repo, account, automation_id)
+            except CloudError as exc:
+                problems.append(str(exc))
     try:
         if changed or gone:
             hub, git = online()
@@ -796,6 +1029,9 @@ def _readme(settings: List[Dict[str, Any]]) -> str:
         when = au.describe_schedule(str(item.get("schedule") or "manual")) if item.get("enabled", True) else "Paused"
         folder = str(item.get("folder") or "")
         project = f"[📁 {_cell(folder)}](../../tree/project/{item['id']}/{quote(folder)})" if folder else ""
+        if item.get("project"):
+            source = item["project"]
+            project = f"[{_cell(source['repo'])}](https://github.com/{source['repo']}/tree/{quote(source['branch'])})"
         rows.append(f"| **{_cell(item.get('name'))}**<br>{_cell(item.get('prompt'))} | {_cell(when)} | {project} "
                     f"| {_cell(au.ACCESS.get(str(item.get('access')), ''))} | {_cell(str(item.get('model')).rsplit('/', 1)[-1])} "
                     f"| [Open](../../actions/workflows/{item['id']}.yml) |")
@@ -820,13 +1056,13 @@ Only you can see this repository. It is made by <a href="https://github.com/DevP
 
 {table}
 
-Open a project to see the copy of your files that the agent works on.
+Open a project to see the files that the agent works on.
 
 ## How it works
 
 1. **Start.** At the set time GitHub starts the automation on its own machine. It can be some minutes late.
 2. **Work.** The agent works on a copy of the project. Your files do not change.
-3. **Result.** The next time CMDAI CODE is open, it downloads the result and shows you the changes.
+3. **Result.** The next time CMDAI CODE is open, it downloads the result and shows you the changes. For a project that is a repository on GitHub you can open a pull request with them.
 
 > [!NOTE]
 > To change, pause or delete an automation, open `/automations` in CMDAI CODE. Changes made here by hand are overwritten.
@@ -1144,6 +1380,10 @@ def _unpack_result(packed: bytes, run: au.Run) -> None:
     run.cost_usd = float(data.get("cost_usd") or 0.0)
     run.files_at = float(data.get("files_at") or 0.0)
     run.checks_ok = data.get("checks_ok") is True
+    commit = str(data.get("commit") or "")
+    run.commit = commit if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) else ""
+    project = str(data.get("project") or "")
+    run.project = project if au.repo_of(project)[0] else ""
     run.changed_files = files
     run.apply_state = "pending" if files else "none"
 

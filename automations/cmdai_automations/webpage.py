@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import automations as au
 from . import background, cloud, servers
-from .choices import INTERVALS, OLD_REPEAT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
+from .choices import INTERVALS, OLD_REPEAT, PROJECT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
 
 PAGE = Path(__file__).resolve().parent.parent / "page"
 FILES = {"automations.js": "application/javascript", "automations.css": "text/css"}
@@ -91,7 +91,7 @@ def _choices(_data: Dict[str, Any]) -> Dict[str, Any]:
     places["github"] = "Another GitHub account" if cloud.accounts() else "GitHub"
     places["server"] = "Another server" if servers.servers() else "Your own server"
     return {
-        "repeat": REPEAT, "old_repeat": OLD_REPEAT, "week": WEEK, "every": INTERVALS, "access": au.ACCESS, "apply": au.APPLY,
+        "repeat": REPEAT, "old_repeat": OLD_REPEAT, "week": WEEK, "every": INTERVALS, "project": PROJECT, "in_cloud": cloud.folders_there(), "access": au.ACCESS, "apply": au.APPLY,
         "where": places, "notes": VALUE_HELP, "when": split_schedule("daily 09:00"),
         "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
     }
@@ -128,7 +128,8 @@ def _show(data: Dict[str, Any]) -> Dict[str, Any]:
         "running": {"id": running.id, "started_at": running.started_at} if running else None,
         "waiting": {"id": waiting.id, "files": len(waiting.changed_files)} if waiting else None,
         "last": {"id": last.id, "outcome": au.outcome_text(last), "report": last.report, "changes": last.changes,
-                 "tests": last.check_output, "can_undo": last.apply_state == "applied", "web": last.remote if last.remote.startswith("https://") else ""} if last else None,
+                 "tests": last.check_output, "can_undo": last.apply_state == "applied" and not last.pull,
+                 "pull": last.pull if last.pull.startswith("https://") else "", "web": last.remote if last.remote.startswith("https://") else ""} if last else None,
         "runs": [{"id": r.id, "when": au.format_when(r.started_at), "outcome": au.outcome_text(r),
                   "result": "Skipped" if r.status == "skipped" else f"{r.status.capitalize()}, {au.format_duration(r.seconds)}"}
                  for r in runs if r.status != "running"][:5],
@@ -177,6 +178,7 @@ def _changes(data: Dict[str, Any]) -> Dict[str, Any]:
                 shown["message"] = "This file is very long, so only its beginning is shown."
         files.append(shown)
     return {"id": run.id, "automation": run.automation_id, "name": run.name, "waiting": run.apply_state == "pending",
+            "repo": bool(run.project),
             "conflicts": run.conflicts, "outcome": au.outcome_text(run), "files": files}
 
 
@@ -195,8 +197,8 @@ def _settings(data: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Describe what it should do.")
     if values.get("provider") == "orchestrator":
         raise ValueError("Automations use a single model. Choose one under AI model.")
-    if not Path(values.get("workdir", "")).is_dir() or not values["workdir"]:
-        raise ValueError("Choose the project folder.")
+    if not values.get("workdir") or not au.repo_of(values["workdir"])[0] and not Path(values["workdir"]).is_dir():
+        raise ValueError("Choose the project.")
     try:
         values["schedule"] = join_schedule({**split_schedule("daily 09:00"), **dict(data.get("when") or {})})
     except (KeyError, TypeError) as exc:
@@ -221,8 +223,8 @@ def _save(data: Dict[str, Any]) -> Dict[str, Any]:
     a, values = _automation(data), _settings(data)
     if values["schedule"] != a.schedule:
         _in_future(values["schedule"])
-    if data.get("where") == "local":
-        values["where"] = "local"
+    if data.get("where") == "local" or a.where == "server" and au.repo_of(values["workdir"])[0]:
+        values["where"] = "local"  # From a server to GitHub it goes over this computer.
     before = asdict(a)
     changes = {key: value for key, value in values.items() if before[key] != value}
     if changes:
@@ -275,7 +277,8 @@ def _apply(data: Dict[str, Any]) -> Dict[str, Any]:
     conflict = str(data.get("conflict") or "")
     if conflict not in ("", "mine", "theirs"):
         raise ValueError("Choose whose lines to keep.")
-    return {"conflicts": au.apply_run(_id(data), conflict=conflict).conflicts}
+    run = au.apply_run(_id(data), conflict=conflict)
+    return {"conflicts": run.conflicts, "pull": run.pull}
 
 
 def _reject(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -351,6 +354,17 @@ def _server_disconnect(data: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
+def _repos(_data: Dict[str, Any]) -> Dict[str, Any]:
+    return {"accounts": len(cloud.accounts()), "repos": cloud.repositories()}
+
+
+def _branches(data: Dict[str, Any]) -> Dict[str, Any]:
+    repo, _branch = au.repo_of(str(data.get("project") or ""))
+    if not repo:
+        raise ValueError("Choose the project.")
+    return {"branches": cloud.branches(repo, str(data.get("account") or ""))}
+
+
 def _preview(data: Dict[str, Any]) -> Dict[str, Any]:
     place, _, account = str(data.get("place") or "").partition(":")
     plan = (servers if place == "server" else cloud).preview(_automation(data).id, account)
@@ -373,5 +387,5 @@ _ACTIONS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "delete": _delete, "apply": _apply, "reject": _reject, "undo": _undo, "improve": _improve,
     "background": _background, "part": _part, "connect": _connect, "disconnect": _disconnect, "folder": _folder,
     "server-key": _server_key, "server-connect": _server_connect, "server-disconnect": _server_disconnect,
-    "preview": _preview, "send": _send,
+    "repos": _repos, "branches": _branches, "preview": _preview, "send": _send,
 }

@@ -106,17 +106,22 @@ def _key_path() -> Path:
     return au.root_dir() / "ssh" / "key"
 
 
+def make_key(path: Path) -> None:
+    """A new pair of SSH keys: ``path`` and ``path.pub``."""
+    try:
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "cmdai-code-automations", "-f", str(path)],
+                       check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise cloud.CloudError("SSH is missing on this computer. In Windows add the optional feature OpenSSH Client.") from exc
+
+
 def key_line() -> str:
     """The command that lets this computer in. The user pastes it on the server."""
     path = _key_path()
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "cmdai-code-automations", "-f", str(path)],
-                           check=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise cloud.CloudError("SSH is missing on this computer. In Windows add the optional feature OpenSSH Client.") from exc
+        make_key(path)
     public = path.with_suffix(".pub").read_text(encoding="utf-8").strip()
     return f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{public}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 

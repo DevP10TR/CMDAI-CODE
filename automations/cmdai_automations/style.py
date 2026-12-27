@@ -26,7 +26,7 @@ STYLE = """
 
 #automations-info {
     height: auto;
-    max-height: 8;
+    max-height: 14;
     margin-top: 1;
     border-top: solid #21262d;
     color: #8b949e;

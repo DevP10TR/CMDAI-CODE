@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import webbrowser
 from typing import Any, Dict, Optional
 
 if __name__ == "__main__":
@@ -48,6 +50,7 @@ class ReviewPane(EditorFileDiffPane):
     def __init__(self, workdir: str = ".", run_id: str = "", **kwargs: Any) -> None:
         super().__init__(workdir, **kwargs)
         self.run_id = run_id
+        self._sending = False  # The pull request is on its way.
         self.diff_root = self.workdir  # Not the Git folder around it: the run has only this one.
 
     @property
@@ -98,19 +101,26 @@ class ReviewPane(EditorFileDiffPane):
         waits = run is not None and run.apply_state == "pending"
         if not waits:
             labels = ("", "", "Close (Esc)")
+        elif self._sending:
+            labels = ("Opening the pull request…", "", "")
         elif self._confirming:
             labels = ("", "Yes, reject (Y)", "Cancel (Esc)")
         elif run.conflicts:
             labels = ("Save, keep my lines (S)", "Reject (R)", "Save, use the agent's lines (A)")
         else:
-            labels = ("Save to my project (S)", "Reject (R)", "")
+            labels = ("Open pull request (S)" if run.project else "Save to my project (S)", "Reject (R)", "")
         for id, label in zip((_YES, _NO, _CLOSE), labels):
             button = self.query_one(id, Button)
             button.label, button.display = label, bool(label)
 
     def _save(self, conflict: str) -> None:
         run = self.run
-        if self._confirming or run is None or run.apply_state != "pending":
+        if self._confirming or self._sending or run is None or run.apply_state != "pending":
+            return
+        if run.project:
+            self._sending = True
+            self._update_footer()
+            threading.Thread(target=self._open_pull, args=(self.app,), daemon=True, name="cmdai-automation-pull").start()
             return
         try:
             run = au.apply_run(self.run_id, conflict=conflict)
@@ -124,6 +134,31 @@ class ReviewPane(EditorFileDiffPane):
         else:
             self.post_message(self.Done("Saved to your project."))
 
+    def _open_pull(self, app: Any) -> None:
+        """Takes some seconds, so the window must not wait for it."""
+        error, address = "", ""
+        try:
+            address = au.apply_run(self.run_id).pull
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+
+        def _finish() -> None:
+            self._sending = False
+            if address.startswith("https://"):
+                webbrowser.open(address)
+            if not self.is_attached:
+                return
+            self._update_footer()
+            if error:
+                app.notify(error, severity="error", timeout=8.0, markup=False)
+            else:
+                self.post_message(self.Done("The pull request is open on GitHub."))
+
+        try:
+            app.call_from_thread(_finish)
+        except RuntimeError:
+            pass  # The window closed meanwhile.
+
     def action_save(self) -> None:
         run = self.run
         self._save("mine" if run is not None and run.conflicts else "")
@@ -135,7 +170,7 @@ class ReviewPane(EditorFileDiffPane):
 
     def action_request_revert(self) -> None:
         run = self.run
-        if run is not None and run.apply_state == "pending":
+        if run is not None and run.apply_state == "pending" and not self._sending:
             self._confirming = True
             self._update_footer()
 
@@ -155,6 +190,8 @@ class ReviewPane(EditorFileDiffPane):
         """Nothing is edited here: the files are not in the project yet."""
 
     def action_close_diff(self) -> None:
+        if self._sending:
+            return  # It closes by itself in a moment.
         if self._confirming:
             self.action_cancel_confirm()
         else:
@@ -183,7 +220,7 @@ class ReviewApp(CMDAIEditorApp):
         automation = au.get_automation(run.automation_id) if run else None
         if run is None or automation is None:
             raise ValueError("That run no longer exists.")
-        super().__init__(initial_path=automation.workdir, start_in_diff=True)
+        super().__init__(initial_path=str(au._run_dir(run_id)) if run.project else automation.workdir, start_in_diff=True)
         self.run_id, self.run_name = run_id, run.name
         self.initial_file = None
 

@@ -124,6 +124,27 @@ class Automation:
     created_at: float = field(default_factory=time.time)
 
 
+_REPO_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/tree/([^\s~^:?*\[\]\\'\"`$;&|<>(){}]+)")
+
+
+def repo_of(workdir: str) -> Tuple[str, str]:
+    """Repository and branch, when the project is one on GitHub and not a folder here. Otherwise two empty texts."""
+    found = _REPO_URL.fullmatch(workdir)
+    return (found[1], found[2]) if found else ("", "")
+
+
+def repo_url(repo: str, branch: str) -> str:
+    url = f"https://github.com/{repo}/tree/{branch}"
+    if repo_of(url) != (repo, branch):
+        raise ValueError(f"The name of the branch {branch} has characters that automations cannot use.")
+    return url
+
+
+def project_label(workdir: str) -> str:
+    repo, branch = repo_of(workdir)
+    return f"{repo} ({branch})" if repo else workdir
+
+
 @dataclass
 class Run:
     id: str
@@ -148,6 +169,9 @@ class Run:
     remote: str = ""  # address of a run on GitHub or on a server
     checks_ok: bool = False
     files_at: float = 0.0  # when the project copy on GitHub last changed
+    project: str = ""  # the repository on GitHub it worked on, when the project is not a folder
+    commit: str = ""  # what it started from there
+    pull: str = ""  # address of the pull request with its changes
 
     @property
     def seconds(self) -> float:
@@ -355,14 +379,14 @@ def _save_automation(automation: Automation) -> None:
 def create_automation(name: str, prompt: str, workdir: str, schedule: str = "manual", **options: Any) -> Automation:
     if not str(prompt or "").strip():
         raise ValueError("Describe what the automation should do.")
-    if not os.path.isdir(workdir):
+    if not os.path.isdir(workdir) and not repo_of(workdir)[0]:
         raise ValueError(f"Folder not found: {workdir}")
     text = normalize_schedule(schedule)
     automation = Automation(
         id=uuid.uuid4().hex[:8],
         name=" ".join(str(name or "").split())[:60] or " ".join(prompt.split())[:40],
         prompt=prompt.strip(),
-        workdir=os.path.abspath(workdir),
+        workdir=workdir if repo_of(workdir)[0] else os.path.abspath(workdir),
         schedule=text,
         next_run_at=next_run(text),
     )
@@ -399,6 +423,8 @@ def update_automation(automation_id: str, **changes: Any) -> Automation:
         before = automation.where
         for key, value in changes.items():
             setattr(automation, key, value)
+        if automation.where == "server" and repo_of(automation.workdir)[0]:
+            raise ValueError("A repository from GitHub runs only on GitHub. Choose a folder to run it on your server.")
         if automation.where == "github":
             from .cloud import cron_for
             cron_for(automation.schedule)  # Refuses what GitHub cannot run.
@@ -644,6 +670,11 @@ def apply_run(run_id: str, conflict: str = "") -> Run:
         raise ValueError("That run no longer exists.")
     if run.apply_state != "pending":
         raise ValueError("This run has no changes waiting.")
+    if run.project != (automation.workdir if repo_of(automation.workdir)[0] else ""):
+        raise ValueError("These changes were made for another project. Reject them and run it again.")
+    if run.project:
+        from .cloud import open_pull_request
+        return open_pull_request(run_id)
     project = Path(automation.workdir)
     if not project.is_dir():
         raise ValueError(f"Folder not found: {project}")
@@ -680,7 +711,7 @@ def undo_run(run_id: str) -> Run:
     """Put back the files an applied run replaced, unless they were edited since."""
     run = get_run(run_id)
     automation = get_automation(run.automation_id) if run else None
-    if run is None or automation is None or run.apply_state != "applied":
+    if run is None or automation is None or run.apply_state != "applied" or run.pull:
         raise ValueError("There is nothing to undo.")
     project, backup = Path(automation.workdir), _run_dir(run_id) / "backup"
     names = json.loads((backup / "files.json").read_text(encoding="utf-8"))["files"]
@@ -810,6 +841,8 @@ def settle_run(run_id: str, status: str) -> None:
             continue  # GitHub and servers never saw changes that wait on this computer.
         if older.id != run_id and older.apply_state == "pending" and older.started_at <= run.started_at:
             _update_run(older.id, apply_state="superseded")
+    if repo_of(automation.workdir)[0]:
+        return  # Only the user opens a pull request.
     if status == "done" and (automation.apply == "auto" or (automation.apply == "tests" and run.checks_ok)):
         try:
             apply_run(run_id)
@@ -839,6 +872,8 @@ def _execute(run: Run, automation: Automation, folder: Path, work: Path,
     from cmdai.core.sandbox import is_out_of_workspace_tool
 
     project = Path(automation.workdir)
+    if repo_of(automation.workdir)[0]:
+        raise RuntimeError("A repository from GitHub needs GitHub under Where it runs. Choose it in Edit.")
     if not project.is_dir():
         raise RuntimeError(f"Folder not found: {project}")
 
@@ -1121,6 +1156,8 @@ def outlook(automation: Automation, running: bool = False, background: bool = Fa
     current = time.time() if now is None else now
     if not automation.enabled:
         return "Paused, so it will not start until you press Resume"
+    if repo_of(automation.workdir)[0] and automation.where == "local":
+        return "It cannot start yet. Choose GitHub under Where it runs in Edit"
     if not os.path.isdir(automation.workdir) and automation.where == "local":
         return "It cannot start, because the project folder is gone"
     if automation.queued:
@@ -1173,7 +1210,7 @@ def outcome_text(run: Run) -> str:
         return f"You also changed {len(run.conflicts)} of these files, so a decision is needed"
     count = len(run.changed_files)
     files = f"{count} file{'' if count == 1 else 's'} changed"
-    state = {"pending": f"{files}, waiting for you", "applied": f"{files}, applied",
+    state = {"pending": f"{files}, waiting for you", "applied": f"{files}, {'in a pull request' if run.pull else 'applied'}",
              "rejected": f"{files}, rejected", "superseded": f"{files}, included in a newer run",
              "undone": f"{files}, undone"}.get(run.apply_state, "")
     if run.status == "done":
@@ -1242,7 +1279,7 @@ def improve_task(name: str, prompt: str, workdir: str, provider: str, model: str
 
     messages: List[Dict[str, Any]] = [{"role": "system", "content": (
         "You improve the task of a scheduled automation. A coding agent carries it out later, alone, in the project "
-        f"folder '{os.path.basename(workdir)}'.\n"
+        f"folder '{(repo_of(workdir)[0] or workdir).replace(os.sep, '/').rsplit('/', 1)[-1]}'.\n"
         'Reply with JSON only: {"name": "<2-4 words>", "prompt": "<the improved task>"}.\n'
         "Correct mistakes and make the task clear and complete: what to do, and what counts as done. Keep the user's "
         "meaning, limits and language. Do not add new goals, invent facts about the project, or mention when it runs. "

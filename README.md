@@ -49,7 +49,8 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 - **Your own words.** Write what the agent should do. CMDAI CODE can improve the text and the name for you.
 - **Simple schedule.** One date from the calendar, every day, once a week or once a month.
 - **Nothing changes behind your back.** The agent works on a copy of the project. You see the differences, then save or reject them, and you can undo a save.
-- **Own settings for each.** Model, project folder, what it may do and what happens when it finishes.
+- **Three kinds of project.** A folder on this computer, a project in CMDAI Code Cloud (your private repository), or one of your repositories on GitHub. Changes to a repository become a pull request when you say so.
+- **Own settings for each.** Model, project, what it may do and what happens when it finishes.
 - **Countdown.** See how much time is left until the next start.
 - **Report and chat.** Read what was done, or open the whole run step by step in a panel beside it.
 - **Messages.** Windows tells you when a run is done, and CMDAI CODE shows what happened while you were away.
@@ -70,6 +71,18 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should start. You can switch it off.
 
 On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. Everyone signs in to their own account, and you can connect several. You sign in with an access token that you create on github.com. The link to that page already has the needed permissions selected. The login of Git on the computer is not used. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
+
+### A repository from GitHub
+
+Under **Project** choose **Repository on GitHub**, then the repository and its branch. Such an automation always runs on GitHub, still from `cmdai-code-cloud`, so nothing is added to your repository.
+
+- Every run takes the newest files of the branch.
+- For a private repository CMDAI CODE creates a deploy key that can only read that one repository. The agent does not get it, and it is deleted with the automation. A public repository needs no key.
+- In **View changes** you choose **Open pull request** or **Reject**. The pull request is made from your computer after your click. Nothing goes straight to the branch.
+
+You need the right to add branches there, and for a private repository also to manage it.
+
+### Your own server
 
 Your own server can be a rented one or your other computer that stays on. It needs Linux or macOS with SSH, Python 3.10, Git and cron. CMDAI CODE shows one line to paste there, which lets this computer in without a password. Everything on the server is in one folder, `~/.cmdai-automations`, and one line in cron. The API key of the chosen model is stored there in a file that only that user can read. The agent works with the rights of that user, so a separate user is safest. **Disconnect** removes all of it.
 

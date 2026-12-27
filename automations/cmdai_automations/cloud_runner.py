@@ -52,6 +52,7 @@ def prepare() -> None:
     data = _settings()
     settled = {str(n) for n in data.pop("settled")}
     data.pop("address")
+    repository = data.pop("project", None)
     automation = au.Automation(workdir=str(_temp() / "project" / data.pop("folder")), **data)
     Path(automation.workdir).mkdir(exist_ok=True)  # Git keeps no empty folders.
     au._save_automation(automation)
@@ -66,15 +67,22 @@ def prepare() -> None:
         _extract(_temp() / "state" / "run.tgz", au._run_dir(f"gh-{resume}"))
         return
 
+    source = au.repo_url(repository["repo"], repository["branch"]) if repository else ""
     if automation.access != "read":
-        _load_waiting(automation, settled)
+        _load_waiting(automation, settled, source)
     changed = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=automation.workdir, check=True,
                              capture_output=True, text=True).stdout
     au._save_run(au.Run(id=f"gh-{os.environ['GITHUB_RUN_ID']}", automation_id=automation.id, name=automation.name,
-                        files_at=float(changed)))
+                        files_at=float(changed), project=source,
+                        commit=_commit(automation.workdir) if source else ""))
 
 
-def _load_waiting(automation: au.Automation, settled: set) -> None:
+def _commit(folder: str) -> str:
+    """What the changes are based on. The pull request needs it."""
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _load_waiting(automation: au.Automation, settled: set, project: str) -> None:
     """Fetch the newest changes nobody has decided about, to build on them."""
     listed = json.loads(_gh("api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/"
                                    f"{automation.id}.yml/runs?status=completed&per_page=30"))
@@ -88,7 +96,7 @@ def _load_waiting(automation: au.Automation, settled: set) -> None:
         folder = au._run_dir(f"gh-{number}")
         _extract(target / "run.tgz", folder)
         run = au.get_run(f"gh-{number}")
-        if run is not None and run.changed_files:
+        if run is not None and run.changed_files and run.project == project:
             return
         au._rmtree(folder)
 
