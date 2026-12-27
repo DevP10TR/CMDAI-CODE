@@ -90,7 +90,7 @@ def _choices(_data: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "repeat": REPEAT, "old_repeat": OLD_REPEAT, "week": WEEK, "every": INTERVALS, "access": au.ACCESS, "apply": au.APPLY,
         "where": places, "notes": VALUE_HELP, "when": split_schedule("daily 09:00"),
-        "github": cloud.connected_repo(), "explorer": background.supported(), "home": str(Path.home()),
+        "github": cloud.connected_repo(), "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
     }
 
 
@@ -283,11 +283,6 @@ def _improve(data: Dict[str, Any]) -> Dict[str, Any]:
                            str(data["provider"]), str(data["model"]))
 
 
-def _folder(data: Dict[str, Any]) -> Dict[str, Any]:
-    """The folder window of Windows. ``folder`` is None when it cannot be shown."""
-    return {"folder": background.ask_folder(str(data.get("start") or "")) if background.supported() else None}
-
-
 def _background(data: Dict[str, Any]) -> Dict[str, Any]:
     if not background.supported():
         raise ValueError("On this computer automations start only while CMDAI CODE is open.")
@@ -300,12 +295,8 @@ def _background(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def _part(_data: Dict[str, Any]) -> Dict[str, Any]:
     """What the settings show: the start in the background and the GitHub account."""
-    return {"background": {"supported": background.supported(), "on": background.enabled(refresh=True)}, "repo": cloud.connected_repo()}
-
-
-def _account(_data: Dict[str, Any]) -> Dict[str, Any]:
-    """The account Git is signed in to, so the user can agree to it or give another one."""
-    return {"account": cloud.git_account(), "new_token": cloud.NEW_TOKEN_URL}
+    return {"background": {"supported": background.supported(), "on": background.enabled(refresh=True)}, "repo": cloud.connected_repo(),
+            "new_token": cloud.NEW_TOKEN_URL}
 
 
 def _disconnect(_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -315,9 +306,9 @@ def _disconnect(_data: Dict[str, Any]) -> Dict[str, Any]:
 
 def _connect(data: Dict[str, Any]) -> Dict[str, Any]:
     token = str(data.get("token") or "").strip()
-    if token:
-        return {"repo": cloud.connect(token, "token")}
-    return {"repo": cloud.connect(cloud.git_login_token(interactive=True), "git")}
+    if not token:
+        raise ValueError("Paste the access token of your GitHub account.")
+    return {"repo": cloud.connect(token)}
 
 
 def _preview(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -337,7 +328,7 @@ def _send(data: Dict[str, Any]) -> Dict[str, Any]:
 _ACTIONS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "list": _list, "choices": _choices, "show": _show, "news": _news, "seen": _seen, "chat": _chat, "changes": _changes,
     "create": _create, "save": _save, "pause": _switch(False), "resume": _switch(True), "run": _run, "stop": _stop,
-    "delete": _delete, "apply": _apply, "reject": _reject, "undo": _undo, "improve": _improve, "folder": _folder,
-    "background": _background, "part": _part, "account": _account, "connect": _connect, "disconnect": _disconnect,
+    "delete": _delete, "apply": _apply, "reject": _reject, "undo": _undo, "improve": _improve,
+    "background": _background, "part": _part, "connect": _connect, "disconnect": _disconnect,
     "preview": _preview, "send": _send,
 }

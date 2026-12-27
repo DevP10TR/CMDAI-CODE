@@ -25,6 +25,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
+from cmdai.core import folder_window
 from cmdai.tui.modals.mcp_servers import _PromptScreen
 
 from . import automations as au
@@ -1578,7 +1579,7 @@ class AutomationFormModal(_Page):
             _chosen(None)
             return
         start = self.values["workdir"]
-        self._in_background("Choose the folder in the Explorer window.", lambda: background.ask_folder(start), _chosen)
+        self._in_background("Choose the folder in the Explorer window.", lambda: folder_window.ask_folder(start), _chosen)
 
     def _picked(self, key: str, new: str) -> None:
         if key == "check":
@@ -1632,13 +1633,12 @@ class AutomationFormModal(_Page):
                              notes={**VALUE_HELP["where"], "connect": "Set up a new place to run."}), _chosen)
 
     def _choose_connection(self) -> None:
-        ways = {"github-git": "GitHub, with the account Git uses"}
-        notes = {"github-git": "Shows you which account that is first. The browser opens if there is none.",
-                 "github-browser": "Shows a code to type on github.com.",
-                 "github-token": "For any account of yours. The page to create the token opens in the browser."}
+        ways = {}
+        notes = {"github-browser": "Shows a code to type on github.com.",
+                 "github-token": "Your own account. The page to create its access token opens in the browser."}
         if cloud.CLIENT_ID:
             ways["github-browser"] = "GitHub, with a code in the browser"
-        ways["github-token"] = "GitHub, with another account"
+        ways["github-token"] = "GitHub, with an access token"
         if cloud.connected_repo():
             ways["github-off"] = "Disconnect GitHub"
             notes["github-off"] = f"Now connected: {cloud.connected_repo()}"
@@ -1654,35 +1654,23 @@ class AutomationFormModal(_Page):
                 return
             if how == "github-token":
                 webbrowser.open(cloud.NEW_TOKEN_URL)
-            if how == "github-git":
-                self._in_background("Waiting for the GitHub login…",
-                                    lambda: cloud.connect(cloud.git_login_token(interactive=True), "git"), self._connected)
-            elif how == "github-token":
                 self._ask(_TokenScreen("GitHub access token"), lambda token: token and self._in_background(
-                    "Connecting…", lambda: cloud.connect(token, "token"), self._connected))
+                    "Connecting…", lambda: cloud.connect(token), self._connected))
             else:
                 self._in_background("Asking GitHub for a code…", cloud.start_browser_login, self._show_code)
 
-        def _question(name: str) -> None:
-            whose = f"the GitHub account {name}" if name else "your own GitHub account"
-            self._ask(_QuestionModal(
-                "Connect GitHub",
-                f"CMDAI CODE will use {whose}. It creates one private repository there, cmdai-code-cloud, "
-                "for all your automations.\n\n"
-                "GitHub has no narrower permission for this, so the login could also reach your other repositories. "
-                "CMDAI CODE does not use them, and the login is stored only on this computer.",
-                "Connect"), _agreed)
-
-        if how == "github-git":
-            self._in_background("Looking which account Git uses…", cloud.git_account, _question)
-        else:
-            _question("")
+        self._ask(_QuestionModal(
+            "Connect your GitHub account",
+            "CMDAI CODE will create one private repository on your account, cmdai-code-cloud, for all your automations.\n\n"
+            "GitHub has no narrower permission for this, so the login could also reach your other repositories. "
+            "CMDAI CODE does not use them, and the login is stored only on this computer.",
+            "Connect"), _agreed)
 
     def _show_code(self, data: Dict[str, Any]) -> None:
         webbrowser.open(str(data.get("verification_uri") or f"{cloud.GIT_URL}/login/device"))
         self._in_background(
             f"Enter the code {data.get('user_code')} at {data.get('verification_uri')}",
-            lambda: cloud.connect(cloud.wait_for_browser_login(data, lambda: not self.is_attached), "browser"),
+            lambda: cloud.connect(cloud.wait_for_browser_login(data, lambda: not self.is_attached)),
             self._connected)
 
     def _connected(self, repo: str) -> None:

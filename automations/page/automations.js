@@ -368,12 +368,16 @@ export function start(app) {
       if (v.access !== "read") rows.push(row("apply", "When it finishes", note("apply", v.apply), pick("apply", c.apply, v.apply, "When it finishes")));
       if (c.explorer) rows.push(row("notify", "Tell me when it is done", HELP.notify, `<input type="checkbox" class="toggle-check" data-set="notify"${v.notify ? " checked" : ""} aria-label="Tell me when it is done" />`));
       fill("how", rows);
-      form.querySelector("[data-folder]").addEventListener("change", async (e) => {
+      form.querySelector("[data-folder]").addEventListener("change", (e) => {
         complain();
         const picked = e.target.value;
-        const folder = picked === "?" ? await chooseFolder(e.target.nextElementSibling, v.workdir) : picked;
-        if (folder) v.workdir = folder;
-        if (mine === shown) drawHow();
+        const take = (folder) => {
+          v.workdir = folder;
+          if (mine === shown) drawHow();
+        };
+        if (picked !== "?") return take(picked);
+        drawHow(); // shows the folder that is still set
+        app.pickFolder(v.workdir, take);
       });
     };
 
@@ -623,54 +627,20 @@ export function start(app) {
     });
   }
 
-  /** The Windows folder window when the browser runs on this computer, else a list. */
-  async function chooseFolder(button, current) {
-    if (choices.explorer && ["127.0.0.1", "localhost"].includes(location.hostname)) {
-      const answer = await busy(button, "", () => {
-        toast("Choose the folder in the window that opens.");
-        return ask("folder", { start: current });
-      });
-      if (!answer) return "";
-      if (answer.folder !== null) return answer.folder;
-    }
-    let path = "";
-    const picked = await dialog("Project folder", `<div class="pj-path au-path"></div><div class="np-dirs"></div>`, [{ key: "", label: "Cancel" }, { key: "yes", label: "Use this folder", look: "primary" }], async (overlay) => {
-      const list = overlay.querySelector(".np-dirs");
-      const open = async (target) => {
-        const r = await fetch(`/api/fs/dirs?path=${encodeURIComponent(target)}`).catch(() => null);
-        const d = await r?.json().catch(() => null);
-        if (!r?.ok) return target ? open("") : (list.innerHTML = `<div class="mx-empty">Couldn't open this folder.</div>`);
-        path = d.path === "/" && d.dirs.some((x) => /^[A-Z]:\/$/.test(x.path)) ? "" : d.path;
-        overlay.querySelector(".au-path").textContent = path || "Choose a drive";
-        overlay.querySelector("[data-key=yes]").disabled = !path;
-        const rows = [...(d.parent ? [{ name: d.parent === "/" ? "All drives" : "Up one folder", path: d.parent }] : []), ...d.dirs];
-        list.replaceChildren(...rows.map((x) => {
-          const b = Object.assign(document.createElement("button"), { type: "button", className: "np-dir" });
-          b.append(Object.assign(document.createElement("span"), { textContent: x.name }));
-          b.addEventListener("click", () => open(x.path));
-          return b;
-        }));
-        list.scrollTop = 0;
-      };
-      await open(current);
-    });
-    return picked === "yes" ? path : "";
-  }
-
   /* -------------------------------------------------------------- GitHub */
 
   /** Connect if needed, show every file that would leave the computer, and send only after a yes. */
   async function moveToGithub(id) {
     const stays = () => toast("It stays on this computer. You can change that in Edit.");
     try {
-      if (!choices.github && !(await connectGithub())) return stays();
+      if (!choices.github && !(await connectGithub(choices.new_token))) return stays();
       toast("Checking the files...");
       const plan = await ask("preview", { id });
       const list = (files) => `<div class="au-files">${files.map((f) => `<div>${esc(f)}</div>`).join("")}</div>`;
       const yes = await dialog("Send this project to GitHub?", `
         <p>${plural(plan.count, "file")}, ${(plan.bytes / 1048576).toFixed(1)} MB, go to ${esc(plan.repo)}, visible only to you. Your ${esc(plan.provider)} API key is stored there as an encrypted secret, and the agent can use it. A separate key only for this is safest.</p>
-        <details><summary>Files that are sent</summary>${list(plan.files)}${plan.count > plan.files.length ? `<p>and ${plan.count - plan.files.length} more</p>` : ""}</details>
-        ${plan.skipped.length ? `<details><summary>Stays here: keys, passwords or very large files</summary>${list(plan.skipped)}</details>` : ""}`,
+        <details><summary>Files that are sent <span>${plan.count}</span></summary>${list(plan.files)}${plan.count > plan.files.length ? `<p>and ${plan.count - plan.files.length} more</p>` : ""}</details>
+        ${plan.skipped.length ? `<details><summary>Files that stay here <span>keys, passwords, very large files</span></summary>${list(plan.skipped)}</details>` : ""}`,
         [{ key: "", label: "Cancel" }, { key: "send", label: "Send", look: "primary" }]);
       if (yes !== "send") return stays();
       toast("Sending files to GitHub...");
@@ -682,23 +652,30 @@ export function start(app) {
     }
   }
 
-  /** The user sees which account it will be, or gives a token of another one. */
-  async function connectGithub() {
-    const { account, new_token: newToken } = await ask("account");
+  /** Everyone gives the login of their own account. Nothing on the computer is used on its own. */
+  async function connectGithub(newToken) {
     let token = "";
-    const field = `<label class="np-field"><span>Access token</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" placeholder="ghp_..." /></label>
-      <p><a href="${esc(newToken)}" target="_blank" rel="noopener">Create a token on GitHub</a>, copy it and paste it here.</p>`;
     const how = await dialog("Connect your GitHub account", `
-      <p>${account ? `Git on this computer uses the account <b>${esc(account)}</b>.` : "Git on this computer is not signed in to GitHub. You can sign in in the browser, or use a token."}</p>
-      <details><summary>${account ? "Use another account" : "Use a token"}</summary>${field}</details>
-      <p>CMDAI CODE will create one private repository on it, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p>`,
-      [{ key: "", label: "Cancel" }, { key: "yes", label: account ? `Connect ${account}` : "Sign in", look: "primary" }],
-      (overlay) => overlay.querySelector("input").addEventListener("input", (e) => {
-        token = e.target.value.trim();
-        overlay.querySelector("[data-key=yes]").textContent = token ? "Connect with the token" : account ? `Connect ${account}` : "Sign in";
-      }));
+      <ol class="au-steps">
+        <li><a href="${esc(newToken)}" target="_blank" rel="noopener">Open GitHub</a> and sign in to your account.</li>
+        <li>Press <b>Generate token</b> at the bottom of that page and copy the token.</li>
+        <li>Paste it here.</li>
+      </ol>
+      <label class="np-field"><span>Access token</span><input type="password" class="glass-input" autocomplete="off" spellcheck="false" placeholder="ghp_..." /></label>
+      <details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the token could also reach your other repositories. CMDAI CODE does not use them, and the token is stored only on this computer.</p></details>`,
+      [{ key: "", label: "Cancel" }, { key: "yes", label: "Connect", look: "primary" }],
+      (overlay, close) => {
+        const go = overlay.querySelector("[data-key=yes]");
+        const input = overlay.querySelector("input");
+        go.disabled = true;
+        input.addEventListener("input", () => {
+          token = input.value.trim();
+          go.disabled = !token;
+        });
+        input.addEventListener("keydown", (e) => e.key === "Enter" && token && close("yes"));
+      });
     if (how !== "yes") return false;
-    toast(token || account ? "Connecting..." : "Waiting for the GitHub login. A browser window opens on the computer.");
+    toast("Connecting...");
     const { repo } = await ask("connect", { token });
     if (choices) choices.github = repo;
     toast(`Connected. Automations will use ${repo}.`, "ok");
@@ -756,19 +733,7 @@ export function start(app) {
   async function openChat(runId, button) {
     const run = await busy(button, "", () => ask("chat", { id: runId }));
     if (!run) return;
-    const body = app.openRunPanel(run.role, app.formatElapsed(Math.round(run.elapsed)));
-    body.innerHTML = `<div class="au-chat"></div><div class="au-task"><b>Task</b><p>${esc(run.goal)}</p></div>`;
-    const card = app.createAssistantTurnCard("", "", false, false, body.querySelector(".au-chat"));
-    card.el.querySelector(".turn-head").remove();
-    run.events.forEach((ev, i) => {
-      if (ev.type === "text") return card.appendToken(`${ev.content}\n\n`);
-      const step = { id: `run_${i}`, name: ev.tool, args: ev.target, historical: true };
-      const text = String(ev.result?.content || ev.result?.output || ev.result?.error || "");
-      card.startTool(step);
-      card.finishTool({ ...step, ok: ev.ok, preview: text, result: ev.result || {} });
-    });
-    card.setDone();
-    body.scrollTop = 0;
+    app.openRunPanel(runId, run.role, app.formatElapsed(Math.round(run.elapsed)), run.goal, run.events);
   }
 
   /* ------------------------------------------------------------ settings */
@@ -804,7 +769,7 @@ export function start(app) {
       check.checked = done ? done.on : !check.checked;
     });
     on("connect", async (b) => {
-      await busy(b, "", connectGithub);
+      await busy(b, "", () => connectGithub(data.new_token));
       again();
     }, box);
     on("disconnect", async (b) => {

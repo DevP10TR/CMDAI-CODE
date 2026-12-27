@@ -35,26 +35,23 @@ button.au-row:focus-visible { outline: 2px solid var(--accent-blue); outline-off
 
 .au-dialog-body { min-height: 0; overflow-y: auto; font-size: 13.5px; line-height: 1.55; color: var(--text-secondary); }
 .au-dialog-body > * + * { margin-top: 12px; }
-.au-dialog-body summary { cursor: pointer; color: var(--text-primary); }
-.au-dialog-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-.au-files { max-height: 200px; margin-top: 8px; padding: 8px 12px; overflow-y: auto; border-radius: var(--r-sm); background: var(--bg-subtle); font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
-.au-news { padding: 12px 14px; border: 1px solid var(--border-hairline); border-radius: var(--r-md); }
-.au-news summary span { margin-left: 10px; font-size: 12.5px; color: var(--text-muted); }
-.au-news .assistant-md { margin: 10px 0; font-size: 13.5px; }
-.au-news .ed-action-btn { margin-top: 10px; }
+.au-dialog-body summary { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: var(--r-md); color: var(--text-primary); font-weight: 500; list-style: none; cursor: pointer; }
+.au-dialog-body summary::-webkit-details-marker { display: none; }
+.au-dialog-body summary::after { content: ""; flex-shrink: 0; width: 7px; height: 7px; margin: 0 3px 0 auto; border: solid var(--text-muted); border-width: 0 1.8px 1.8px 0; transform: rotate(-45deg); }
+.au-dialog-body details[open] > summary::after { transform: rotate(45deg); }
+.au-dialog-body summary:hover { background: var(--bg-hover); }
+.au-dialog-body summary:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+.au-dialog-body summary span { font-weight: 400; font-size: 12.5px; color: var(--text-muted); }
+.au-dialog-body details { border: 1px solid var(--border-hairline); border-radius: var(--r-md); }
+.au-dialog-body details > :not(summary) { margin: 0 14px 12px; }
+.au-steps { padding-left: 20px; list-style: decimal; }
+.au-steps li + li { margin-top: 6px; }
+/* Its own layer: Edge otherwise forgets to draw the buttons after a list above them unfolds. */
+.au-dialog-foot { will-change: transform; flex-shrink: 0; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.au-files { max-height: 200px; padding-top: 10px; border-top: 1px solid var(--border-hairline); overflow-y: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 
 .au-sticky { position: sticky; top: 0; z-index: 2; padding: 10px 0; background: var(--bg-stage); }
 #automations-page .review-file:not(.open) .review-file-diff { display: none; }
-
-#run-pane-body { display: flex; flex-direction: column; overflow: hidden; }
-#view-run.active { animation: au-slide 180ms ease-out; }
-@keyframes au-slide { from { opacity: 0; transform: translateX(28px); } }
-@media (prefers-reduced-motion: reduce) { #view-run.active { animation: none; } }
-.au-chat { flex: 1; min-height: 0; overflow-y: auto; }
-.au-chat .msg-assistant-turn { max-width: none; }
-.au-task { flex-shrink: 0; margin-top: 16px; padding: 14px 18px; border: 1px solid var(--border-hairline); border-radius: var(--r-md); background: var(--bg-card); }
-.au-task b { font-size: 12.5px; color: var(--text-muted); }
-.au-task p { max-height: 110px; margin-top: 6px; overflow-y: auto; font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Buttons of this page are bigger than the small ones in the panels. */
 #automations-page .ed-action-btn, .au-dialog .ed-action-btn, .au-settings .ed-action-btn { height: 36px; padding: 0 16px; gap: 7px; font-size: 13.5px; white-space: nowrap; }

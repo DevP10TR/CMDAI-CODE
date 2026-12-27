@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import automations as au
+from .sealed import seal
 
 API_URL = "https://api.github.com"
 GIT_URL = "https://github.com"
@@ -80,27 +81,6 @@ def last_error() -> str:
 
 
 # ------------------------------------------------------------------- login
-
-
-def git_login_token(interactive: bool = False) -> str:
-    """The GitHub login Git already uses. Git may open the browser to ask."""
-    env = dict(os.environ)
-    if not interactive:
-        env.update(GCM_INTERACTIVE="never", GIT_TERMINAL_PROMPT="0")
-    else:
-        env["GIT_TERMINAL_PROMPT"] = "0"
-    try:
-        proc = subprocess.run(
-            ["git", "credential", "fill"], input=b"protocol=https\nhost=github.com\n\n", env=env,
-            capture_output=True, timeout=300 if interactive else 20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    for line in proc.stdout.decode("utf-8", "replace").splitlines():
-        if line.startswith("password="):
-            return line[9:].strip()
-    return ""
 
 
 def start_browser_login() -> Dict[str, Any]:
@@ -175,8 +155,6 @@ def _client() -> GitHub:
     state = load_state()
     if not state.get("repo"):
         raise CloudError("GitHub is not connected.")
-    if state.get("login_by") == "git":
-        return GitHub(git_login_token())
     try:
         import keyring
         return GitHub(keyring.get_password(*_KEYRING) or "")
@@ -186,22 +164,8 @@ def _client() -> GitHub:
         raise CloudError(f"The system password store is not available: {exc}") from exc
 
 
-def account(token: str) -> str:
-    """The name of the GitHub account a login belongs to."""
-    return str(GitHub(token).call("GET", "/user").json()["login"])
-
-
-def git_account() -> str:
-    """The account Git on this computer is signed in to, or nothing. Never asks the user."""
-    token = git_login_token()
-    try:
-        return account(token) if token else ""
-    except CloudError:
-        return ""
-
-
-def connect(token: str, login_by: str) -> str:
-    """Check the login, find or create the private repository, remember both."""
+def connect(token: str) -> str:
+    """Check the login of the user's own account, find or create the private repository, remember both."""
     github = GitHub(token)
     who = github.call("GET", "/user")
     scopes = who.headers.get("X-OAuth-Scopes")
@@ -228,16 +192,15 @@ def connect(token: str, login_by: str) -> str:
     if not repo:
         raise CloudError(f"Repositories named {_REPO_NAME} already exist and are used for something else.")
 
-    if login_by != "git":
-        try:
-            import keyring
-            keyring.set_password(*_KEYRING, token)
-        except Exception as exc:
-            raise CloudError(f"The login could not be stored safely: {exc}") from exc
+    try:
+        import keyring
+        keyring.set_password(*_KEYRING, token)
+    except Exception as exc:
+        raise CloudError(f"The login could not be stored safely: {exc}") from exc
     with au._lock(".cloud", wait=30.0, stale=2400.0):
         old = load_state()
         state = old if old.get("repo") == repo else {"sent": {}, "keys": {}}
-        state.update(repo=repo, login_by=login_by, error="")
+        state.update(repo=repo, error="")
         _save_state(state)
     return repo
 
@@ -598,14 +561,15 @@ def _put_key(github: GitHub, repo: str, state: Dict[str, Any], provider: str, ke
     mark = hashlib.pbkdf2_hmac("sha256", key.encode(), salt.encode(), 100_000).hex()
     if state.setdefault("keys", {}).get(name) == mark:
         return
-    try:
-        from nacl import encoding, public
-    except ImportError:
-        raise CloudError("The package pynacl is missing. Run: cmdai code --update") from None
     target = github.call("GET", f"/repos/{repo}/actions/secrets/public-key").json()
-    box = public.SealedBox(public.PublicKey(target["key"].encode(), encoding.Base64Encoder()))
+    public_key = base64.b64decode(target["key"])
+    try:
+        from nacl.public import PublicKey, SealedBox
+        box = SealedBox(PublicKey(public_key)).encrypt(key.encode())
+    except ImportError:
+        box = seal(public_key, key.encode())
     github.call("PUT", f"/repos/{repo}/actions/secrets/{name}", json={
-        "encrypted_value": base64.b64encode(box.encrypt(key.encode())).decode(), "key_id": target["key_id"]})
+        "encrypted_value": base64.b64encode(box).decode(), "key_id": target["key_id"]})
     state["keys"][name] = mark
 
 

@@ -15,7 +15,6 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
 from xml.sax.saxutils import escape
 
 from . import automations as au
@@ -186,35 +185,3 @@ def forget_messages() -> None:
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _SENDER_KEY)
     except OSError:
         pass
-
-
-# ------------------------------------------------------------------ folder
-
-_ASK = """
-import ctypes, sys
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
-except (AttributeError, OSError):
-    pass
-import tkinter
-from tkinter import filedialog
-window = tkinter.Tk()
-window.withdraw()
-window.attributes("-topmost", True)
-path = filedialog.askdirectory(parent=window, initialdir=sys.argv[1], title="Project folder", mustexist=True)
-sys.stdout.buffer.write(str(path).encode("utf-8"))
-"""
-
-
-def ask_folder(start: str) -> Optional[str]:
-    """Let the user pick a folder in the window of the Windows Explorer.
-
-    Empty when they cancelled, None when the window cannot be shown.
-    """
-    try:
-        done = subprocess.run([sys.executable, "-I", "-c", _ASK, start], capture_output=True,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except OSError:
-        return None
-    path = done.stdout.decode("utf-8", "replace").strip()
-    return None if done.returncode else os.path.abspath(path) if path else ""
