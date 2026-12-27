@@ -27,6 +27,7 @@ COMMANDS_DOC: Dict[str, str] = {
     "/bg": "Background tasks & running subagents manager (Ctrl+B)",
     "/todo": "Project tasks & TODO checklist manager",
     "/loop": "Run a recurring or delayed prompt with input lock (/loop 5m <prompt> | list | stop — Esc ×2 to stop)",
+    "/automations": "Scheduled agent runs: create, settings, results and their chat",
     "/diff": "Review working changes in a modal (read-only, opens commit)",
     "/tools": "Inspect built-in agent tools and toggle them on or off",
     "/checkpoints": "Browse workspace checkpoints, inspect diffs, or restore state",
@@ -252,7 +253,7 @@ def visible_help_categories() -> List[Tuple[str, List[str]]]:
 
 HELP_CATEGORIES: List[Tuple[str, List[str]]] = [
     ("Chat & Sessions", ["/new", "/side", "/help", "/sessions", "/summarize", "/stats", "/usage", "/live", "/share", "/tunnel"]),
-    ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/bg", "/mode", "/tools", "/browser"]),
+    ("Code Agent & Git", ["/editor", "/git", "/diff", "/commit", "/verify", "/checkpoints", "/branch", "/worktree", "/todo", "/loop", "/automations", "/bg", "/mode", "/tools", "/browser"]),
     ("Context & Files", ["/cd", "/add", "/drop", "/ctx", "/map", "/memory", "/rules", "/system"]),
     ("Model & Reasoning", ["/models", "/hf", "/voice", "/modelinfo", "/params", "/thinking"]),
     ("Configuration & Engine", ["/settings", "/sleep", "/loader", "/update", "/changelog", "/mcp", "/oauth", "/custom", "/plugins", "/exit"]),

@@ -12,7 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from ...core.oauth import OAUTH_PROVIDER_SPECS, get_oauth_manager
+from ...core.oauth import OAUTH_PROVIDER_SPECS, get_oauth_manager, oauth_providers
 
 
 class _OAuthSearchInput(Input):
@@ -97,7 +97,7 @@ class OAuthModal(ModalScreen[Optional[str]]):
                 ol.add_option(Option(f"  {acc.label}  [dim]{acc.id}[/]  {badge}", id=f"acc:{acc.id}"))
 
         ol.add_option(Option("[bold #8b949e]Connect New Provider[/]", id="__hdr_new__", disabled=True))
-        for prov_id, spec in OAUTH_PROVIDER_SPECS.items():
+        for prov_id, spec in oauth_providers().items():
             name = str(spec.get("name", prov_id))
             if q and q not in name.lower() and q not in prov_id.lower():
                 continue

@@ -446,7 +446,7 @@ def test_mode_permission_presets(tmp_path):
 
     assert mgr.get_mode_permission_preset("auto") == "partial"
     assert mgr.get_mode_permission_preset("code") == "partial"
-    assert mgr.get_mode_permission_preset("plan") == "partial"
+    assert mgr.get_mode_permission_preset("plan") == "read only"
 
     mgr.set_mode_permission_preset("auto", "bypass")
     assert mgr.get_mode_permission_preset("auto") == "bypass"

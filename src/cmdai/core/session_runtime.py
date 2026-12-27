@@ -8,6 +8,7 @@ independent of the Textual UI.
 import os
 import sys
 import time
+import itertools
 import json
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -92,7 +93,7 @@ class SessionRuntime:
         max_steps: int = 15,
         images: Optional[List[str]] = None,
     ) -> str:
-        """Run a full autonomous agent turn for the given prompt."""
+        """Run a full autonomous agent turn for the given prompt. ``max_steps=0`` means no limit."""
         self.abort_requested = False
         if self.agent_runner is not None:
             self.agent_runner.on_shot_captured = on_shot_captured
@@ -138,7 +139,7 @@ class SessionRuntime:
                 self._session_start_hook_ctx = ""
         stop_nudged = False
 
-        for step in range(max_steps):
+        for step in range(max_steps) if max_steps else itertools.count():
             if self.abort_requested:
                 break
 

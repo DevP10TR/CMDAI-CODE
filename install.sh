@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # CMDAI CODE installer for Linux and macOS
-# Usage: curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash
+# Usage: download it, read it, then run: bash install.sh
 set -euo pipefail
 
 REPO_URL="${CMDAI_REPO_URL:-https://github.com/DevP10TR/CMDAI-CODE.git}"
 INSTALL_DIR="${CMDAI_INSTALL_DIR:-$HOME/.cmdai-code}"
 VENV_DIR="$INSTALL_DIR/venv"
+# The program itself: this folder when run from a checkout, else a clone.
+if [ -f "./pyproject.toml" ] && grep -q "cmdai" "./pyproject.toml" 2>/dev/null; then
+  APP_DIR="$PWD"
+else
+  APP_DIR="$INSTALL_DIR/app"
+fi
 BIN_DIR="${CMDAI_BIN_DIR:-$HOME/.local/bin}"
 
 # Which part to install: cli (terminal app), web (Rust web UI) or all.
@@ -35,7 +41,7 @@ BRANCH_CLI="$CHANNEL"
 BRANCH_WEB="web"
 
 web_built() {
-  [ -f "$INSTALL_DIR/web/target/release/cmdai-web" ]
+  [ -f "$APP_DIR/web/target/release/cmdai-web" ]
 }
 
 install_web_component() {
@@ -51,11 +57,11 @@ install_web_component() {
   echo "==> Building Web UI ($BRANCH_WEB)..."
   # The web branch holds only the web code: pull it into web/, leaving the
   # rest of the working tree (the CLI) untouched.
-  if [ -d "$INSTALL_DIR/.git" ]; then
-    git -C "$INSTALL_DIR" fetch origin "$BRANCH_WEB" --quiet || true
-    git -C "$INSTALL_DIR" checkout "origin/$BRANCH_WEB" -- web || true
+  if [ ! -f "$APP_DIR/web/Cargo.toml" ] && [ -d "$APP_DIR/.git" ]; then
+    git -C "$APP_DIR" fetch origin "$BRANCH_WEB:refs/remotes/origin/$BRANCH_WEB" --quiet || return 1
+    git -C "$APP_DIR" restore --source "origin/$BRANCH_WEB" --worktree -- web || return 1
   fi
-  cargo build --release --manifest-path "$INSTALL_DIR/web/Cargo.toml"
+  cargo build --release --locked --manifest-path "$APP_DIR/web/Cargo.toml"
 }
 
 OS="$(uname -s)"
@@ -92,17 +98,23 @@ if [ ! -d "$VENV_DIR" ]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 
-"$VENV_DIR/bin/python" -m pip install --upgrade pip >/dev/null
-
 # 3. CLI component (skipped when only the web UI was requested)
 if [ "$COMPONENT" = "cli" ] || [ "$COMPONENT" = "all" ]; then
-  if [ -f "./pyproject.toml" ] && grep -q "cmdai" "./pyproject.toml" 2>/dev/null; then
+  if [ "$APP_DIR" = "$PWD" ]; then
     echo "==> Installing CLI from local directory..."
-    "$VENV_DIR/bin/pip" install -e .
+  elif [ -d "$APP_DIR/.git" ]; then
+    echo "==> Already downloaded to $APP_DIR (update it with: cmdai code --update)"
   else
-    echo "==> Installing CLI from $REPO_URL ($BRANCH_CLI)..."
-    "$VENV_DIR/bin/pip" install "git+${REPO_URL}@${BRANCH_CLI}"
+    command -v git >/dev/null 2>&1 || { echo "Error: git is required." >&2; exit 1; }
+    echo "==> Downloading CLI from $REPO_URL ($BRANCH_CLI)..."
+    git clone --quiet --branch "$BRANCH_CLI" "$REPO_URL" "$APP_DIR"
   fi
+  # Exact versions, each file checked against its SHA-256.
+  "$VENV_DIR/bin/python" -m pip install --quiet --require-hashes -r "$APP_DIR/requirements.lock"
+  "$VENV_DIR/bin/python" -m pip install --quiet --no-deps -e "$APP_DIR"
+  # Voice dictation is optional: some systems have no build of it.
+  "$VENV_DIR/bin/python" -m pip install --quiet --require-hashes -r "$APP_DIR/requirements-voice.lock" 2>/dev/null \
+    || echo "==> Voice dictation is not available on this system. Everything else works."
 else
   echo "==> CLI not requested - skipping."
 fi

@@ -443,9 +443,11 @@ class SettingsModal(ModalScreen[bool]):
     }
     """
 
-    def __init__(self, initial_tab: str = "appearance", **kwargs):
+    def __init__(self, initial_tab: str = "appearance", initial_item: str = "", **kwargs):
         super().__init__(**kwargs)
         self._steps_preview: Optional[Static] = None
+        self._initial_item = initial_item
+        self._part_busy = False
         self.settings = get_settings()
         valid_tabs = {tid for tid, _ in self.TABS}
         self.active_tab: str = initial_tab if initial_tab in valid_tabs else "appearance"
@@ -488,6 +490,9 @@ class SettingsModal(ModalScreen[bool]):
         self._rebuild_list()
         self._apply_modal_theme()
         self.call_after_refresh(self._focus_list)
+        ids = [item["id"] for item in self._visible_items]
+        if self._initial_item in ids:
+            self.call_after_refresh(self.move_cursor, ids.index(self._initial_item))
 
     def on_resize(self, _event: events.Resize) -> None:
         self._rebuild_list()
@@ -1147,7 +1152,7 @@ class SettingsModal(ModalScreen[bool]):
                 "label": "API Keyring (Win Creds)",
                 "desc": "Store API keys in OS Credential Manager instead of config.json.",
                 "kind": "bool",
-                "get": lambda: _bool(bool(self.settings.config.get("settings", {}).get("use_system_keyring", False))),
+                "get": lambda: _bool(bool(self.settings.config.get("settings", {}).get("use_system_keyring", True))),
                 "act": self._act_toggle_keyring,
             },
             {
@@ -1204,8 +1209,8 @@ class SettingsModal(ModalScreen[bool]):
                 "id": "sys_update_auto",
                 "tab": "system",
                 "group": "Updates",
-                "label": "Automatic Updates",
-                "desc": "Updates are always checked when CMDAI CODE starts. With this on, a found update installs by itself - no confirmation, no notification.",
+                "label": "Update Reminder",
+                "desc": "When a new version is out: on = the list of changes opens at start, off = only a short note. Nothing installs until you confirm.",
                 "kind": "bool",
                 "get": lambda: _bool(bool((self.settings.config.get("updates") or {}).get("auto_update", False))),
                 "act": lambda _step: self._toggle_bool_path("updates", "auto_update", False),
@@ -1225,7 +1230,7 @@ class SettingsModal(ModalScreen[bool]):
                 "tab": "system",
                 "group": "Updates",
                 "label": "Install / Switch Channel Now",
-                "desc": "Pull latest changes or switch to the selected Update Channel.",
+                "desc": "Show the latest changes on the selected Update Channel and ask before installing.",
                 "kind": "action",
                 "get": lambda: "Run update",
                 "act": lambda _step: self._act_run_update_now(),
@@ -1270,6 +1275,56 @@ class SettingsModal(ModalScreen[bool]):
                 "get": lambda: "Install / Update",
                 "act": lambda step: self._act_web_install_or_update(step),
             },
+            {
+                "id": "sys_automations_status",
+                "tab": "system",
+                "group": "Automations",
+                "label": "Automations Status",
+                "desc": "Tasks the agent does for you on schedule. Open them with /automations.",
+                "kind": "readonly",
+                "get": lambda: self._automations_status_label(),
+                "act": lambda _step: None,
+            },
+            {
+                "id": "sys_automations_install",
+                "tab": "system",
+                "group": "Automations",
+                "label": "Install / Update Automations",
+                "desc": "Tasks on schedule. Adds a Windows Task Scheduler entry, so they start also with CMDAI CODE closed.",
+                "kind": "action",
+                "get": lambda: "Update" if self._automations_ready() else "Install",
+                "act": lambda _step: self._act_automations_install(),
+            },
+            {
+                "id": "sys_automations_background",
+                "tab": "system",
+                "group": "Automations",
+                "label": "Start When CMDAI CODE Is Closed",
+                "desc": "Windows looks once a minute whether one should start. The computer must be on and you signed in.",
+                "kind": "bool",
+                "get": lambda: self._automations_background_label(),
+                "act": lambda _step: self._act_automations_background(),
+            },
+            {
+                "id": "sys_automations_folder",
+                "tab": "system",
+                "group": "Automations",
+                "label": "Where Automations Are Saved",
+                "desc": "Your automations, their history and reports. Logins are kept in the password store of the system.",
+                "kind": "action",
+                "get": lambda: self._automations_folder(),
+                "act": lambda _step: self._act_automations_folder(),
+            },
+            {
+                "id": "sys_automations_remove",
+                "tab": "system",
+                "group": "Automations",
+                "label": "Remove Automations",
+                "desc": "Remove the automations and their background start. You choose whether to keep the ones you made.",
+                "kind": "action",
+                "get": lambda: "Remove" if self._automations_ready() else "not installed",
+                "act": lambda _step: self._act_automations_remove(),
+            },
         ])
         return items
 
@@ -1296,7 +1351,7 @@ class SettingsModal(ModalScreen[bool]):
 
     def _act_toggle_keyring(self, _step: int) -> None:
         sdict = self.settings.config.setdefault("settings", {})
-        want_on = not bool(sdict.get("use_system_keyring", False))
+        want_on = not bool(sdict.get("use_system_keyring", True))
         if want_on:
             try:
                 import keyring  # noqa: F401
@@ -1310,6 +1365,9 @@ class SettingsModal(ModalScreen[bool]):
                 )
                 return
         sdict["use_system_keyring"] = want_on
+        if want_on:
+            self.settings.config["api_keys_migrated"] = False
+            self.settings.migrate_api_keys()
         self.settings.save_config()
 
     def _act_install_launcher(self) -> None:
@@ -1338,39 +1396,150 @@ class SettingsModal(ModalScreen[bool]):
         except Exception:
             return base or "."
 
-    def _act_web_install_or_update(self, _step: int = 0) -> None:
-        """Install the web UI if missing, otherwise update it to its branch tip.
+    def _automations_ready(self) -> bool:
+        from ...core.automations_part import ready
+        return ready()
 
-        Never reinstalls a build that is already present.
-        """
+    def _automations_status_label(self) -> str:
+        from ...core import automations_part as part
+        try:
+            if not part.ready():
+                return "not installed"
+            return "installed"
+        except Exception:
+            return "unknown"
+
+    def _automations_background_label(self) -> str:
+        from ...core import automations_part as part
+        try:
+            if not part.ready():
+                return "not installed"
+            background = part.load("background")
+            return ("on" if background.enabled() else "off") if background.supported() else "only on Windows"
+        except Exception:
+            return "unknown"
+
+    def _act_automations_background(self) -> None:
+        from ...core import automations_part as part
+        if self._automations_background_label() not in ("on", "off"):
+            return
+        background = part.load("background")
+        try:
+            (background.disable if background.enabled(refresh=True) else background.enable)()
+        except Exception as exc:
+            self._status_notice = (str(exc), "#f85149")
+
+    def _act_automations_install(self) -> None:
+        """Same as the web UI: install when missing, otherwise offer the update."""
         import threading
 
-        from ...core.components import ensure_installed
-        from ...core.updater import update_component
+        if self._automations_ready():
+            self._act_web_install_or_update(name="automations", label="Automations")
+            return
+        self._status_notice = ("Automations: installing...", "#8b949e")
+        if self._part_busy:
+            return
+        self._part_busy = True
 
-        root = self._web_ui_root()
-        ch = "stable"  # the web component is always the `web` branch
-        self._status_notice = ("Web UI: installing / updating...", "#8b949e")
-
-        def _work() -> None:
-            try:
-                done, detail = ensure_installed("web_ui", root)
-                if done and detail == "already installed":
-                    done, detail = update_component("web_ui", root, channel=ch)
-                msg = ("Web UI is up to date." if done
-                       else f"Web UI failed: {detail or 'unknown error'}")
-                color = "#3fb950" if done else "#f85149"
-            except Exception as exc:
-                msg = f"Web UI failed: {exc}"
-                color = "#f85149"
-            self._status_notice = (msg, color)
+        def _show(text: str, color: str) -> None:
+            self._status_notice = (text, color)
             try:
                 self._refresh_visible_rows()
                 self._update_footer()
             except Exception:
                 pass
 
+        def _work() -> None:
+            from ...core.automations_part import install
+            try:
+                done, text = install()
+            except Exception as exc:
+                done, text = False, str(exc)
+            self._part_busy = False
+            try:
+                self.app.call_from_thread(
+                    _show, text if done else f"Automations failed: {text}", "#3fb950" if done else "#f85149")
+            except RuntimeError:
+                pass  # The app closed meanwhile.
+
         threading.Thread(target=_work, daemon=True).start()
+
+    def _automations_folder(self) -> str:
+        from ...core.automations_part import load
+        return str(load("automations").root_dir()) if self._automations_ready() else "not installed"
+
+    def _act_automations_folder(self) -> None:
+        if self._automations_ready() and os.name == "nt":
+            folder = self._automations_folder()
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+
+    def _act_automations_remove(self) -> None:
+        if not self._automations_ready():
+            return
+        from .automations_part import AutomationsRemoveModal
+
+        def _closed(_done) -> None:
+            self._refresh_visible_rows()
+            self._update_footer()
+
+        self.app.push_screen(AutomationsRemoveModal(), _closed)
+
+    def _act_web_install_or_update(self, _step: int = 0, name: str = "web_ui", label: str = "Web UI") -> None:
+        """Install the web UI if missing, otherwise update it to its branch tip.
+
+        Never reinstalls a build that is already present.
+        """
+        import threading
+
+        from ...core.components import ensure_installed, get_component
+        from ...core.updater import check_update, update_component
+        from .update import UpdateOfferModal
+
+        root = self._web_ui_root()
+        ch = "stable"  # the web component is always the `web` branch
+        self._status_notice = (f"{label}: installing / updating...", "#8b949e")
+
+        def _check() -> None:
+            # Asking for a missing web UI is consent; replacing one needs a yes.
+            if not get_component(name).is_installed(root):
+                _work("")
+                return
+            offer = check_update(root, components=[name])
+            if offer.items:
+                self._status_notice = (f"{label}: waiting for your answer.", "#8b949e")
+                self.app.call_from_thread(
+                    self.app.push_screen, UpdateOfferModal(offer), lambda yes: _answer(offer, yes))
+                return
+            _report(offer.error or f"{label}: up to date.", not offer.error)
+
+        def _answer(offer, yes) -> None:
+            if yes:
+                threading.Thread(target=_work, args=(offer.approved[name],), daemon=True).start()
+            else:
+                _report(f"{label}: not changed.", True)
+
+        def _report(msg: str, fine: bool) -> None:
+            self._status_notice = (msg, "#3fb950" if fine else "#f85149")
+            try:
+                self._refresh_visible_rows()
+                self._update_footer()
+            except Exception:
+                pass
+
+        def _work(rev: str) -> None:
+            try:
+                if rev:
+                    done, detail = update_component(name, root, channel=ch, rev=rev)
+                else:
+                    done, detail = ensure_installed(name, root)
+                msg = (f"{label}: up to date." if done
+                       else f"{label} failed: {detail or 'unknown error'}")
+            except Exception as exc:
+                done, msg = False, f"{label} failed: {exc}"
+            _report(msg, done)
+
+        threading.Thread(target=_check, daemon=True).start()
 
     def _act_check_updates_now(self) -> None:
         fn = getattr(self.app, "_check_for_updates", None)

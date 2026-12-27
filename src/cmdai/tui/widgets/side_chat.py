@@ -15,7 +15,8 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static, TextArea
 
-from .cards import AssistantTurnCard, ToolBlock, UserMessageCard
+from .cards import AssistantTurnCard, ToolBlock
+from .user_card import UserMessageCard
 from .input_box import AutoExpandingInput
 
 _SIDE_BLOCKED_TOOLS = frozenset({

@@ -131,7 +131,25 @@ def _ensure_windows_user_path_contains(path_entry: str) -> bool:
         winreg.CloseKey(env_key)
 
 
+def _on_user_path(folder: str) -> bool:
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            current = str(winreg.QueryValueEx(key, "Path")[0])
+    except OSError:
+        return False
+    wanted = os.path.normcase(os.path.abspath(folder))
+    return any(os.path.normcase(os.path.abspath(os.path.expandvars(p.strip()))) == wanted
+               for p in current.split(";") if p.strip())
+
+
 def install_global_launcher(silent: bool = False) -> bool:
+    """Put the `cmdai` command on the user's PATH.
+
+    `silent` is the call made on every start. It only refreshes a launcher the
+    user already agreed to; it never changes PATH.
+    """
     if os.name != "nt":
         if not silent:
             print("Launcher install is currently available on Windows only.")
@@ -141,6 +159,8 @@ def install_global_launcher(silent: bool = False) -> bool:
         here = os.path.dirname(os.path.abspath(__file__))
         project_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
         launcher_dir = os.path.join(os.path.expanduser("~"), LAUNCHER_DIR_NAME)
+        if silent and not _on_user_path(launcher_dir):
+            return False
         os.makedirs(launcher_dir, exist_ok=True)
 
         scripts = build_launcher_scripts(project_root)

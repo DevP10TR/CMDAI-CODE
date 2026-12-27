@@ -255,7 +255,7 @@ def get_settings_payload() -> Dict[str, Any]:
         "loader": str(cfg.get("active_loader") or "cpu").upper(),
         "flash_attn": bool(cfg.get("flash_attn", True)),
         "kv_cache_type": str(cfg.get("kv_cache_type") or "auto"),
-        "use_system_keyring": bool((cfg.get("settings") or {}).get("use_system_keyring", False)),
+        "use_system_keyring": bool((cfg.get("settings") or {}).get("use_system_keyring", True)),
         "voice_provider": str(voice.get("provider") or "local"),
         "voice_model": str(voice.get("model") or "large-v3-turbo"),
         "voice_language": str(voice.get("language") or "auto"),
@@ -281,6 +281,9 @@ def update_settings_payload(updates: Dict[str, Any]) -> Dict[str, Any]:
         if want_on and importlib.util.find_spec("keyring") is None:
             return {**get_settings_payload(), "error": "Package 'keyring' is not installed (pip install keyring)."}
         cfg.setdefault("settings", {})["use_system_keyring"] = want_on
+        if want_on:
+            cfg["api_keys_migrated"] = False
+            s.migrate_api_keys()
     if "voice_provider" in updates:
         voice["provider"] = str(updates["voice_provider"])
     if "voice_model" in updates:
@@ -295,10 +298,7 @@ def update_settings_payload(updates: Dict[str, Any]) -> Dict[str, Any]:
         pid = str(updates["set_api_key"].get("provider_id") or "").strip()
         key = str(updates["set_api_key"].get("api_key") or "").strip()
         if pid:
-            try:
-                s.set_api_key(pid, key)
-            except Exception:
-                cfg.setdefault("api_keys", {})[pid] = key
+            s.set_api_key(pid, key)
 
     s.save_config()
     return get_settings_payload()

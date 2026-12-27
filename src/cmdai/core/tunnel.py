@@ -5,18 +5,25 @@ Powers both:
 - `/share`  (Read-only session sharing served in an ephemeral terminal window)
 """
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from typing import Callable, List, Optional, Tuple
 
+# One exact release. To move to a newer one, change the version together with
+# the SHA-256 that its GitHub release page lists for cloudflared-windows-amd64.exe.
+CLOUDFLARED_VERSION = "2026.12.2"
+CLOUDFLARED_WIN_SHA256 = "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
 CLOUDFLARED_WIN_URL = (
-    "https://github.com/cloudflare/cloudflared/releases/latest/download/"
-    "cloudflared-windows-amd64.exe"
+    "https://github.com/cloudflare/cloudflared/releases/download/"
+    f"{CLOUDFLARED_VERSION}/cloudflared-windows-amd64.exe"
 )
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
@@ -70,9 +77,66 @@ def get_rust_web_binary(channel: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def _answers_without_token(port: int, timeout: float = 5.0) -> Optional[bool]:
+    """Whether the web host on `port` serves strangers; None when it never answered."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/web/mode", timeout=1.0):
+                return True
+        except urllib.error.HTTPError:
+            return False
+        except Exception:
+            time.sleep(0.1)
+    return None
+
+
+def start_web_host(rust_bin: str, port: int, backend_port: int, token: str,
+                   pin: str = "", local: bool = False) -> subprocess.Popen:
+    """Start the Rust web host so that it only answers requests with `token`."""
+    base = [rust_bin, "--host", "127.0.0.1", "--port", str(port),
+            "--backend", f"127.0.0.1:{backend_port}"]
+    if local:
+        base.append("--local")
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    env = {**os.environ, "CMDAI_WEB_TOKEN": token, "CMDAI_WEB_PIN": pin}
+    proc = subprocess.Popen(base, env=env, **quiet)
+    if not _answers_without_token(port):
+        return proc
+    # A host built before it read the token from the environment is now open.
+    # It understands the same token as an argument, so restart it that way.
+    proc.terminate()
+    proc.wait(timeout=5)
+    return subprocess.Popen(base + ["--token", token] + (["--pin", pin] if pin else []), **quiet)
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+# Size and time of the file already checked, so its 50 MB are read once.
+_checked: dict = {}
+
+
+def _is_pinned_cloudflared(path: str) -> bool:
+    try:
+        info = os.stat(path)
+        key = (path, info.st_size, info.st_mtime_ns)
+        if key not in _checked:
+            _checked[key] = _sha256(path) == CLOUDFLARED_WIN_SHA256
+        return _checked[key]
+    except OSError:
+        return False
+
+
 def find_cloudflared() -> Optional[str]:
+    """Our own copy when it is the exact release we ship, else one from PATH."""
     local_bin = get_local_cloudflared_path()
-    if os.path.isfile(local_bin):
+    if os.path.isfile(local_bin) and (sys.platform != "win32" or _is_pinned_cloudflared(local_bin)):
         return local_bin
     on_path = shutil.which("cloudflared")
     if on_path:
@@ -119,8 +183,12 @@ def install_cloudflared(
                         else:
                             on_status(f"Downloading cloudflared.exe... {mb:.1f} MB")
 
-        if os.path.exists(target):
-            os.remove(target)
+        if _sha256(tmp_path) != CLOUDFLARED_WIN_SHA256:
+            os.remove(tmp_path)
+            return False, (
+                f"The downloaded file is not the expected cloudflared {CLOUDFLARED_VERSION} "
+                "(checksum mismatch). It was deleted and nothing was installed."
+            )
         os.replace(tmp_path, target)
         if on_status:
             on_status("cloudflared installed successfully.")

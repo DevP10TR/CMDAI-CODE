@@ -178,7 +178,8 @@ def _arg_value(argv: List[str], name: str) -> str:
 def handle_update(argv: Optional[List[str]] = None) -> int:
     """Updates CMDAI CODE from GitHub, optionally one component at a time.
 
-    `--component cli|web|all` picks what to update, `--channel main|demo`
+    Shows the changes and asks first; `--yes` skips the question.
+    `--component cli|web|automations|all` picks what to update, `--channel main|demo`
     picks the channel for that component. Without flags the checkout is
     updated, and the web UI too if it is installed.
     """
@@ -200,7 +201,7 @@ def handle_update(argv: Optional[List[str]] = None) -> int:
                 break
             key = comps.resolve_component_name(part)
             if key is None:
-                print(f"[!] Unknown component: {part} (expected cli, web or all)")
+                print(f"[!] Unknown component: {part} (expected cli, web, automations or all)")
                 return 1
             if key not in picked:
                 picked.append(key)
@@ -217,7 +218,8 @@ def handle_update(argv: Optional[List[str]] = None) -> int:
                 except Exception:
                     pass
 
-    return run_cli_update(APP_ROOT, components=names, channels=channels)
+    return run_cli_update(APP_ROOT, components=names, channels=channels,
+                          assume_yes=any(a.lower() == "--yes" for a in args))
 
 
 def _fmt_exit_duration(seconds: float) -> str:
@@ -647,7 +649,7 @@ CLI_HELP = """
     -f, --file <path>                Attach file(s) to prompt (repeatable)
     --allowed-tools <t1,t2>          Allowlist of tools
     --disallowed-tools <t1,t2>       Blocklist of tools
-    --max-turns <n>                  Max agent turns (default: 12)
+    --max-turns <n>                  Max agent turns (default: no limit)
     --max-budget-usd <amount>        Stop if estimated cost exceeds USD
     --json-schema <json|path>        Validate final output against JSON Schema
     --title <text>                   Custom session title
@@ -746,9 +748,10 @@ def print_cli_help() -> None:
             ("cmdai code [workdir]", "Launch interactive TUI (default)"),
             ("cmdai code --tiny [dir]", "Launch inline lightweight terminal mode"),
             ("cmdai code --web [--port 8787]", "Launch Rust-hosted Web UI locally"),
+            ("cmdai code --automations install", "Install scheduled automations (also: update, remove)"),
             ("cmdai code --run <prompt>", "Run non-interactive headless agent"),
             ("cmdai code --serve", "Start headless HTTP/SSE API server"),
-            ("cmdai code --attach <url> [prompt]", "Connect to a running cmdai code server"),
+            ("cmdai code --attach <url> --token <token> [prompt]", "Connect to a running cmdai code server"),
             ("cmdai code --ci review", "Automated PR/branch diff code review"),
             ("cmdai code --doctor", "Run system, GPU, voice & API diagnostics"),
             ("cmdai code --map [dir]", "Interactive AST Mind Map & dependency graph"),
@@ -756,7 +759,7 @@ def print_cli_help() -> None:
             ("cmdai code --mcp <cmd>", "Manage MCP servers (list, add, remove)"),
             ("cmdai code --tunnel", "Open Remote Tunnel (QR + PIN)"),
             ("cmdai code --addlocal", "Configure a local .gguf model"),
-            ("cmdai code --update", "Update CMDAI CODE from GitHub"),
+            ("cmdai code --update [--yes]", "Show new changes and ask before installing"),
         ])
         _section("Headless & Automation Flags", [
             ("-p, --print <prompt>", "Run headless prompt without launching TUI"),
@@ -764,7 +767,7 @@ def print_cli_help() -> None:
             ("-f, --file <path>", "Attach file(s) to prompt (repeatable)"),
             ("--allowed-tools <a,b>", "Restrict agent to specific tools"),
             ("--disallowed-tools <a,b>", "Block specific tools"),
-            ("--max-turns <n>", "Maximum agent turns (default: 12)"),
+            ("--max-turns <n>", "Maximum agent turns (default: no limit)"),
             ("--max-budget-usd <usd>", "Abort turn if estimated cost exceeds USD"),
             ("--json-schema <json|path>", "Validate final response against JSON Schema"),
             ("--title <text>", "Custom title for saved session"),
@@ -800,7 +803,7 @@ _VALUE_FLAGS = {
     "--format", "--output-format", "-f", "--file",
     "--allowed-tools", "--disallowed-tools",
     "--max-turns", "--max-budget-usd", "--json-schema",
-    "--title", "--attach", "--port", "--host",
+    "--title", "--attach", "--port", "--host", "--token",
     "--base", "--pr",
 }
 
@@ -838,7 +841,7 @@ def _bare_words(argv: List[str]) -> List[str]:
 
 _COMMANDS = frozenset({
     "run", "serve", "attach", "ci", "doctor", "map", "editor", "mcp",
-    "tunnel", "addlocal", "update", "web", "tiny",
+    "tunnel", "addlocal", "update", "web", "tiny", "automations",
 })
 
 
@@ -977,18 +980,21 @@ def main():
     parser.add_argument("-f", "--file", dest="files", action="append", default=[], help="Attach file(s) to prompt")
     parser.add_argument("--allowed-tools", dest="allowed_tools", default="", help="Comma-separated allowed tools")
     parser.add_argument("--disallowed-tools", dest="disallowed_tools", default="", help="Comma-separated disallowed tools")
-    parser.add_argument("--max-turns", dest="max_turns", type=int, default=12, help="Max agent turns")
+    parser.add_argument("--max-turns", dest="max_turns", type=int, default=0, help="Max agent turns (0 = no limit)")
     parser.add_argument("--max-budget-usd", dest="max_budget_usd", type=float, default=0.0, help="Max estimated USD budget")
     parser.add_argument("--json-schema", dest="json_schema", default="", help="JSON schema string or path")
     parser.add_argument("--title", default="", help="Custom session title")
     parser.add_argument("--attach", default="", help="Attach to running cmdai code --serve URL")
     parser.add_argument("--port", type=int, default=4096, help="Port for cmdai code --serve")
     parser.add_argument("--host", default="127.0.0.1", help="Host for cmdai code --serve")
+    parser.add_argument("--token", default="", help="Access token for --serve and --attach (or CMDAI_SERVER_TOKEN)")
     parser.add_argument("--base", default="origin/main", help="Base git ref for cmdai code --ci review")
     parser.add_argument("--post", action="store_true", help="Post review comment to GitHub PR")
     parser.add_argument("--pr", default="", help="PR number for cmdai code --ci review")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
     args, unknown = parser.parse_known_args()
+    # Out of the environment, or every command the agent starts would inherit it.
+    args.token = args.token or os.environ.pop("CMDAI_SERVER_TOKEN", "")
 
     if args.install_launcher:
         install_global_launcher(silent=False)
@@ -1019,12 +1025,14 @@ def main():
         from .core.server import BackgroundHTTPServer
         workdir = os.path.abspath(normalize_separators(args.workdir))
         srv = BackgroundHTTPServer(host=args.host, port=args.port, app_ref=None, workdir=workdir)
-        srv.enable_local_web()
+        token = srv.enable_api(args.token)
         if not srv.start():
             print(f"[!] Failed to start server on {args.host}:{args.port}", file=sys.stderr)
             sys.exit(1)
         print(f"  ⌬  CMDAI CODE headless server listening on http://{srv.host}:{srv.port}")
         print(f"     Workspace: {workdir}")
+        print(f"     Token:     {token}")
+        print("     Clients need the token: pass --token to `cmdai code --attach`, or set CMDAI_SERVER_TOKEN.")
         print("     Press Ctrl+C to stop.")
         try:
             while srv.is_running:
@@ -1043,7 +1051,7 @@ def main():
         target_url = sub_rest[0]
         if not target_url.startswith(("http://", "https://")):
             target_url = f"http://{target_url}"
-        client = CMDAIClient(workdir=os.path.abspath(normalize_separators(args.workdir)), provider=args.provider, model=args.model, base_url=target_url)
+        client = CMDAIClient(workdir=os.path.abspath(normalize_separators(args.workdir)), provider=args.provider, model=args.model, base_url=target_url, token=args.token)
         prompt_parts = [a for a in unknown if a not in ("code", "launch", "attach", sub_rest[0])]
         inline_prompt = " ".join(prompt_parts).strip()
         if inline_prompt:
@@ -1108,7 +1116,7 @@ def main():
         workdir = os.path.abspath(normalize_separators(args.workdir))
         if args.attach:
             from .sdk import CMDAIClient
-            client = CMDAIClient(workdir=workdir, provider=args.provider, model=args.model, base_url=args.attach)
+            client = CMDAIClient(workdir=workdir, provider=args.provider, model=args.model, base_url=args.attach, token=args.token)
             res = client.run(prompt, files=list(args.files or []), max_turns=args.max_turns, max_budget_usd=args.max_budget_usd)
             if res.response:
                 print(res.response)

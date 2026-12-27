@@ -45,8 +45,8 @@ def setup_crash_logger():
 def handle_update():
     """Updates CMDAI CODE from GitHub repository with CC branding and animated progress bar."""
     try:
-        from cmdai.core.updater import run_cli_update
-        return run_cli_update(APP_ROOT)
+        from cmdai.cli import handle_update as _cli_update
+        return _cli_update(sys.argv[1:])
     except Exception as e:
         print(f"\n[!] Update error: {e}")
         return 1
@@ -428,6 +428,12 @@ def main():
             )
         )
 
+    words = [str(w or "").lower() for w in (args.command, args.path, *unknown)]
+    if "automations" in words[:2] and words[0] in ("code", "automations"):
+        from cmdai.core.automations_part import run_command
+        rest = words[words.index("automations") + 1:]
+        sys.exit(run_command(next((w for w in rest if w in ("install", "update", "remove")), "")))
+
     web_target = args.command == "web" or (
         args.command == "code" and str(args.path or "").lower() in ("web", "webui")
     )
@@ -520,6 +526,7 @@ def main():
   \x1b[90m────────────────────────────────────────────────────────────────\x1b[0m
     \x1b[36mcmdai code [dir]\x1b[0m               Launch CMDAI CODE in the workspace
     \x1b[36mcmdai code --tiny [dir]\x1b[0m        Launch inline lightweight terminal mode (no alt-screen)
+    \x1b[36mcmdai code --automations install\x1b[0m Install scheduled automations (also: update, remove)
     \x1b[36mcmdai code --web [--port 8787]\x1b[0m Launch Rust-hosted CMDAI CODE Web UI locally
     \x1b[36mcmdai code --tunnel\x1b[0m            Open Remote Tunnel (QR + PIN) in a new terminal
     \x1b[36mcmdai code --help\x1b[0m              Show this CLI help without starting TUI

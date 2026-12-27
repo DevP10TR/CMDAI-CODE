@@ -12,7 +12,7 @@ from textual.widgets import Static
 from cmdai.core.keybinds import KEYBIND_SPECS
 from cmdai.tui.app import CMDAICodeTUI
 from cmdai.tui.styles import SWIFT_CSS
-from cmdai.tui.widgets.cards import AssistantTurnCard, ToolBlock, UserMessageCard
+from cmdai.tui.widgets import AssistantTurnCard, ToolBlock, UserMessageCard
 from cmdai.tui.widgets.input_box import AutoExpandingInput
 from cmdai.tui.widgets.side_chat import SideChatPane
 from cmdai.tui.widgets.user_card import style_user_prompt_text

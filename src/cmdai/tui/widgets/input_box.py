@@ -1,33 +1,23 @@
 from __future__ import annotations
 
-import difflib
-import json
 import os
 import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
-from rich.markdown import Markdown
 from rich.markup import escape
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.message import Message
-from textual.widgets import Button, Static, TextArea
+from textual.widgets import Static, TextArea
 
-from ...agent.render import (
-    render_command_output,
-    render_edit_diff_opencode,
-    render_edit_diff_side_by_side,
-    render_tool_header,
-)
-from ...core.capabilities import clean_model_name
 
-from .helpers import build_diff_text_from_details
+from .helpers import copy_text_to_clipboard
 
 class AutoExpandingInput(TextArea):
     """Auto-expanding multi-line input matching CMDAI behavior with Submitted message and hint navigation."""
@@ -612,6 +602,8 @@ class AutoExpandingInput(TextArea):
         if key_name in ("left", "right") and app is not None:
             hovered_tool = None
             try:
+                from .cards import ToolBlock
+
                 for tb in app.query(ToolBlock):
                     if getattr(tb, "is_expanded", False) and getattr(tb, "_is_mouse_hovered", False):
                         hovered_tool = tb

@@ -23,6 +23,15 @@ from cmdai.tui.widgets.input_box import AutoExpandingInput
 from cmdai.tui.widgets.status_bars import BottomStatusBar
 
 
+async def _until(pilot, cond, timeout=8.0):
+    """Wait for a result instead of a fixed time: CI machines are slow."""
+    for _ in range(int(timeout / 0.05)):
+        if cond():
+            return
+        await pilot.pause(0.05)
+    assert cond()
+
+
 def test_app_on_paste_routes_to_hero_or_prompt_input():
     class _PasteApp(UIMixin, App):
         def __init__(self) -> None:
@@ -42,16 +51,14 @@ def test_app_on_paste_routes_to_hero_or_prompt_input():
             app.set_focus(None)
             app.hero._read_os_clipboard = lambda: ([], "line1\nline2\nline3\nline4\nline5")
             app.on_paste(events.Paste("line1\nline2\nline3\nline4\nline5"))
-            await pilot.pause(0.15)
-            assert "[pasted 5 lines]" in app.hero.text
+            await _until(pilot, lambda: "[pasted 5 lines]" in app.hero.text)
             assert app.focused is app.hero
 
             app.in_chat_mode = True
             app.set_focus(None)
             app.chat._read_os_clipboard = lambda: ([], "a\nb\nc\nd")
             app.on_paste(events.Paste("a\nb\nc\nd"))
-            await pilot.pause(0.15)
-            assert "[pasted 4 lines]" in app.chat.text
+            await _until(pilot, lambda: "[pasted 4 lines]" in app.chat.text)
             assert app.focused is app.chat
 
     asyncio.run(_run())
@@ -124,9 +131,10 @@ def test_reset_context_meter_after_compaction_ignores_old_cards():
             self.pinned_files = {}
             self.messages = [{"role": "user", "content": "hi"}]
             self.stats = {"tokens_in": 0, "tokens_out": 0}
-            self.is_generating = False
+            self.is_generating = True
             self.settings = SimpleNamespace(config={"ui": {}, "session": {}})
             self.old_card = AssistantTurnCard("test-model")
+            self._current_assistant_card = self.old_card
             self.bar = BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
 
         def _dynamic_limit(self, prefer=None) -> int:

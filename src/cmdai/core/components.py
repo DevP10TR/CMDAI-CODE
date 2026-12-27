@@ -233,10 +233,20 @@ COMPONENTS: Dict[str, Component] = {
                           "bin/cmdai-web"),
         git_branch=False,
     ),
+    "automations": Component(
+        name="automations",
+        label="Automations",
+        description="Tasks the agent does on schedule, on this computer or on GitHub.",
+        # Like the web UI: one branch of its own, holding only this code.
+        branches={"stable": "automations", "demo": "automations"},
+        paths=("automations",),
+        marker="automations/cmdai_automations/__init__.py",
+        git_branch=False,
+    ),
 }
 
 # Display/iteration order for the UI.
-COMPONENT_ORDER = ("cli", "web_ui")
+COMPONENT_ORDER = ("cli", "web_ui", "automations")
 
 
 # Commands that only make sense once the Rust web host is on disk. They stay
@@ -255,11 +265,12 @@ def web_ui_ready(app_root: str) -> bool:
 
 
 def default_update_names(app_root: str) -> List[str]:
-    """What a plain update covers: the CLI, and the web UI only if it is installed.
+    """What a plain update covers: the CLI, and the optional parts that are installed.
 
-    The web UI is optional, so updating must not install it.
+    Updating must not install an optional part.
     """
-    return ["cli"] + (["web_ui"] if web_ui_ready(app_root) else [])
+    return ["cli"] + (["web_ui"] if web_ui_ready(app_root) else []) \
+        + (["automations"] if COMPONENTS["automations"].is_installed(app_root) else [])
 
 
 ALIASES = {
@@ -270,6 +281,8 @@ ALIASES = {
     "code": "cli",
     "terminal": "cli",
     "cli": "cli",
+    "automations": "automations",
+    "automation": "automations",
 }
 
 
@@ -437,7 +450,7 @@ def _run_cargo_build(comp: Component, app_root: str, timeout: float = 1800.0) ->
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         res = subprocess.run(
-            [cargo, "build", "--release", "--manifest-path", manifest],
+            [cargo, "build", "--release", "--locked", "--manifest-path", manifest],
             cwd=comp.resolve_root(app_root),
             text=True,
             capture_output=True,
@@ -491,8 +504,9 @@ def ensure_installed(
     name: str,
     app_root: str,
     on_status: Optional[Callable[[str], None]] = None,
+    rev: str = "",
 ) -> Tuple[bool, str]:
-    """Install the component ONLY if it is missing.
+    """Install the component ONLY if it is missing: at `rev`, or the newest one.
 
     This is the single entry point the app calls before using a component.
     When the component is present it returns immediately and does no work at
@@ -511,9 +525,10 @@ def ensure_installed(
         if not os.path.isfile(comp.marker_path(app_root)):
             # The CLI branches do not hold the web code; get it from its own.
             branch = comp.branch_for("stable")
-            found, rev = remote_rev(app_root, branch)
-            if not found:
-                return False, f"could not download the '{branch}' branch"
+            if not rev:
+                found, rev = newest_rev(comp, app_root, branch)
+                if not found:
+                    return False, f"could not download the '{branch}' branch"
             done, detail = checkout_paths(comp, app_root, rev)
             if not done:
                 return False, detail
@@ -523,6 +538,18 @@ def ensure_installed(
             return False, detail or "build failed"
         _write_stamp(comp, app_root, note)
         return True, "built cmdai-web"
+
+    if not comp.git_branch:
+        branch = comp.branch_for("stable")
+        if not rev:
+            found, rev = newest_rev(comp, app_root, branch)
+            if not found:
+                return False, f"Could not download the '{branch}' branch. Check your internet connection."
+        done, detail = checkout_paths(comp, app_root, rev)
+        if not done:
+            return False, detail
+        _write_stamp(comp, app_root, rev)
+        return True, f"installed {rev[:10]}"
 
     # cli is the checkout itself; if the marker is gone there is nothing to
     # install from inside the process - the installer scripts handle that.
@@ -546,6 +573,39 @@ def remote_rev(app_root: str, branch: str) -> Tuple[bool, str]:
     return True, out.strip()
 
 
+def newest_rev(comp: Component, app_root: str, branch: str) -> Tuple[bool, str]:
+    """The newest commit of a part: on GitHub, or in this repository when it was never published."""
+    found, rev = remote_rev(app_root, branch)
+    if not found and not comp.binary and not comp.git_branch:
+        code, out = _git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], app_root, timeout=10)
+        found, rev = code == 0, out.strip() if code == 0 else ""
+    return found, rev
+
+
+def remove_files(comp: Component, app_root: str, dry_run: bool = False) -> Tuple[bool, str]:
+    """Delete an optional part, unless something in it was changed by hand."""
+    from .automations_part import delete_folder
+
+    if comp.git_branch:
+        return False, f"{comp.label} cannot be removed"
+    base = install_stamp(comp, app_root)["note"]
+    with tempfile.TemporaryDirectory(prefix="cmdai_index_") as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        known = bool(base) and _git(["read-tree", base], app_root, env=env)[0] == 0
+        same = known and _git(["diff", "--quiet", "--ignore-cr-at-eol", base, "--", *comp.paths], app_root, env=env)[0] == 0
+        code, extra = _git(["ls-files", "--others", "-x", "__pycache__/", "--", *comp.paths], app_root, env=env)
+    if not same or code != 0 or extra:
+        return False, f"Files in the {comp.paths[0]} folder were changed by hand, so nothing was removed."
+    if not dry_run:
+        for path in comp.paths:
+            delete_folder(os.path.join(app_root, path))
+        try:
+            os.remove(comp.install_stamp_path(app_root))
+        except OSError:
+            pass
+    return True, ""
+
+
 def needs_update(name: str, app_root: str, channel: str = "stable") -> Tuple[bool, int]:
     """How many commits behind the component's channel branch is.
 
@@ -560,7 +620,7 @@ def needs_update(name: str, app_root: str, channel: str = "stable") -> Tuple[boo
         # Artifact component: compare the channel branch tip with the revision
         # recorded when it was last installed. There is no local commit count
         # to diff because the checkout is not on that branch.
-        found, latest = remote_rev(app_root, comp.branch_for(channel))
+        found, latest = newest_rev(comp, app_root, comp.branch_for(channel))
         if not found:
             return False, 0
         stamp = install_stamp(comp, app_root)

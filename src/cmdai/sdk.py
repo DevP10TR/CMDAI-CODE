@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import urllib.request
@@ -80,7 +81,7 @@ class CMDAIClient:
         self.provider = provider
         self.model = model
         self.base_url = (base_url or "").strip().rstrip("/")
-        self.token = token
+        self.token = token or os.environ.get("CMDAI_SERVER_TOKEN", "")
 
     def _headers(self) -> Dict[str, str]:
         hdrs = {"Content-Type": "application/json"}
@@ -104,7 +105,7 @@ class CMDAIClient:
         files: Optional[List[str]] = None,
         allowed_tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
-        max_turns: int = 12,
+        max_turns: int = 0,
         max_budget_usd: float = 0.0,
         json_schema: Optional[Dict[str, Any]] = None,
         completion_fn: Optional[Any] = None,
@@ -177,7 +178,7 @@ class CMDAIClient:
         files: Optional[List[str]] = None,
         allowed_tools: Optional[List[str]] = None,
         disallowed_tools: Optional[List[str]] = None,
-        max_turns: int = 12,
+        max_turns: int = 0,
         max_budget_usd: float = 0.0,
         json_schema: Optional[Dict[str, Any]] = None,
         completion_fn: Optional[Any] = None,

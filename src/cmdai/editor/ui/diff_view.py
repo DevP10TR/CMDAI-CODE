@@ -251,6 +251,7 @@ class EditorFileDiffPane(Vertical):
     """Review sheet: all changed files on the left, split diff on the right."""
 
     can_focus = True
+    COLUMNS = ("HEAD", "WORKING TREE")
 
     BINDINGS = [
         Binding("e", "edit_file", "Edit", show=False),
@@ -546,9 +547,9 @@ class EditorFileDiffPane(Vertical):
             padding=(0, 1),
         )
         table.add_column("#", width=5, style=TEXT_FAINT, justify="right", no_wrap=True)
-        table.add_column("HEAD", ratio=1, overflow="fold")
+        table.add_column(self.COLUMNS[0], ratio=1, overflow="fold")
         table.add_column("#", width=5, style=TEXT_FAINT, justify="right", no_wrap=True)
-        table.add_column("WORKING TREE", ratio=1, overflow="fold")
+        table.add_column(self.COLUMNS[1], ratio=1, overflow="fold")
 
         orig_lines = str(data.get("original_text", "")).splitlines()
         curr_lines = str(data.get("current_text", "")).splitlines()

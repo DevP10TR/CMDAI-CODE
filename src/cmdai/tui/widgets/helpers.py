@@ -1,29 +1,10 @@
 from __future__ import annotations
 
 import difflib
-import json
 import os
-import re
-import time
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict
 
-from rich.markdown import Markdown
-from rich.text import Text
-from textual import events, on
-from textual.app import ComposeResult
-from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.message import Message
-from textual.widgets import Button, Static, TextArea
 
-from ...agent.render import (
-    render_command_output,
-    render_edit_diff_opencode,
-    render_edit_diff_side_by_side,
-    render_tool_header,
-)
-from ...core.capabilities import clean_model_name
 
 SPINNER_INTERVAL = 0.25
 SPINNER_FRAMES = ["⌬", "✻"]

@@ -5,7 +5,8 @@ copy-pasting API keys, and exposes connected accounts as first-class providers
 in `/models`.
 
 Supported flows:
-- GitHub Copilot (OAuth Device Flow)
+- GitHub Copilot (OAuth Device Flow), only with your own GitHub OAuth app:
+  set CMDAI_GITHUB_COPILOT_CLIENT_ID
 - OpenRouter (OAuth PKCE)
 - Google / Gemini (OAuth PKCE)
 """
@@ -29,6 +30,7 @@ from .lazy_import import lazy_module
 
 requests = lazy_module("requests")
 
+from . import secret_store
 from .platform_compat import default_config_dir
 
 
@@ -63,7 +65,7 @@ OAUTH_PROVIDER_SPECS: Dict[str, Dict[str, Any]] = {
     "github_copilot": {
         "name": "GitHub Copilot (OAuth)",
         "flow": "device",
-        "client_id": os.environ.get("CMDAI_GITHUB_COPILOT_CLIENT_ID", "Iv1.b507a08c87ecfe98"),
+        "client_id": os.environ.get("CMDAI_GITHUB_COPILOT_CLIENT_ID", "").strip(),
         "device_code_url": "https://github.com/login/device/code",
         "token_url": "https://github.com/login/oauth/access_token",
         "scope": "read:user",
@@ -115,6 +117,11 @@ OAUTH_PROVIDER_SPECS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def oauth_providers() -> Dict[str, Dict[str, Any]]:
+    """Providers a user can sign in to. One without its client ID is left out."""
+    return {pid: spec for pid, spec in OAUTH_PROVIDER_SPECS.items() if spec.get("client_id") != ""}
+
+
 class OAuthManager:
     """Persists and manages OAuth-connected provider accounts."""
 
@@ -134,23 +141,31 @@ class OAuthManager:
             with open(self.store_path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             accounts: Dict[str, OAuthAccount] = {}
+            plain = False
             for item in raw.get("accounts", []):
-                acc = OAuthAccount(**item)
+                acc = OAuthAccount(**{"access_token": "", **item})
+                plain = plain or bool(acc.access_token or acc.refresh_token)
+                acc.access_token = acc.access_token or secret_store.load(f"oauth:{acc.id}:access")
+                acc.refresh_token = acc.refresh_token or secret_store.load(f"oauth:{acc.id}:refresh")
                 accounts[acc.id] = acc
             self._accounts = accounts
+            if plain and secret_store.available() and os.environ.get("CMDAI_KEY_MIGRATION") != "off":
+                self._save()
         except Exception:
             self._accounts = {}
 
     def _save(self) -> None:
-        os.makedirs(os.path.dirname(self.store_path), exist_ok=True)
-        payload = {"accounts": [asdict(a) for a in self._accounts.values()]}
-        with open(self.store_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        if os.name != "nt":
-            try:
-                os.chmod(self.store_path, 0o600)
-            except Exception:
-                pass
+        """Tokens go to the password store; a token it did not take stays in the file."""
+        items = []
+        for acc in self._accounts.values():
+            item = asdict(acc)
+            for part in ("access", "refresh"):
+                token = item[f"{part}_token"]
+                name = f"oauth:{acc.id}:{part}"
+                if token and (secret_store.load(name) == token or secret_store.store(name, token)):
+                    item[f"{part}_token"] = ""
+            items.append(item)
+        secret_store.write_json(self.store_path, {"accounts": items}, private=True)
 
     def list_accounts(self) -> List[OAuthAccount]:
         return list(self._accounts.values())
@@ -185,6 +200,8 @@ class OAuthManager:
     def remove_account(self, account_id: str) -> bool:
         if account_id in self._accounts:
             del self._accounts[account_id]
+            for part in ("access", "refresh"):
+                secret_store.delete(f"oauth:{account_id}:{part}")
             self._save()
             return True
         return False
@@ -218,6 +235,8 @@ class OAuthManager:
         if requests is None:
             return None, "requests package is required for OAuth login."
         spec = OAUTH_PROVIDER_SPECS["github_copilot"]
+        if not spec["client_id"]:
+            return None, "GitHub Copilot sign-in needs your own GitHub OAuth app. Set CMDAI_GITHUB_COPILOT_CLIENT_ID."
         try:
             resp = requests.post(
                 spec["device_code_url"],

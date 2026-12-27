@@ -9,6 +9,13 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
+from .local_auth import (
+    foreign_request_reason,
+    is_loopback,
+    new_token,
+    token_from_headers,
+    tokens_match,
+)
 from .model_directory import (
     get_structured_directory,
     record_recent_model,
@@ -43,12 +50,13 @@ class BackgroundHTTPServer:
         self._thread: Optional[threading.Thread] = None
         self.is_running = False
 
-        # Remote tunnel auth state (enabled by /tunnel; empty token when local-only web mode)
+        # Every request needs one of these tokens. Until /tunnel, /live or
+        # `cmdai code --serve` sets one, the server refuses everything.
         self._lock = threading.Lock()
         self._remote_token: str = ""
         self._remote_pin: str = ""
         self._remote_enabled: bool = False
-        self._allow_local_web: bool = False
+        self._api_token: str = ""
         self._spectate_token: str = ""
         self._spectate_enabled: bool = False
 
@@ -90,9 +98,11 @@ class BackgroundHTTPServer:
             self._remote_enabled = True
             return token, pin_val
 
-    def enable_local_web(self) -> None:
+    def enable_api(self, token: str = "") -> str:
+        """Let `cmdai code --serve` clients in with this token; returns it."""
         with self._lock:
-            self._allow_local_web = True
+            self._api_token = token.strip() or new_token()
+            return self._api_token
 
     def revoke_remote(self) -> None:
         with self._lock:
@@ -102,11 +112,9 @@ class BackgroundHTTPServer:
 
     def is_remote_authorized(self, token_header: str) -> bool:
         with self._lock:
-            if self._allow_local_web and not self._remote_enabled:
+            if self._remote_enabled and tokens_match(token_header, self._remote_token):
                 return True
-            if self._remote_enabled and self._remote_token and token_header == self._remote_token:
-                return True
-            return self._allow_local_web
+            return tokens_match(token_header, self._api_token)
 
     def enable_spectate(self) -> str:
         with self._lock:
@@ -122,7 +130,7 @@ class BackgroundHTTPServer:
 
     def is_spectate_authorized(self, token_header: str) -> bool:
         with self._lock:
-            if self._spectate_enabled and self._spectate_token and token_header == self._spectate_token:
+            if self._spectate_enabled and tokens_match(token_header, self._spectate_token):
                 return True
         return self.is_remote_authorized(token_header)
 
@@ -402,16 +410,30 @@ class BackgroundHTTPServer:
                 pass
 
             def _check_remote_auth(self) -> bool:
-                tok = self.headers.get("X-CMDAI-Token", "")
-                if server_self.is_remote_authorized(tok):
+                if server_self.is_remote_authorized(token_from_headers(self.headers)):
                     return True
                 self._send_json({"error": "Unauthorized"}, status=401)
                 return False
+
+            def _allow(self, path: str) -> bool:
+                """Gate in front of every endpoint, so none can be left open."""
+                reason = foreign_request_reason(self.headers, local_only=is_loopback(server_self.host))
+                if reason:
+                    self._send_json({"error": reason}, status=403)
+                    return False
+                if path.startswith("/api/live/"):
+                    if server_self.is_spectate_authorized(token_from_headers(self.headers)):
+                        return True
+                    self._send_json({"error": "Unauthorized"}, status=401)
+                    return False
+                return self._check_remote_auth()
 
             def do_GET(self):
                 parsed = urlparse(self.path)
                 path = parsed.path
                 query = parse_qs(parsed.query)
+                if not self._allow(path):
+                    return
 
                 if path in ("/", "/api/version"):
                     self._send_json({
@@ -534,6 +556,8 @@ class BackgroundHTTPServer:
             def do_POST(self):
                 parsed = urlparse(self.path)
                 path = parsed.path
+                if not self._allow(path):
+                    return
                 content_len = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(content_len).decode("utf-8", errors="replace") if content_len > 0 else "{}"
                 try:
@@ -589,7 +613,7 @@ class BackgroundHTTPServer:
                             session_id=str(data.get("session_id") or ""),
                             title=str(data.get("title") or ""),
                             files=data.get("files") if isinstance(data.get("files"), list) else None,
-                            max_turns=int(data.get("max_turns") or 12),
+                            max_turns=int(data.get("max_turns") or 0),
                             allowed_tools=data.get("allowed_tools") if isinstance(data.get("allowed_tools"), list) else None,
                             disallowed_tools=data.get("disallowed_tools") if isinstance(data.get("disallowed_tools"), list) else None,
                             max_budget_usd=float(data.get("max_budget_usd") or 0.0),
@@ -607,7 +631,7 @@ class BackgroundHTTPServer:
                             session_id=str(data.get("session_id") or ""),
                             title=str(data.get("title") or ""),
                             files=data.get("files") if isinstance(data.get("files"), list) else None,
-                            max_turns=int(data.get("max_turns") or 12),
+                            max_turns=int(data.get("max_turns") or 0),
                             allowed_tools=data.get("allowed_tools") if isinstance(data.get("allowed_tools"), list) else None,
                             disallowed_tools=data.get("disallowed_tools") if isinstance(data.get("disallowed_tools"), list) else None,
                             max_budget_usd=float(data.get("max_budget_usd") or 0.0),
@@ -694,7 +718,6 @@ class BackgroundHTTPServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(payload)))
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(payload)
 

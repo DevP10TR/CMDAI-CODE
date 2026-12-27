@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from rich.markdown import Markdown
 from rich.text import Text
 from textual import events
 from textual.containers import Vertical

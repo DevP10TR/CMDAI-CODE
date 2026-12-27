@@ -1625,6 +1625,12 @@ class UIMixin:
             pass
         if self.http_server:
             self.http_server.stop()
+        try:
+            from ...core import automations_part
+            if automations_part.ready():
+                automations_part.load("cloud").sync_on_exit()
+        except Exception:
+            pass
         self.exit()
 
 
