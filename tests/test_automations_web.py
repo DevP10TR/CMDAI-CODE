@@ -82,7 +82,7 @@ def test_create_show_and_save(web):
 
 
 @pytest.mark.parametrize("change,text", [
-    ({"prompt": " "}, "Describe"), ({"workdir": "/no/such"}, "project folder"), ({"workdir": ""}, "project folder"),
+    ({"prompt": " "}, "Describe"), ({"workdir": "/no/such"}, "the project"), ({"workdir": ""}, "the project"),
     ({"provider": "orchestrator"}, "single model"), ({"access": "root"}, "Unknown value"),
     ({"when": {"repeat": "once", "date": "2020-01-01", "time": "08:00"}}, "have passed"), ({"when": {"repeat": "never"}}, "when it should run")])
 def test_a_wrong_form_is_explained(web, change, text):
@@ -225,3 +225,20 @@ def test_folder_window_and_new_folder(web, monkeypatch):
     create = lambda path: web.client.post("/api/fs/create", json={"path": path})
     assert create(str(web.project / "new")).status_code == 200 and (web.project / "new").is_dir()
     assert create("new").status_code == 400 and create(str(web.project / "no" / "new")).status_code == 400
+
+
+def test_project_can_be_a_repository(web, monkeypatch):
+    project = "https://github.com/me/shop/tree/main"
+    id = web("create", **form(web, workdir=project, where="github:me"))["id"]
+    assert "Choose GitHub" in web("show", id=id)["note"]
+    monkeypatch.setattr(cloud, "branches", lambda repo, login: [repo, login])
+    assert web("branches", project=project, account="me") == {"branches": ["me/shop", "me"]}
+    web("branches", expect=400, project="C:/x")
+    assert web("repos") == {"accounts": 0, "repos": []}
+    finished_run(id, project=project, commit="a" * 40)
+    assert web("changes", id="r1")["repo"] is True
+    monkeypatch.setattr(cloud, "open_pull_request",
+                        lambda run_id: au._update_run(run_id, apply_state="applied", pull="https://github.com/me/shop/pull/1"))
+    assert web("apply", id="r1") == {"conflicts": [], "pull": "https://github.com/me/shop/pull/1"}
+    last = web("show", id=id)["last"]
+    assert last["pull"].endswith("/pull/1") and not last["can_undo"]

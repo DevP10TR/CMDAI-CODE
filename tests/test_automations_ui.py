@@ -85,7 +85,7 @@ def test_page_shows_everything_and_saves_at_once(automation):
         page = await open_page(app, pilot, "#mine", automation.id)
         assert page.focused.id == "f-name"
         assert keys(page, "#when") == ["repeat", "days", "time"]
-        assert keys(page, "#how") == ["workdir", "where", "model", "access", "apply", "notify"]
+        assert keys(page, "#how") == ["project", "workdir", "where", "model", "access", "apply", "notify"]
         assert buttons(page) == ["save"]
         assert all("\n" not in str(r.get_option_at_index(i).prompt) for r in page.query("_Rows") for i in range(r.option_count))
         highlight(page, "#how", "apply")
@@ -713,3 +713,138 @@ def test_steps_in_the_chat_window_follow_the_setting_and_ctrl_o(automation):
         await pilot.press("ctrl+o")
         assert chosen == [not folded]
     drive(window, steps)
+
+
+SHOP = "https://github.com/me/shop/tree/main"
+
+
+def test_repository_and_branch_are_chosen(tmp_path, monkeypatch):
+    from cmdai_automations import cloud
+    monkeypatch.setattr(cloud, "accounts", lambda: {"me": {"repo": "me/cmdai-code-cloud"}})
+    monkeypatch.setattr(cloud, "last_error", lambda *_: "")
+    monkeypatch.setattr(cloud, "repositories", lambda: [
+        {"name": n, "private": n != "me/blog", "branch": "main", "account": "me"} for n in ("me/blog", "me/shop", "me/shoes")])
+    monkeypatch.setattr(cloud, "branches", lambda repo, login: ["main", "dev"])
+    looked = []
+
+    def preview(id, login, *project):
+        looked.append((login, *project))
+        return {"project": "me/shop (dev)", "private": True, "provider": "p", "repo": "me/cmdai-code-cloud", "workdir": SHOP}
+    monkeypatch.setattr(cloud, "preview", preview)
+
+    async def steps(app, pilot):
+        page = await open_new(app, pilot)
+        page.query_one("#f-prompt").text = "do it"
+        highlight(page, "#how", "project")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert list(app.screen.names.values()) == ["Folder on this computer", "CMDAI Code Cloud", "Repository on GitHub"]
+        await pilot.press("down", "down", "enter")
+        await pilot.pause(0.3)
+        assert list(app.screen.names) == ["me/blog", "me/shop", "me/shoes"]
+        await pilot.press(*"zzz")
+        assert app.screen.listing.option_count == 1 and app.screen.selected() == ""
+        await pilot.press("backspace", "backspace", "backspace", *"shop")
+        await pilot.pause()
+        assert app.screen.selected() == "me/shop"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert (page.values["workdir"], page.values["where"]) == (SHOP, "github:me")
+        assert keys(page, "#how")[:4] == ["project", "workdir", "branch", "where"] and "apply" not in keys(page, "#how")
+        assert list(page._places()) == ["github:me"]
+        highlight(page, "#how", "branch")
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert page.values["workdir"].endswith("/tree/dev")
+        await press(pilot, page, "create")
+        await pilot.pause(0.5)
+        assert isinstance(app.screen, _SendModal) and looked == [("me",)]
+        await pilot.press("escape")
+        await pilot.pause()
+        (a,) = au.list_automations()
+        assert a.where == "local" and "Choose GitHub" in au.outlook(a)
+    drive(AutomationsModal(str(tmp_path), "p", "m"), steps)
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_pull_request_is_opened_in_the_diff_editor(automation, monkeypatch, works):
+    import webbrowser
+    from cmdai_automations import cloud
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+    waiting_run(automation)
+    au.update_automation(automation.id, workdir=SHOP)
+    au._update_run("r1", project=SHOP, commit="a" * 40)
+    in_the_app(monkeypatch)
+
+    def send(run_id):
+        if not works:
+            raise cloud.CloudError("No connection to GitHub")
+        return au._update_run(run_id, apply_state="applied", pull="https://github.com/me/shop/pull/1")
+    monkeypatch.setattr(cloud, "open_pull_request", send)
+
+    async def steps(app, pilot):
+        page, editor = await open_editor(app, pilot, automation)
+        assert choices(editor) == ["Open pull request (S)", "Reject (R)"]
+        await pilot.press("s")
+        await pilot.pause(0.5)
+        if not works:
+            assert app.screen is editor and choices(editor) == ["Open pull request (S)", "Reject (R)"] and not opened
+            return
+        assert app.screen is page and opened == ["https://github.com/me/shop/pull/1"]
+        assert "pull" in keys(page, "#last") and "undo" not in keys(page, "#last")
+    drive(AutomationsModal(automation.workdir), steps)
+
+
+def test_cloud_is_a_kind_of_project_of_its_own(automation, tmp_path, monkeypatch):
+    from cmdai.core import folder_window
+    from cmdai_automations import background
+    from cmdai_automations import cloud
+    monkeypatch.setattr(cloud, "accounts", lambda: {"me": {"repo": "me/cmdai-code-cloud"}})
+    monkeypatch.setattr(cloud, "last_error", lambda *_: "")
+    monkeypatch.setattr(cloud, "preview", lambda id, login, *folder: {
+        "files": ["a"], "skipped": [], "bytes": 5, "folder": "p", "repo": "me/x", "provider": "p", "workdir": folder[0]})
+    monkeypatch.setattr(cloud, "readiness", lambda a: "Ready")
+    (tmp_path / "there").mkdir()
+    monkeypatch.setattr(cloud, "folders_there", lambda: [str(tmp_path / "there")])
+    (tmp_path / "new").mkdir()
+    monkeypatch.setattr(background, "supported", lambda: True)
+    monkeypatch.setattr(folder_window, "ask_folder", lambda start: str(tmp_path / "new"))
+    monkeypatch.setattr(cloud, "move_to_github", lambda id, folder, login: au.update_automation(id, where="github", account=login, workdir=folder))
+
+    async def pick(app, pilot, page, *pressed):
+        highlight(page, "#how", "project")
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press(*pressed, "enter")
+        await pilot.pause(0.3)
+
+    async def steps(app, pilot):
+        page = await open_page(app, pilot, "#mine", automation.id)
+        assert page._kind() == "folder"
+        await pick(app, pilot, page, "down")
+        assert list(app.screen.names.values()) == ["Already in the cloud", "New project"]
+        assert app.screen.notes["there"].startswith("1 project ") and app.screen.selected() == "new"
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, _SendModal) and au.get_automation(automation.id).where == "local"
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert page._kind() == "cloud" and au.get_automation(automation.id).where == "github"
+        assert au.get_automation(automation.id).workdir == str(tmp_path / "new")  # from the window of Windows
+        highlight(page, "#how", "workdir")
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        await pilot.press("up", "enter")
+        await pilot.pause(0.3)
+        assert list(app.screen.names.values()) == ["there"]
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert au.get_automation(automation.id).workdir == str(tmp_path / "there")
+        await pick(app, pilot, page, "up")
+        assert page._kind() == "folder" and au.get_automation(automation.id).where == "local"
+    drive(AutomationsModal(automation.workdir), steps)

@@ -38,6 +38,7 @@ class FakeGitHub:
         self.scopes, self.login = "repo, workflow", "me"
         self.key = public.PrivateKey.generate()
         self.runs, self.artifacts, self.started = {}, {}, []
+        self.keys, self.pulls = {}, []
 
     def branch(self, name="main", *path):
         return git(self.root / "me/cmdai-code-cloud", "show", f"{name}:{'/'.join(path)}")
@@ -53,7 +54,9 @@ class FakeGitHub:
         self.calls.append((method, path))
         body = kwargs.get("json") or {}
         if path == "/user":
-            return Reply(data={"login": self.login}, headers={"X-OAuth-Scopes": self.scopes})
+            return Reply(data={"login": self.login, "id": 7}, headers={"X-OAuth-Scopes": self.scopes})
+        if path.startswith("/user/repos?"):
+            return Reply(data=list(self.repos.values()))
         if path == "/user/repos":
             full = f"{self.login}/{body['name']}"
             self.repos[full] = {"full_name": full, **body}
@@ -69,8 +72,14 @@ class FakeGitHub:
         rest = "/".join(parts[4:])
         if not rest:
             return Reply(data=self.repos[full]) if full in self.repos else Reply(404, {"message": "Not Found"})
+        if rest == "keys" or rest.startswith("keys/"):
+            return self.key_call(method, full, rest, body)
+        if rest.startswith(("branches", "pulls", "git/commits", "git/trees", "git/blobs")) or rest == "git/refs":
+            return self.git_call(method, full, rest.partition("?")[0], body)
         if rest == "actions/secrets/public-key":
             return Reply(data={"key_id": "1", "key": base64.b64encode(bytes(self.key.public_key)).decode()})
+        if rest.startswith("actions/secrets/") and method == "DELETE":
+            return Reply(204 if self.secrets.pop(parts[-1], None) else 404, {})
         if rest.startswith("actions/secrets/"):
             sealed = base64.b64decode(body["encrypted_value"])
             self.secrets[parts[-1]] = public.SealedBox(self.key).decrypt(sealed).decode()
@@ -92,6 +101,57 @@ class FakeGitHub:
             (data,) = self.artifacts[int(parts[-2])].values()
             return Reply(content=data)
         return Reply(202)
+
+
+    def key_call(self, method, full, rest, body):
+        if method == "POST":
+            number = len(self.calls)
+            self.keys[number] = {"repo": full, **body}
+            return Reply(201, {"id": number})
+        number = int(rest.split("/")[1])
+        if number not in self.keys or self.keys[number]["repo"] != full:
+            return Reply(404, {})
+        return Reply(204 if self.keys.pop(number) else 0) if method == "DELETE" else Reply(data={"id": number})
+
+    def git_call(self, method, full, rest, body):
+        """The part of GitHub's API that writes commits, done by the real Git."""
+        folder = self.root / full
+
+        def run(*args, input=None, env=None):
+            import os
+            return subprocess.run(["git", *args], cwd=folder, input=input, check=True, capture_output=True,
+                                  env={**os.environ, **(env or {})}).stdout.decode().strip()
+
+        kind, _, name = rest.removeprefix("git/").partition("/")
+        if kind == "branches":
+            names = run("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split()
+            if name:
+                return Reply(data={"name": name}) if name.replace("%2F", "/") in names else Reply(404, {})
+            return Reply(data=[{"name": n} for n in names])
+        if kind == "pulls":
+            self.pulls.append({"repo": full, **body})
+            return Reply(201, {"html_url": f"https://github.com/{full}/pull/{len(self.pulls)}"})
+        if kind == "refs":
+            run("update-ref", body["ref"], body["sha"])
+            return Reply(201, {})
+        if kind == "blobs":
+            return Reply(201, {"sha": run("hash-object", "-w", "--stdin", input=base64.b64decode(body["content"]))})
+        if method == "GET" and kind == "commits":
+            return Reply(data={"tree": {"sha": run("rev-parse", f"{name}^{{tree}}")}})
+        if method == "GET":
+            rows = [line.split(None, 3) for line in run("-c", "core.quotepath=false", "ls-tree", name).splitlines()]
+            return Reply(data={"tree": [{"mode": m, "type": t, "sha": s, "path": p} for m, t, s, p in rows]})
+        if kind == "trees":
+            env = {"GIT_INDEX_FILE": str(self.root / "index")}
+            run("read-tree", body["base_tree"], env=env)
+            for e in body["tree"]:
+                run("update-index", "--index-info", env=env, input=(
+                    f"0 {'0' * 40}\t{e['path']}\n" if e["sha"] is None else f"{e['mode']} {e['sha']}\t{e['path']}\n").encode())
+            return Reply(201, {"sha": run("write-tree", env=env)})
+        who = body["author"]
+        env = {f"GIT_{role}_{key}": who[key.lower()] for role in ("AUTHOR", "COMMITTER") for key in ("NAME", "EMAIL")}
+        parents = [arg for parent in body["parents"] for arg in ("-p", parent)]
+        return Reply(201, {"sha": run("commit-tree", body["tree"], *parents, "-m", body["message"], env=env)})
 
 
 @pytest.fixture
@@ -138,7 +198,7 @@ class Machine:
         temp.mkdir()
         repo = str(self.hub.root / "me/cmdai-code-cloud")
         git(self.tmp, "clone", "-q", "-b", "main", repo, str(temp / "box"))
-        git(self.tmp, "-c", "core.autocrlf=false", "clone", "-q", "-b", f"project/{self.a.id}", repo, str(temp / "project"))
+        self.get_project(repo, temp)
         left = list(replies)
         execute = au.execute_run
         with self.patch.context() as m:
@@ -161,6 +221,11 @@ class Machine:
         paused = "paused=true" in (temp / "output").read_text()
         self.finish(number, resume or str(number), {"state" if paused else "result": (temp / "out/run.tgz").read_bytes()})
         return number, paused
+
+    def get_project(self, box, temp):
+        name, branch = au.repo_of(self.a.workdir)
+        source, target = (self.hub.root / name, temp / "project" / name.split("/")[1]) if name else (box, temp / "project")
+        git(self.tmp, "-c", "core.autocrlf=false", "clone", "-q", "-b", branch or f"project/{self.a.id}", str(source), str(target))
 
     def finish(self, number, title, files, conclusion="success"):
         for name, data in files.items():
@@ -581,3 +646,183 @@ def test_a_copy_without_its_folder_is_sent_again(hub, automation):
 def test_the_folder_on_github_is_named_like_the_project():
     assert cloud.folder_name("C:/My things/Żółw app") == "Żółw app"
     assert [cloud.folder_name(p) for p in ("/", "", "x/.git")] == ["project"] * 3
+
+
+# -------------------------------------------- projects that are on GitHub
+
+SHOP = "https://github.com/me/shop/tree/main"
+RIGHTS = {"push": True, "admin": True}
+
+
+@pytest.fixture
+def shop(hub, tmp_path):
+    """A repository of the user with a script, a folder and Windows line endings."""
+    cloud.connect("login-token")
+    work = tmp_path / "shop"
+    (work / "src").mkdir(parents=True)
+    (work / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+    (work / "run.sh").write_text("old")
+    (work / "src/gone.txt").write_text("x")
+    git(work, "init", "-q", "-b", "main")
+    git(work, "config", "core.autocrlf", "false")
+    git(work, "add", "-A")
+    git(work, "update-index", "--chmod=+x", "run.sh")
+    git(work, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "-m", "first")
+    git(work, "branch", "dev/next")
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(hub.root / "me/shop"))
+    hub.repos["me/shop"] = {"full_name": "me/shop", "private": True, "default_branch": "main", "permissions": dict(RIGHTS)}
+    return hub.repos["me/shop"]
+
+
+@pytest.fixture
+def on_repo(hub, shop):
+    a = au.create_automation("Greet", "say hello", SHOP, "mon 08:00")
+    cloud.move_to_github(a.id, SHOP, "me")
+    return au.get_automation(a.id)
+
+
+def test_repository_address():
+    assert au.repo_of(SHOP) == ("me/shop", "main") and au.repo_of(au.repo_url("a/b.c", "x/y-1")) == ("a/b.c", "x/y-1")
+    for folder in ("E:\\code\\shop", "/home/me/shop", "https://github.com/me/shop", SHOP + "$(id)", SHOP + "\nx", "https://github.com/me/shop/tree/a b"):
+        assert au.repo_of(folder) == ("", "")
+    with pytest.raises(ValueError, match="cannot use"):
+        au.repo_url("me/shop", "a$(id)")
+
+
+def test_only_repositories_that_can_get_a_pull_request_are_offered(hub, shop):
+    for name, change in {"me/old": {"archived": True}, "x/seen": {"permissions": {"push": False}}, "me/cmdai-code-cloud": {},
+                         "x/closed": {"permissions": {"push": True}}, "x/open": {"permissions": {"push": True}, "private": False}}.items():
+        hub.repos[name] = {**shop, "full_name": name, **change}
+    assert [(r["name"], r["private"], r["account"]) for r in cloud.repositories()] == [("me/shop", True, "me"), ("x/open", False, "me")]
+    assert cloud.branches("me/shop", "me") == ["dev/next", "main"]
+
+
+def test_repository_gets_a_key_that_only_reads(hub, on_repo):
+    (key,) = hub.keys.values()
+    assert key["repo"] == "me/shop" and key["read_only"] is True and key["key"].startswith("ssh-ed25519 ")
+    secret = hub.secrets[f"CMDAI_REPO_{on_repo.id.upper()}"]
+    assert "PRIVATE KEY" in secret and secret not in json.dumps(cloud.load_state())
+    assert hub.branches() == ["main"]  # no copy of the project
+    assert "[me/shop](https://github.com/me/shop/tree/main)" in hub.branch("main", "README.md")
+    assert cloud.readiness(on_repo).startswith("Ready")
+    cloud.sync(on_repo.id)
+    assert len(hub.keys) == 1
+    # Another repository needs a new yes, and takes the old key away.
+    hub.repos["me/open"] = {**hub.repos["me/shop"], "full_name": "me/open", "private": False}
+    git(hub.root, "clone", "-q", "--bare", str(hub.root / "me/shop"), str(hub.root / "me/open"))
+    other = "https://github.com/me/open/tree/main"
+    au.update_automation(on_repo.id, workdir=other)
+    with pytest.raises(cloud.CloudError, match="project changed"):
+        cloud.sync(on_repo.id)
+    cloud.move_to_github(on_repo.id, other, "me")
+    assert not hub.keys and list(hub.secrets) == ["CMDAI_KEY_PROV"]
+
+
+def test_deleting_the_automation_deletes_its_key(hub, on_repo):
+    au.delete_automation(on_repo.id)
+    cloud.sync("all")
+    assert not hub.keys and list(hub.secrets) == ["CMDAI_KEY_PROV"]
+    assert not cloud.accounts()["me"]["repo_keys"]
+
+
+@pytest.mark.parametrize("change,text", [({"permissions": {"push": True}}, "administrator"), ({"permissions": {}}, "cannot add a branch"),
+                                         ({"archived": True}, "cannot add a branch")])
+def test_repository_without_enough_rights_is_refused(hub, shop, change, text):
+    shop.update(change)
+    a = au.create_automation("Greet", "say hello", SHOP, "mon 08:00")
+    with pytest.raises(cloud.CloudError, match=text):
+        cloud.preview(a.id, "me")
+    assert not hub.keys
+
+
+def test_folder_becomes_a_repository_and_comes_back(hub, automation, shop, project):
+    assert f"project/{automation.id}" in hub.branches()
+    cloud.move_to_github(automation.id, SHOP, "me")
+    assert hub.branches() == ["main"] and len(hub.keys) == 1
+    cloud.move_to_github(automation.id, str(project), "me")
+    assert f"project/{automation.id}" in hub.branches() and not hub.keys
+
+
+def test_changes_become_a_pull_request(hub, on_repo, tmp_path, monkeypatch):
+    machine = Machine(hub, on_repo, tmp_path, monkeypatch)
+    bare, before = hub.root / "me/shop", git(hub.root / "me/shop", "rev-parse", "main").strip()
+    machine.run('<tool:write path="new.txt" content="hello" />', '<tool:write path="run.sh" content="new" />',
+                "Done, thanks @someone.\n\nWHAT CHANGED:\n- Added a greeting")
+    cloud.fetch_results()
+    run = au.list_runs(on_repo.id)[0]
+    assert (run.project, run.commit, run.apply_state) == (SHOP, before, "pending")
+    assert not hub.pulls
+    # The branch moves on meanwhile. The pull request still holds only the changes of the run.
+    later = git(bare, "-c", "user.name=x", "-c", "user.email=x@x", "commit-tree", f"{before}^{{tree}}", "-p", before, "-m", "later").strip()
+    git(bare, "update-ref", "refs/heads/main", later)
+    done = au.apply_run(run.id)
+    assert (done.apply_state, done.pull) == ("applied", "https://github.com/me/shop/pull/1")
+    (pull,) = hub.pulls
+    assert (pull["title"], pull["base"], pull["head"]) == ("Greet", "main", f"cmdai/{on_repo.id}-101")
+    assert "Added a greeting" in pull["body"] and "@someone" not in pull["body"]
+    assert git(bare, "rev-parse", "main").strip() == later
+    changed = git(bare, "diff", "--raw", "--abbrev=4", "main", pull["head"]).split("\n")
+    assert len(changed) == 3 and changed[0].startswith(":000000 100644") and changed[1].startswith(":100755 100755")
+    assert git(bare, "log", "-1", "--format=%an %ae %P", pull["head"]).split() == ["me", "7+me@users.noreply.github.com", before]
+    assert "in a pull request" in au.outcome_text(done)
+    for again in (au.apply_run, au.undo_run):
+        with pytest.raises(ValueError):
+            again(run.id)
+    assert len(hub.pulls) == 1
+
+
+def test_deleted_file_is_deleted_in_the_pull_request(hub, on_repo):
+    commit = git(hub.root / "me/shop", "rev-parse", "main").strip()
+    au._save_run(au.Run(id="gh-9", automation_id=on_repo.id, name="Greet", status="done", apply_state="pending", project=SHOP, commit=commit,
+                        changed_files=[{"path": "src/gone.txt", "status": "D"}]))
+    au.apply_run("gh-9")
+    assert git(hub.root / "me/shop", "diff", "--name-status", "main", hub.pulls[0]["head"]).split() == ["D", "src/gone.txt"]
+
+
+def test_changes_never_go_to_another_project(hub, on_repo, tmp_path):
+    au._save_run(au.Run(id="gh-9", automation_id=on_repo.id, name="x", status="done", apply_state="pending", project=SHOP, commit="a" * 40,
+                        changed_files=[{"path": "a.txt", "status": "M"}]))
+    for workdir in (SHOP.replace("main", "dev/next"), str(tmp_path)):
+        au.update_automation(on_repo.id, workdir=workdir)
+        with pytest.raises(ValueError, match="another project"):
+            au.apply_run("gh-9")
+    assert not hub.pulls and not (tmp_path / "a.txt").exists()
+
+
+def test_repository_is_downloaded_by_the_real_script(hub, on_repo, tmp_path):
+    """The step of the workflow itself, with Git sent to the local stand-in."""
+    yaml = pytest.importorskip("yaml")
+    import os
+    import shutil
+    from pathlib import Path
+    flow = yaml.safe_load(hub.branch("main", ".github/workflows", f"{on_repo.id}.yml"))
+    first, second = flow["jobs"]["run"]["steps"][:2]
+    assert first["env"]["PROJECT"] == "me/shop" and first["env"]["BRANCH"] == "main"
+    assert "PROJECT_KEY" in first["env"] and "PROJECT_KEY" not in second["env"]
+    script = first["run"]
+    script = "set -euo pipefail\n" + script[script.index('folder="$RUNNER_TEMP'):script.index("python3 -m venv")]
+    found = subprocess.run(["git", "--exec-path"], capture_output=True, text=True).stdout.strip()
+    bash = next((str(p) for p in [Path(found).parents[2] / "bin/bash.exe"] if p.is_file()), shutil.which("bash"))
+    if not bash:
+        pytest.skip("no bash here")
+    # Its own file instead of ssh: notes what it was given, then answers from the local repository.
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/gh").write_text("#!/bin/sh\necho 'github.com ssh-ed25519 AAAA'\n", newline="\n")
+    (tmp_path / "bin/ssh").write_text('#!/bin/sh\ncat "$2" > "$RUNNER_TEMP/seen"\ncat "$RUNNER_TEMP/hosts" >> "$RUNNER_TEMP/seen"\n'
+                                      'exec git-upload-pack "$REAL"\n', newline="\n")
+    for name in ("gh", "ssh"):
+        (tmp_path / "bin" / name).chmod(0o755)
+    env = {**os.environ, "RUNNER_TEMP": tmp_path.as_posix(), "PROJECT": "me/shop", "BRANCH": "main", "PROJECT_KEY": "THE KEY",
+           "REAL": (hub.root / "me/shop").as_posix()}
+    script = 'PATH="$(cd "$RUNNER_TEMP/bin" && pwd):$PATH"\n' + script + 'echo "left:${PROJECT_KEY:-}"\n'
+    done = subprocess.run([bash, "-c", script], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert "left:\n" in done.stdout and not (tmp_path / "key").exists()
+    assert (tmp_path / "seen").read_text() == "THE KEY\ngithub.com ssh-ed25519 AAAA\n"
+    assert (tmp_path / "project/shop/a.txt").read_bytes() == b"one\r\ntwo\r\n"
+    done = subprocess.run([bash, "-c", script], env={**env, "BRANCH": "none", "RUNNER_TEMP": tmp_path.as_posix()}, capture_output=True, text=True)
+    assert done.returncode == 1 and "could not be read" in done.stdout and not (tmp_path / "key").exists()
+
+
+def test_projects_in_the_cloud(hub, automation, on_repo, project):
+    assert cloud.folders_there() == [str(project)]  # not the repository
