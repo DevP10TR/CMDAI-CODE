@@ -52,7 +52,8 @@ def prepare() -> None:
     data = _settings()
     settled = {str(n) for n in data.pop("settled")}
     data.pop("address")
-    automation = au.Automation(workdir=str(_temp() / "project"), **data)
+    automation = au.Automation(workdir=str(_temp() / "project" / data.pop("folder")), **data)
+    Path(automation.workdir).mkdir(exist_ok=True)  # Git keeps no empty folders.
     au._save_automation(automation)
 
     resume = os.environ.get("RESUME", "")
@@ -101,14 +102,13 @@ def _pack(folder: Path, names: List[str]) -> None:
                 tar.add(folder / name, arcname=name)
 
 
-def run(pause_after: float = _SESSION_SECONDS) -> None:
+def use_model(data: Any) -> None:
+    """Give the agent the provider, model, address and key it was sent with."""
     from cmdai.core.settings import get_settings
 
-    data = _settings()
     provider = str(data["provider"])
     settings = get_settings()
-    # Out of the environment, or every command the agent starts would inherit it.
-    settings.config["api_keys"] = {provider: os.environ.pop("CMDAI_CLOUD_KEY", "")}
+    settings.config["api_keys"] = {provider: data["key"]}
     if data.get("address"):
         settings.config["custom_providers"] = {provider: {
             "id": provider, "name": provider, "base_url": data["address"], "default_models": [data["model"]]}}
@@ -116,6 +116,10 @@ def run(pause_after: float = _SESSION_SECONDS) -> None:
         from cmdai.core.providers import load_custom_providers
         load_custom_providers()
 
+
+def run(pause_after: float = _SESSION_SECONDS) -> None:
+    # Out of the environment, or every command the agent starts would inherit the key.
+    use_model({**_settings(), "key": os.environ.pop("CMDAI_CLOUD_KEY", "")})
     run_id = f"gh-{os.environ.get('RESUME') or os.environ['GITHUB_RUN_ID']}"
     folder = au._run_dir(run_id)
     result = au.execute_run(run_id, apply=False, pause_after=pause_after)

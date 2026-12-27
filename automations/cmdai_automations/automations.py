@@ -82,16 +82,20 @@ _CHANGES_MARKER = "WHAT CHANGED:"
 def connected_places() -> List[Tuple[str, str]]:
     """Places a run can happen, in the order the picker shows them. Every GitHub account is one."""
     from .cloud import accounts
-    return [("local", "This computer"), *((f"github:{login}", f"GitHub ({login})") for login in accounts())]
+    from .servers import servers
+    return [("local", "This computer"), *((f"github:{login}", f"GitHub ({login})") for login in accounts()),
+            *((f"server:{address}", f"Your server ({address})") for address in servers())]
 
 
 def place_of(automation: "Automation") -> str:
     from .cloud import account_of
+    if automation.where == "server":
+        return f"server:{automation.account}"
     return f"github:{account_of(automation)}" if automation.where == "github" else automation.where
 
 
 def place_label(place: str) -> str:
-    return dict(connected_places()).get(place, "GitHub (not connected)")
+    return dict(connected_places()).get(place, "Your server (not connected)" if place.startswith("server") else "GitHub (not connected)")
 
 
 @dataclass
@@ -103,7 +107,7 @@ class Automation:
     schedule: str = "manual"
     enabled: bool = True
     where: str = "local"
-    account: str = ""  # which GitHub account it runs on
+    account: str = ""  # which GitHub account or server it runs on
     provider: str = ""
     model: str = ""
     access: str = "full"
@@ -141,7 +145,7 @@ class Run:
     conflicts: List[str] = field(default_factory=list)
     check_output: str = ""
     seen: bool = False
-    remote: str = ""  # web address of a run on GitHub
+    remote: str = ""  # address of a run on GitHub or on a server
     checks_ok: bool = False
     files_at: float = 0.0  # when the project copy on GitHub last changed
 
@@ -373,14 +377,15 @@ def create_automation(name: str, prompt: str, workdir: str, schedule: str = "man
 def _check_options(options: Dict[str, Any]) -> None:
     allowed = {f.name for f in fields(Automation)} - {"id", "created_at", "next_run_at", "queued"}
     choices = {"access": ACCESS, "apply": APPLY, "conflict": CONFLICT, "files": FILES,
-               "missed": MISSED, "sync": SYNC, "where": ("local", "github")}
+               "missed": MISSED, "sync": SYNC, "where": ("local", "github", "server")}
     for key, value in options.items():
         if key not in allowed:
             raise ValueError(f"Unknown setting: {key}")
         if key in choices and value not in choices[key]:
             raise ValueError(f"Unknown value for {key}: {value}")
-    if options.get("where") == "github" and len(connected_places()) == 1:
-        raise ValueError("Connect a GitHub account first.")
+    where = options.get("where", "local")
+    if where != "local" and not any(place.startswith(f"{where}:") for place, _ in connected_places()):
+        raise ValueError("Connect a GitHub account first." if where == "github" else "Connect your server first.")
 
 
 def update_automation(automation_id: str, **changes: Any) -> Automation:
@@ -802,7 +807,7 @@ def settle_run(run_id: str, status: str) -> None:
         return
     for older in list_runs(automation.id):
         if run.remote and not older.remote:
-            continue  # GitHub never saw changes that wait on this computer.
+            continue  # GitHub and servers never saw changes that wait on this computer.
         if older.id != run_id and older.apply_state == "pending" and older.started_at <= run.started_at:
             _update_run(older.id, apply_state="superseded")
     if status == "done" and (automation.apply == "auto" or (automation.apply == "tests" and run.checks_ok)):
@@ -982,9 +987,8 @@ def detached(code: str, log_path: Path, *args: str) -> int:
         return start()
 
 
-def _spawn(run_id: str) -> None:
-    pid = detached("import sys; from cmdai_automations.automations import execute_run; execute_run(sys.argv[1])",
-                   _run_dir(run_id) / "log.txt", run_id)
+def _spawn(run_id: str, code: str = "import sys; from cmdai_automations.automations import execute_run; execute_run(sys.argv[1])") -> None:
+    pid = detached(code, _run_dir(run_id) / "log.txt", run_id)
     with _lock():
         run = get_run(run_id)
         if run is not None and run.status == "running" and not run.pid:
@@ -1059,8 +1063,8 @@ def tick(now: Optional[float] = None, spawn: bool = True) -> List[str]:
                 run.reason = "Stopped by the user." if stopping else "The run was interrupted."
             _save_run(run)
         busy = {r.automation_id for r in runs if r.status == "running"}
-        from .cloud import sent_ids
-        on_github = sent_ids()
+        from . import cloud, servers
+        away = {**cloud.sent_ids(), **servers.sent_ids()}
         for automation in list_automations():
             due = automation.next_run_at
             is_due = automation.enabled and 0 < due <= current
@@ -1069,8 +1073,8 @@ def tick(now: Optional[float] = None, spawn: bool = True) -> List[str]:
             elif not automation.queued:
                 continue
             start = automation.queued or is_due
-            if automation.where != "local" or automation.id in on_github:
-                # GitHub starts it, also until it hears that the automation moved back here.
+            if automation.where != "local" or automation.id in away:
+                # The other place starts it, also until it hears that the automation moved back here.
                 start = automation.queued = False
             elif automation.id in busy:
                 start, automation.queued = False, True  # Starts as soon as the previous run ends.

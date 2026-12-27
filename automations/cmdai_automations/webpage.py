@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import automations as au
-from . import background, cloud
+from . import background, cloud, servers
 from .choices import INTERVALS, OLD_REPEAT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
 
 PAGE = Path(__file__).resolve().parent.parent / "page"
@@ -87,12 +87,19 @@ def _list(_data: Dict[str, Any]) -> Dict[str, Any]:
 def _choices(_data: Dict[str, Any]) -> Dict[str, Any]:
     """Everything the form offers, with the same words as in the terminal."""
     places = dict(au.connected_places())
-    places["github"] = "GitHub" if len(places) == 1 else "Another GitHub account"  # Connects one first.
+    # These two connect one first.
+    places["github"] = "Another GitHub account" if cloud.accounts() else "GitHub"
+    places["server"] = "Another server" if servers.servers() else "Your own server"
     return {
         "repeat": REPEAT, "old_repeat": OLD_REPEAT, "week": WEEK, "every": INTERVALS, "access": au.ACCESS, "apply": au.APPLY,
         "where": places, "notes": VALUE_HELP, "when": split_schedule("daily 09:00"),
         "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
     }
+
+
+def _problem(a: au.Automation) -> str:
+    text = {"github": lambda: cloud.last_error(cloud.account_of(a)), "server": lambda: servers.last_error(a.account)}.get(a.where, str)()
+    return f"{'GitHub' if a.where == 'github' else 'Your server'}: {text}" if text else ""
 
 
 def _show(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -111,15 +118,17 @@ def _show(data: Dict[str, Any]) -> Dict[str, Any]:
             note = "Starts only if CMDAI CODE is open then."
         elif a.where == "github":
             note = cloud.readiness(a)
+        elif a.where == "server":
+            note = servers.readiness(a)
     return {
         "now": time.time(), "id": a.id, "enabled": a.enabled, "when": au.describe_schedule(a.schedule), "note": note,
         "next_run_at": a.next_run_at if a.enabled else 0, "once_at": once_at if a.enabled else 0,
         "values": {**{key: getattr(a, key) for key in _EDITABLE}, "where": au.place_of(a), "when": split_schedule(a.schedule)},
-        "place": au.place_label(au.place_of(a)), "problem": cloud.last_error(cloud.account_of(a)) if a.where == "github" else "",
+        "place": au.place_label(au.place_of(a)), "problem": _problem(a),
         "running": {"id": running.id, "started_at": running.started_at} if running else None,
         "waiting": {"id": waiting.id, "files": len(waiting.changed_files)} if waiting else None,
         "last": {"id": last.id, "outcome": au.outcome_text(last), "report": last.report, "changes": last.changes,
-                 "tests": last.check_output, "can_undo": last.apply_state == "applied", "web": last.remote} if last else None,
+                 "tests": last.check_output, "can_undo": last.apply_state == "applied", "web": last.remote if last.remote.startswith("https://") else ""} if last else None,
         "runs": [{"id": r.id, "when": au.format_when(r.started_at), "outcome": au.outcome_text(r),
                   "result": "Skipped" if r.status == "skipped" else f"{r.status.capitalize()}, {au.format_duration(r.seconds)}"}
                  for r in runs if r.status != "running"][:5],
@@ -175,7 +184,7 @@ def _changes(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _settings(data: Dict[str, Any]) -> Dict[str, Any]:
-    """The form as settings of an automation. GitHub is set only by ``send``."""
+    """The form as settings of an automation. Other places are set only by ``send``."""
     values = {key: data[key] for key in _EDITABLE if key in data}
     values["notify"] = bool(values.get("notify", True))
     for key in ("name", "prompt", "workdir", "provider", "model"):
@@ -218,13 +227,13 @@ def _save(data: Dict[str, Any]) -> Dict[str, Any]:
     changes = {key: value for key, value in values.items() if before[key] != value}
     if changes:
         au.update_automation(a.id, **changes)
-        _tell_github(a)
+        _tell_place(a)
     return {"id": a.id}
 
 
-def _tell_github(automation: au.Automation) -> None:
-    """Bring a change to GitHub at once, when the automation is or was there."""
-    if automation.where == "github" and cloud.accounts():
+def _tell_place(automation: au.Automation) -> None:
+    """Bring a change to GitHub or the server at once, when the automation is there."""
+    if automation.where != "local":
         cloud.sync_in_background()
 
 
@@ -232,7 +241,7 @@ def _switch(enabled: bool) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     def change(data: Dict[str, Any]) -> Dict[str, Any]:
         a = _automation(data)
         au.update_automation(a.id, enabled=enabled)
-        _tell_github(a)
+        _tell_place(a)
         return {}
     return change
 
@@ -241,6 +250,8 @@ def _run(data: Dict[str, Any]) -> Dict[str, Any]:
     a = _automation(data)
     if a.where == "github":
         cloud.start(a.id)
+    elif a.where == "server":
+        servers.start(a.id)
     else:
         au.start_run(a.id)
     return {}
@@ -249,14 +260,14 @@ def _run(data: Dict[str, Any]) -> Dict[str, Any]:
 def _stop(data: Dict[str, Any]) -> Dict[str, Any]:
     for run in au.list_runs(_automation(data).id):
         if run.status == "running":
-            cloud.stop(run.id) if run.remote else au.stop_run(run.id)
+            (servers.stop if run.remote.startswith("ssh://") else cloud.stop if run.remote else au.stop_run)(run.id)
     return {}
 
 
 def _delete(data: Dict[str, Any]) -> Dict[str, Any]:
     a = _automation(data)
     au.delete_automation(a.id)
-    _tell_github(a)
+    _tell_place(a)
     return {}
 
 
@@ -293,14 +304,16 @@ def _background(data: Dict[str, Any]) -> Dict[str, Any]:
     return {"on": background.enabled(refresh=True)}
 
 
-# ------------------------------------------------------------------ GitHub
+# ------------------------------------------------------ GitHub and servers
 
 
 def _part(_data: Dict[str, Any]) -> Dict[str, Any]:
-    """What the settings show: the start in the background and the GitHub account."""
+    """What the settings show: the start in the background, the GitHub accounts and the servers."""
     return {"background": {"supported": background.supported(), "on": background.enabled(refresh=True)},
             "accounts": [{"login": login, "repo": account["repo"], "problem": str(account.get("error") or ""),
                           "automations": [a.name for a in cloud.using(login)]} for login, account in cloud.accounts().items()],
+            "servers": [{"address": address, "problem": str(server.get("error") or ""),
+                         "automations": [a.name for a in servers.using(address)]} for address, server in servers.servers().items()],
             "new_token": cloud.NEW_TOKEN_URL, "folder": str(au.root_dir()), "explorer": os.name == "nt"}
 
 
@@ -325,8 +338,22 @@ def _connect(data: Dict[str, Any]) -> Dict[str, Any]:
     return {"repo": cloud.connect(token)}
 
 
+def _server_key(_data: Dict[str, Any]) -> Dict[str, Any]:
+    return {"line": servers.key_line()}
+
+
+def _server_connect(data: Dict[str, Any]) -> Dict[str, Any]:
+    return {"address": servers.connect(str(data.get("address") or ""))}
+
+
+def _server_disconnect(data: Dict[str, Any]) -> Dict[str, Any]:
+    servers.disconnect(str(data.get("address") or ""), move=data.get("move") is True, force=data.get("force") is True)
+    return {}
+
+
 def _preview(data: Dict[str, Any]) -> Dict[str, Any]:
-    plan = cloud.preview(_automation(data).id, str(data.get("account") or ""))
+    place, _, account = str(data.get("place") or "").partition(":")
+    plan = (servers if place == "server" else cloud).preview(_automation(data).id, account)
     return {**plan, "files": plan["files"][:1000], "count": len(plan["files"]), "skipped": plan["skipped"][:1000]}
 
 
@@ -335,7 +362,8 @@ def _send(data: Dict[str, Any]) -> Dict[str, Any]:
     a = _automation(data)
     if str(data.get("workdir") or "") != a.workdir:
         raise ValueError("The project folder changed meanwhile. Look at the files again.")
-    cloud.move_to_github(a.id, a.workdir, str(data.get("account") or ""))
+    place, _, account = str(data.get("place") or "").partition(":")
+    (servers.move_to_server if place == "server" else cloud.move_to_github)(a.id, a.workdir, account)
     return {}
 
 
@@ -344,5 +372,6 @@ _ACTIONS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "create": _create, "save": _save, "pause": _switch(False), "resume": _switch(True), "run": _run, "stop": _stop,
     "delete": _delete, "apply": _apply, "reject": _reject, "undo": _undo, "improve": _improve,
     "background": _background, "part": _part, "connect": _connect, "disconnect": _disconnect, "folder": _folder,
+    "server-key": _server_key, "server-connect": _server_connect, "server-disconnect": _server_disconnect,
     "preview": _preview, "send": _send,
 }

@@ -28,6 +28,7 @@ VALUE_HELP: Dict[str, Dict[str, str]] = {
     "where": {
         "local": "Works only while this computer is on.",
         "github": "Works also when this computer is off. Files go to a private repository.",
+        "server": "Works also when this computer is off. A rented server or your other computer, with Linux or macOS.",
     },
 }
 

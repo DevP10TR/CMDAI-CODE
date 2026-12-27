@@ -8,7 +8,7 @@
 <h1>CMDAI CODE Automations</h1>
 
 <p><strong>Tasks the agent does for you on schedule.</strong><br>
-In the terminal and in the browser, on your computer or on GitHub.</p>
+In the terminal and in the browser, on your computer, on GitHub or on your own server.</p>
 
 <p>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square" alt="Python">
@@ -65,10 +65,13 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 | This computer (Windows) | must be on, with you signed in | may be closed, if you switch that on |
 | This computer (macOS, Linux) | must be on | must be open |
 | GitHub | may be off | may be closed |
+| Your own server or other computer | may be off, the server must be on | may be closed |
 
 On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should start. You can switch it off.
 
 On GitHub the automations run in one private repository, `cmdai-code-cloud`, on your own GitHub account. Everyone signs in to their own account, and you can connect several. You sign in with an access token that you create on github.com. The link to that page already has the needed permissions selected. The login of Git on the computer is not used. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
+
+Your own server can be a rented one or your other computer that stays on. It needs Linux or macOS with SSH, Python 3.10, Git and cron. CMDAI CODE shows one line to paste there, which lets this computer in without a password. Everything on the server is in one folder, `~/.cmdai-automations`, and one line in cron. The API key of the chosen model is stored there in a file that only that user can read. The agent works with the rights of that user, so a separate user is safest. **Disconnect** removes all of it.
 
 ## How it works
 
@@ -84,6 +87,7 @@ automations/
 │   ├── automations.py               automations, schedule, runs and results
 │   ├── background.py                Windows Task Scheduler and messages
 │   ├── cloud.py, cloud_runner.py    running on GitHub
+│   ├── servers.py, server_runner.py running on an own server
 │   ├── sealed.py                    encrypting the API key for GitHub
 │   ├── choices.py                   the choices and their descriptions
 │   ├── window.py, style.py          the terminal windows

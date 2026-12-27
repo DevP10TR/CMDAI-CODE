@@ -14,6 +14,8 @@ const HELP = {
 };
 
 const ICON_BACK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6l6 6"/></svg>`;
+const ICON_GITHUB = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.500c0-1 .1-1.4-.5-2c2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.200a4.2 4.2 0 0 0-.1-3.200s-1.1-.3-3.5 1.300a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.100a4.2 4.2 0 0 0-.1 3.200A4.6 4.6 0 0 0 4 9.500c0 4.6 2.7 5.7 5.5 6c-.6.6-.6 1.2-.5 2V21"/></svg>`;
+const ICON_OUT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 7h9v9M17 7L7 17"/></svg>`;
 const ICON_NEXT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6l-6 6"/></svg>`;
 
 const ICONS = {
@@ -229,11 +231,10 @@ export function start(app) {
         </div>
         <p class="au-when">${esc(a.when)} <span class="au-left"></span></p>
         ${a.running ? `<p class="mx-sub au-running"></p>` : a.note ? `<p class="mx-sub">${esc(a.note)}${a.note.startsWith("Starts only if") ? ` <button type="button" class="au-link" data-au="settings">Change in Settings</button>` : ""}</p>` : ""}
-        ${a.problem ? `<p class="au-problem">GitHub: ${esc(a.problem)}</p>` : ""}
+        ${a.problem ? `<p class="au-problem">${esc(a.problem)}</p>` : ""}
         ${a.waiting ? `<h2 class="mx-h2 mx-h2-gap">Waiting for you</h2><div class="ag-card-group"><button type="button" class="au-row" data-au="view"><span><b>View changes</b><small>Look at them, then save or reject.</small></span><i>${plural(a.waiting.files, "file")}</i>${ICON_NEXT}</button></div>` : ""}
-        ${r ? `<h2 class="mx-h2 mx-h2-gap">Last report</h2><div class="ag-card-group"><div class="au-report assistant-md">${formatMd(report)}</div><button type="button" class="au-row au-open" data-au="chat">${ICONS.chat}<span><b>Open chat</b><small>See step by step what the agent did.</small></span>${ICON_NEXT}</button>${r.can_undo || r.web ? `<div class="au-report-foot">
-          ${r.can_undo ? `<button type="button" class="ed-action-btn" data-au="undo" title="Takes these changes out of your project again.">Undo changes</button>` : ""}
-          ${/^https:\/\//.test(r.web) ? `<a class="ed-action-btn" href="${esc(r.web)}" target="_blank" rel="noopener">Open on GitHub</a>` : ""}</div>` : ""}</div>` : ""}
+        ${r ? `<h2 class="mx-h2 mx-h2-gap">Last report</h2><div class="ag-card-group"><div class="au-report assistant-md">${formatMd(report)}</div><button type="button" class="au-row au-open" data-au="chat">${ICONS.chat}<span><b>Open chat</b><small>See step by step what the agent did.</small></span>${ICON_NEXT}</button>${/^https:\/\//.test(r.web) ? `<a class="au-row au-open" href="${esc(r.web)}" target="_blank" rel="noopener">${ICON_GITHUB}<span><b>Open on GitHub</b><small>See this run on github.com.</small></span>${ICON_OUT}</a>` : ""}${r.can_undo ? `<div class="au-report-foot">
+          <button type="button" class="ed-action-btn" data-au="undo" title="Takes these changes out of your project again.">Undo changes</button></div>` : ""}</div>` : ""}
         ${a.runs.length ? `<h2 class="mx-h2 mx-h2-gap">History</h2><div class="ag-card-group">${a.runs.map((x) => `<div class="au-row"><span><b>${esc(x.when)}</b><small>${esc(x.outcome)}</small></span><i>${esc(x.result)}</i></div>`).join("")}</div>` : ""}
         <button type="button" class="ed-action-btn danger-soft au-wide" data-au="delete">Delete</button>`;
       on("edit", () => app.openView("edit", id), box);
@@ -449,7 +450,7 @@ export function start(app) {
       try {
         const done = await ask(isNew ? "create" : "save", { ...v, id });
         if (isNew) unfinished = null;
-        if (v.where !== "local" && v.where !== saved?.where) await moveToGithub(done.id, v.where.slice(7));
+        if (v.where !== "local" && v.where !== saved?.where) await moveTo(done.id, v.where);
         if (mine === shown) app.openView("show", done.id);
       } catch (err) {
         complain(err.message);
@@ -628,24 +629,48 @@ export function start(app) {
 
   /* -------------------------------------------------------------- GitHub */
 
+  /** The project folder with its files inside, folders first. */
+  function fileTree(name, files) {
+    const root = { dirs: new Map(), files: [] };
+    for (const path of files) {
+      const parts = path.split("/");
+      const file = parts.pop();
+      let at = root;
+      for (const part of parts) {
+        if (!at.dirs.has(part)) at.dirs.set(part, { dirs: new Map(), files: [] });
+        at = at.dirs.get(part);
+      }
+      at.files.push(file);
+    }
+    const folder = (title, node) => `<div class="au-folder"><b>${FOLDER}${esc(title)}</b><div>${
+      [...node.dirs].map(([n, d]) => folder(n, d)).join("")}${node.files.map((f) => `<div>${esc(f)}</div>`).join("")}</div></div>`;
+    return folder(name, root);
+  }
+
+  const FOLDER = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/></svg>`;
+
   /** Connect if needed, show every file that would leave the computer, and send only after a yes. */
-  async function moveToGithub(id, account) {
+  async function moveTo(id, place) {
+    const own = place.startsWith("server");
     const stays = () => toast("It stays where it was. You can change that in Edit.");
     try {
-      account = account || (await connectGithub(choices.new_token));
-      if (!account) return stays();
+      if (!place.includes(":")) {
+        const account = own ? await connectServer() : await connectGithub(choices.new_token);
+        if (!account) return stays();
+        place = `${place}:${account}`;
+      }
       toast("Checking the files...");
-      const plan = await ask("preview", { id, account });
-      const list = (files) => `<div class="au-files">${files.map((f) => `<div>${esc(f)}</div>`).join("")}</div>`;
-      const yes = await dialog("Send this project to GitHub?", `
-        <p>${plural(plan.count, "file")}, ${(plan.bytes / 1048576).toFixed(1)} MB, go to ${esc(plan.repo)}, visible only to you. Your ${esc(plan.provider)} API key is stored there as an encrypted secret, and the agent can use it. A separate key only for this is safest.</p>
-        <details><summary>Files that are sent <span>${plan.count}</span></summary>${list(plan.files)}${plan.count > plan.files.length ? `<p>and ${plan.count - plan.files.length} more</p>` : ""}</details>
+      const plan = await ask("preview", { id, place });
+      const list = (files) => `<div class="au-files">${fileTree(plan.folder, files)}</div>`;
+      const yes = await dialog(`Send this project to ${own ? "your server" : "GitHub"}?`, `
+        <p>The folder <b>${esc(plan.folder)}</b> (${plural(plan.count, "file")}, ${plan.bytes < 104858 ? `${Math.ceil(plan.bytes / 1024)} KB` : `${(plan.bytes / 1048576).toFixed(1)} MB`}) goes to ${esc(plan.repo)}${own ? "" : ", visible only to you"}. Your ${esc(plan.provider)} API key is stored there ${own ? "in a file only that user can read" : "as an encrypted secret"}, and the agent can use it. A separate key only for this is safest.</p>
+        <details open><summary>Files that are sent <span>${plan.count}</span></summary>${list(plan.files)}${plan.count > plan.files.length ? `<p>and ${plan.count - plan.files.length} more</p>` : ""}</details>
         ${plan.skipped.length ? `<details><summary>Files that stay here <span>keys, passwords, very large files</span></summary>${list(plan.skipped)}</details>` : ""}`,
         [{ key: "", label: "Cancel" }, { key: "send", label: "Send", look: "primary" }]);
       if (yes !== "send") return stays();
-      toast("Sending files to GitHub...");
-      await ask("send", { id, account, workdir: plan.workdir });
-      toast("Ready. It now runs on GitHub, also when this computer is off.", "ok");
+      toast("Sending the files...");
+      await ask("send", { id, place, workdir: plan.workdir });
+      toast("Ready. It now runs there, also when this computer is off.", "ok");
     } catch (err) {
       toast(err.message, "error");
       stays();
@@ -653,6 +678,55 @@ export function start(app) {
   }
 
   const ABOUT_GITHUB = `<details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p></details>`;
+
+  /** Let this computer in to the user's server. Gives its address, or "" when nothing was connected. */
+  async function connectServer() {
+    const { line } = await ask("server-key");
+    let address = "";
+    const key = await dialog("Connect your server", `
+      <ol class="au-steps">
+        <li>Open the terminal of your server or other computer. It needs Linux or macOS, with SSH, Python 3.10, Git and cron.</li>
+        <li>Paste this line there and press <b>Enter</b>. It lets this computer in without a password.</li>
+        <li>Write below who you are there and its address.</li>
+      </ol>
+      <div class="au-line"><code>${esc(line)}</code><button type="button" class="ed-action-btn" data-copy>Copy</button></div>
+      <label class="np-field"><span>User and address</span><input type="text" class="glass-input" autocomplete="off" spellcheck="false" placeholder="me@example.com" /></label>
+      <details><summary>What happens then</summary><p>CMDAI CODE puts everything in one folder there, ~/.cmdai-automations, and adds one line to cron that looks every minute whether something should start. The agent works there with the rights of that user, so a separate user only for this is safest. If the server does not use port 22, add the port: me@example.com:2222.</p></details>`,
+      [{ key: "", label: "Cancel" }, { key: "yes", label: "Connect", look: "primary" }],
+      (overlay, close) => {
+        const go = overlay.querySelector("[data-key=yes]");
+        const input = overlay.querySelector("input");
+        const copy = overlay.querySelector("[data-copy]");
+        copy.addEventListener("click", () => navigator.clipboard.writeText(line).then(() => (copy.textContent = "Copied"), () => toast("Select the line and copy it yourself.", "error")));
+        go.disabled = true;
+        input.addEventListener("input", () => {
+          address = input.value.trim();
+          go.disabled = !address.includes("@");
+        });
+        input.addEventListener("keydown", (e) => e.key === "Enter" && !go.disabled && close("yes"));
+      });
+    if (key !== "yes") return "";
+    toast("Preparing the server. This can take a minute...");
+    const done = await ask("server-connect", { address });
+    toast(`Connected to ${done.address}.`, "ok");
+    return done.address;
+  }
+
+  async function removeServer({ address, automations }) {
+    const move = automations.length > 0;
+    const yes = await dialog(`Disconnect ${address}?`, `<p>${move ? `${plural(automations.length, "automation")} will come back to this computer: ${esc(automations.join(", "))}. ` : ""}The folder ~/.cmdai-automations and the line in cron are removed from the server.</p>`,
+      [{ key: "", label: "Cancel" }, { key: "yes", label: "Disconnect", look: "danger-soft" }]);
+    if (yes !== "yes") return;
+    try {
+      await ask("server-disconnect", { address, move });
+    } catch (err) {
+      const force = await dialog("The server could not be told", `<p>${esc(err.message)}</p><p>You can disconnect anyway. Automations that are there then keep running until you delete the folder ~/.cmdai-automations on the server.</p>`,
+        [{ key: "", label: "Cancel" }, { key: "yes", label: "Disconnect anyway", look: "danger-soft" }]);
+      if (force !== "yes") return;
+      await ask("server-disconnect", { address, move, force: true });
+    }
+    toast("Disconnected.", "ok");
+  }
 
   /** Everyone signs in to their own account. Gives its name, or "" when nothing was connected. */
   async function connectGithub(newToken) {
@@ -779,6 +853,11 @@ export function start(app) {
       <div class="ag-card-group">
         ${data.accounts.map((a, i) => row(esc(a.login), a.problem || `${a.automations.length ? plural(a.automations.length, "automation") : "No automations"} in ${a.repo}`, `<button type="button" class="ed-action-btn" data-account="${i}">Sign out</button>`)).join("")}
         ${row(data.accounts.length ? "Another account" : "No account yet", "For automations that should run when this computer is off.", button("connect", "Connect"))}
+      </div>
+      <h2 class="mx-h2 mx-h2-gap">Your servers</h2>
+      <div class="ag-card-group">
+        ${data.servers.map((s, i) => row(esc(s.address), s.problem || (s.automations.length ? plural(s.automations.length, "automation") : "No automations"), `<button type="button" class="ed-action-btn" data-server="${i}">Disconnect</button>`)).join("")}
+        ${row(data.servers.length ? "Another server" : "No server yet", "A rented server or your other computer that stays on.", button("server", "Connect"))}
       </div></div>`;
     const again = () => showSettings(box);
     const call = async (path, body) => {
@@ -796,6 +875,14 @@ export function start(app) {
       await busy(b, "", () => connectGithub(data.new_token));
       again();
     }, box);
+    on("server", async (b) => {
+      await busy(b, "", connectServer);
+      again();
+    }, box);
+    box.querySelectorAll("[data-server]").forEach((b) => b.addEventListener("click", async () => {
+      await busy(b, "", () => removeServer(data.servers[b.dataset.server]));
+      again();
+    }));
     on("folder", (b) => busy(b, "", () => ask("folder")), box);
     box.querySelectorAll("[data-account]").forEach((b) => b.addEventListener("click", async () => {
       await busy(b, "", () => signOut(data.accounts[b.dataset.account]));
@@ -809,7 +896,7 @@ export function start(app) {
       if (yes && (await busy(b, "Installing...", () => call("update", { rev: found.rev })))) toast("Updated. Reload this page to see the new version.", "ok");
     }, box);
     on("remove", async (b) => {
-      const how = await dialog("Remove automations?", "<p>This removes them and their start in the background. If you keep the ones you made, they come back when you install automations again. Those on GitHub then keep running there.</p>",
+      const how = await dialog("Remove automations?", "<p>This removes them and their start in the background. If you keep the ones you made, they come back when you install automations again. Those on GitHub or a server then keep running there.</p>",
         [{ key: "", label: "Cancel" }, { key: "all", label: "Remove and delete mine", look: "danger-soft" }, { key: "keep", label: "Remove, keep mine", look: "primary" }]);
       if (!how || !(await busy(b, "Removing...", () => call("remove", { everything: how === "all" })))) return;
       toast("Automations were removed.", "ok");

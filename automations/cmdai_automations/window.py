@@ -27,9 +27,10 @@ from textual.widgets.option_list import Option
 
 from cmdai.core import folder_window
 from cmdai.tui.modals.mcp_servers import _PromptScreen
+from cmdai.tui.widgets.helpers import copy_text_to_clipboard
 
 from . import automations as au
-from . import background, cloud
+from . import background, cloud, servers
 from .choices import INTERVALS, OLD_REPEAT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
 from .style import STYLE
 
@@ -49,7 +50,7 @@ _HELP: Dict[str, str] = {
     "every": "The time between two runs.",
     "cron": "An older kind of schedule. Choose another one under How often.",
     "time": "The time it starts. Enter lets you choose the hour and minutes.",
-    "where": "On this computer it must stay on. On GitHub it may be off.",
+    "where": "On this computer it must stay on. On GitHub or your server it may be off.",
     "model": "The AI that does the work.",
     "workdir": "The folder with the project it works on.",
     "access": "Only look, change files, or also run commands such as tests.",
@@ -153,12 +154,13 @@ class _SendModal(_ListModal):
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("[bold white]Send this project to GitHub?[/]", id="modal-title")
+                yield Static("[bold white]Send this project there?[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield OptionList(id="modal-list")
             yield Static(Text(
-                f"Goes to {self.plan['repo']}, visible only to you. Your {self.plan['provider']} API key is stored there "
-                "as an encrypted secret, and the agent can use it. A separate key only for this is safest.",
+                f"Goes to {self.plan['repo']}{'' if '@' in self.plan['repo'] else ', visible only to you'}. "
+                f"Your {self.plan['provider']} API key is stored there "
+                f"{'in a file only that user can read' if '@' in self.plan['repo'] else 'as an encrypted secret'}, and the agent can use it. A separate key only for this is safest.",
                 style=_DIM), id="automations-info")
 
     def on_mount(self) -> None:
@@ -167,7 +169,7 @@ class _SendModal(_ListModal):
         rows = [_row("Send", f"{len(files)} file{'' if len(files) == 1 else 's'}, {size:.1f} MB", id="send"), _row("Cancel", id="cancel")]
         if skipped:
             rows += [_heading("Stays here: keys, passwords or very large files")] + [_row(f) for f in skipped[:shown]]
-        rows += [_heading("Files")] + [_row(f) for f in files[:shown]]
+        rows += [_heading(f"Files in the folder {self.plan['folder']}")] + [_row(f) for f in files[:shown]]
         if len(files) > shown:
             rows.append(_row(f"and {len(files) - shown} more"))
         self.fill(rows, "send")
@@ -830,7 +832,7 @@ class _Page(ModalScreen[Any]):
     # ------------------------------------------------------------ helpers
 
     def _state(self) -> Tuple[Any, ...]:
-        github = [(name, a.get("error"), [e.get("sent_at") for e in (a.get("sent") or {}).values()]) for name, a in cloud.accounts().items()]
+        github = [(name, a.get("error"), [e.get("sent_at") for e in (a.get("sent") or {}).values()]) for name, a in [*cloud.accounts().items(), *servers.servers().items()]]
         return (github, *((r.id, r.status, r.apply_state) for r in au.list_runs()))
 
     def _refresh_if_changed(self) -> None:
@@ -840,7 +842,8 @@ class _Page(ModalScreen[Any]):
 
     def stop(self, run: au.Run) -> None:
         if run.remote:
-            self._in_background("Stopping on GitHub…", lambda: cloud.stop(run.id), lambda _: None)
+            place = servers if run.remote.startswith("ssh://") else cloud
+            self._in_background("Stopping…", lambda: place.stop(run.id), lambda _: None)
         else:
             self._try(au.stop_run, run.id)
         self.say("Stopping after the current step.")
@@ -906,6 +909,9 @@ class _Page(ModalScreen[Any]):
             self._in_background("Sending the newest files and starting on GitHub…",
                                 lambda: self._start_on_github(a.id),
                                 lambda _: self.say("Started on GitHub. You can turn this computer off."))
+        elif a.where == "server":
+            self._in_background("Sending the newest files and starting on your server…", lambda: servers.start(a.id),
+                                lambda _: self.say("Started on your server. You can turn this computer off."))
         elif self._try(au.start_run, a.id):
             self.say("Started. It keeps running if you close CMDAI CODE.")
             self.redraw()
@@ -929,7 +935,8 @@ class _Page(ModalScreen[Any]):
 def _running_text(run: au.Run) -> str:
     if not run.remote and not au.is_alive(run):
         return "Interrupted, continues in a moment"
-    return f"Running, {au.format_duration(run.seconds)}{' on GitHub' if run.remote else ''}"
+    place = " on your server" if run.remote.startswith("ssh://") else " on GitHub" if run.remote else ""
+    return f"Running, {au.format_duration(run.seconds)}{place}"
 
 
 class _Report(RichLog, can_focus=True):
@@ -1188,8 +1195,9 @@ class _DetailModal(_Page):
         elif a.where == "local" and not background.enabled():
             state.append("\nStarts only if CMDAI CODE is open then. You can change that in /settings, System, Automations."
                          if background.supported() else "\nStarts only if CMDAI CODE is open then.", style=_DIM)
-        elif a.where == "github" and cloud.readiness(a):
-            state.append(f"\n{cloud.readiness(a)}", style=_DIM)
+        elif a.where != "local":
+            ready = (servers if a.where == "server" else cloud).readiness(a)
+            state.append(f"\n{ready}" if ready else "", style=_DIM)
         self.query_one("#live", Static).update(state)
         waiting = au.pending_run(a.id)
         count = len(waiting.changed_files) if waiting else 0
@@ -1202,7 +1210,7 @@ class _DetailModal(_Page):
         self._fill_rows("last", [row for row, wanted in (
             (("undo", "Undo changes", ""), last.apply_state == "applied"),
             (("chat", "Open chat", ""), True),
-            (("web", "Open on GitHub", ""), bool(last.remote)),
+            (("web", "Open on GitHub", ""), last.remote.startswith("https://")),
         ) if wanted] if last else [])
         past = [r for r in runs if r.status != "running"][:5]
         self._fill_rows("runs", [(r.id, au.format_when(r.started_at), "Skipped" if r.status == "skipped" else
@@ -1385,8 +1393,10 @@ class AutomationFormModal(_Page):
 
     def _places(self) -> Dict[str, str]:
         places = dict(au.connected_places())
-        if self.is_new and len(places) == 1:
-            places["github"] = "GitHub (connect after creating)"
+        if self.is_new:
+            for kind, name in (("github", "GitHub"), ("server", "Your own server")):
+                if not any(place.startswith(f"{kind}:") for place in places):
+                    places[kind] = f"{name} (connect after creating)"
         elif self.values["where"] not in places:
             places[self.values["where"]] = au.place_label(self.values["where"])
         return places
@@ -1462,13 +1472,18 @@ class AutomationFormModal(_Page):
         late = self.when["repeat"] == "once" and self.is_new and not au.next_run(join_schedule(self.when))
         if self.problem or late:
             text = Text(self.problem or "This date and time have passed. Choose a later one.", style=_ERROR)
-        elif self.values["where"] != "local" and not self.is_new and cloud.last_error(self.values["where"][7:]):
-            text = Text(f"GitHub: {cloud.last_error(self.values['where'][7:])}", style=_ERROR)
+        elif self.values["where"] != "local" and not self.is_new and self._place_error():
+            text = Text(self._place_error(), style=_ERROR)
         else:
             text = Text("CMDAI CODE is improving the task and the name…" if self.busy else self.note or self.description(),
                         style=_TEXT)
         self.footer(text, "Arrows Move   Enter Choose   Tab My automations   Esc Back" if self.is_new
                     else "Arrows Move   Enter Choose   Tab New automation   Esc Back")
+
+    def _place_error(self) -> str:
+        kind, _, name = self.values["where"].partition(":")
+        text = (servers if kind == "server" else cloud).last_error(name)
+        return f"{'Your server' if kind == 'server' else 'GitHub'}: {text}" if text else ""
 
     def _complain(self, text: Any) -> None:
         self.problem = str(text)
@@ -1625,19 +1640,79 @@ class AutomationFormModal(_Page):
         def _chosen(place: Optional[str]) -> None:
             if place == "connect":
                 self._choose_connection()
+            elif place == "servers":
+                self._choose_server()
             elif place and place != "local":
                 self._go_to(place)
             elif place:
                 self._set("where", place)
 
-        self._ask(_PickModal("Where it runs", {**self._places(), "connect": "GitHub accounts..."}, self.values["where"],
+        self._ask(_PickModal("Where it runs", {**self._places(), "connect": "GitHub accounts...", "servers": "Your servers..."}, self.values["where"],
                              notes={**{place: VALUE_HELP["where"][place[:6].rstrip(":")] for place in self._places()},
-                                    "connect": "Connect a GitHub account or sign out of one."}), _chosen)
+                                    "connect": "Connect a GitHub account or sign out of one.",
+                                    "servers": "Connect a rented server or your other computer, or disconnect one."}), _chosen)
 
     def _go_to(self, place: str) -> None:
-        """Move to GitHub: to this account, or first connect one."""
-        login = place[7:]
-        self._ask_to_send(login) if login else self._choose_connection()
+        """Move to this account or server, or first connect one."""
+        if ":" in place:
+            self._ask_to_send(place)
+        else:
+            self._choose_server() if place == "server" else self._choose_connection()
+
+    def _choose_server(self) -> None:
+        ways = {"new": "Connect a server", **{f"off:{address}": f"Disconnect {address}" for address in servers.servers()}}
+        notes = {"new": VALUE_HELP["where"]["server"],
+                 **{f"off:{address}": "Its automations come back to this computer." for address in servers.servers()}}
+
+        def _chosen(how: Optional[str]) -> None:
+            if how == "new":
+                self._in_background("Preparing the key…", servers.key_line, self._ask_for_server)
+            elif how:
+                self._leave_server(how[4:])
+
+        self._ask(_PickModal("Your servers", ways, "", notes=notes), _chosen)
+
+    def _ask_for_server(self, line: str) -> None:
+        def _agreed(yes: Optional[bool]) -> None:
+            if yes:
+                copy_text_to_clipboard(line)
+                self._ask(_PromptScreen("The line is copied. Paste it there, then write user@address"), lambda address: address and self._in_background(
+                    "Preparing the server. This can take a minute…", lambda: servers.connect(address), self._server_connected))
+
+        self._ask(_QuestionModal(
+            "Connect your server",
+            "It needs Linux or macOS, with SSH, Python 3.10, Git and cron. Paste this line in its terminal. "
+            f"It lets this computer in without a password:\n\n{line}\n\n"
+            "Everything there is in one folder, ~/.cmdai-automations, and one line in cron. "
+            "The agent works with the rights of that user.", "Copy the line"), _agreed)
+
+    def _server_connected(self, address: str) -> None:
+        self.say(f"Connected to {address}.")
+        self._ask_to_send(f"server:{address}")
+
+    def _leave_server(self, address: str) -> None:
+        def _out(_: Any) -> None:
+            self._load(self._DEFAULTS)
+            self.redraw("where")
+            self.say(f"Disconnected {address}.")
+
+        def _leave(force: bool) -> str:
+            try:
+                servers.disconnect(address, move=True, force=force)
+            except cloud.CloudError as exc:
+                return str(exc)
+            return ""
+
+        def _go(force: bool) -> None:
+            self._in_background("Disconnecting…", lambda: _leave(force), lambda problem: self._ask(_QuestionModal(
+                "The server could not be told", f"{problem}\n\nYou can disconnect anyway. Automations that are there then keep running "
+                "until you delete the folder ~/.cmdai-automations on the server.", "Disconnect"),
+                lambda yes: yes and _go(True)) if problem else _out(None))
+
+        names = ", ".join(a.name for a in servers.using(address))
+        self._ask(_QuestionModal(f"Disconnect {address}?", (f"These automations come back to this computer: {names}. " if names else "")
+                                 + "The folder ~/.cmdai-automations and the line in cron are removed from the server.", "Disconnect"),
+                  lambda yes: yes and _go(False))
 
     def _choose_connection(self) -> None:
         ways = {}
@@ -1696,22 +1771,23 @@ class AutomationFormModal(_Page):
 
     def _connected(self, repo: str) -> None:
         self.say(f"Connected. Automations will use {repo}.")
-        self._ask_to_send(repo.split("/")[0])
+        self._ask_to_send(f"github:{repo.split('/')[0]}")
 
-    def _ask_to_send(self, login: str) -> None:
+    def _ask_to_send(self, place: str) -> None:
         subject = self.automation_id
+        kind, _, name = place.partition(":")
+        look, move = (servers.preview, servers.move_to_server) if kind == "server" else (cloud.preview, cloud.move_to_github)
 
         def _moved(_: Any) -> None:
             self._load(self._DEFAULTS)
             self.redraw("where")
-            self.say("Ready. It now runs on GitHub, also when this computer is off.")
+            self.say("Ready. It now runs there, also when this computer is off.")
 
         def _answered(plan: Dict[str, Any], yes: Optional[str]) -> None:
             if yes == "send":
-                self._in_background("Sending files to GitHub…",
-                                    lambda: cloud.move_to_github(subject, plan["workdir"], login), _moved)
+                self._in_background("Sending the files…", lambda: move(subject, plan["workdir"], name), _moved)
 
-        self._in_background("Checking the files…", lambda: cloud.preview(subject, login), lambda plan: self._ask(
+        self._in_background("Checking the files…", lambda: look(subject, name), lambda plan: self._ask(
             _SendModal(plan), lambda yes: _answered(plan, yes)))
 
     # ---------------------------------------------------- filled by a model
@@ -1801,7 +1877,7 @@ class AutomationFormModal(_Page):
             schedule = join_schedule(self.when)
             if schedule.startswith("once ") and not au.next_run(schedule):
                 raise ValueError("This date and time have passed. Choose a later one.")
-            if self.values["where"] != "local":
+            if self.values["where"].startswith("github"):
                 cloud.cron_for(schedule)
         except ValueError as exc:
             self._complain(exc)

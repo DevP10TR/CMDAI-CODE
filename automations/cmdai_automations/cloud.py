@@ -3,7 +3,7 @@
 One private repository holds everything and is used for nothing else:
 
     main                       workflows, settings and the agent's own code
-    project/<automation id>    latest copy of that automation's project
+    project/<automation id>    latest copy of that automation's project, in a folder with its name
 
 The project's own Git is only read. Results come back as workflow artifacts, so
 nothing on GitHub ever needs permission to write to the repository.
@@ -25,6 +25,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from . import automations as au
 from .sealed import seal
@@ -380,7 +381,7 @@ def _model_of(automation: au.Automation) -> Tuple[str, str, str, str]:
     provider = automation.provider or str(settings.config.get("default_provider") or "")
     model = automation.model or str(settings.config.get("default_model") or "")
     if provider in _LOCAL_PROVIDERS or not model:
-        raise CloudError("This model runs on your computer. Pick an online model for GitHub.")
+        raise CloudError("This model runs on your computer. Pick an online model.")
     key = settings.get_api_key(provider)
     if not key:
         raise CloudError(f"There is no API key for {provider}. Add it in /models first.")
@@ -416,11 +417,19 @@ def preview(automation_id: str, login: str = "") -> Dict[str, Any]:
     if login not in accounts():
         raise CloudError("GitHub is not connected.")
     cron_for(automation.schedule)
+    return {**plan_for(automation_id), "repo": accounts()[login]["repo"], "account": login}
+
+
+def plan_for(automation_id: str) -> Dict[str, Any]:
+    """The files and the key that would leave this computer."""
+    automation = au.get_automation(automation_id)
+    if automation is None:
+        raise CloudError("That automation no longer exists.")
     provider = _model_of(automation)[0]
     send, skipped = files_to_send(automation)
     folder = Path(automation.workdir)
-    return {"files": send, "skipped": skipped, "provider": provider, "repo": accounts()[login]["repo"], "account": login,
-            "workdir": automation.workdir, "bytes": sum((folder / rel).stat().st_size for rel in send)}
+    return {"files": send, "skipped": skipped, "provider": provider,
+            "workdir": automation.workdir, "folder": folder_name(automation.workdir), "bytes": sum((folder / rel).stat().st_size for rel in send)}
 
 
 def move_to_github(automation_id: str, workdir: str, login: str = "") -> None:
@@ -433,7 +442,16 @@ def move_to_github(automation_id: str, workdir: str, login: str = "") -> None:
         state.setdefault("approved", {})[automation_id] = {"account": login, "workdir": workdir}
         _save_state(state)
     au.update_automation(automation_id, where="github", account=login)
+    from . import servers
+    if automation_id in servers.sent_ids():
+        servers.sync()
     sync(automation_id)
+
+
+def folder_name(workdir: str) -> str:
+    """The folder on GitHub that holds the project: named like the one on this computer."""
+    name = re.sub(r'[\x00-\x1f\\/:]', "", Path(workdir).name).strip()
+    return "project" if name.lower() in ("", ".", "..", ".git") else name
 
 
 def _signature(automation: au.Automation) -> str:
@@ -503,6 +521,12 @@ class _Store:
         return self.git("commit-tree", tree, "-m", message, *(["-p", parent] if parent else [])).decode().strip()
 
 
+def _runnable(project: Path) -> set:
+    """Windows has no executable bit, but scripts need theirs on Linux."""
+    listed = au._git(["ls-files", "-s", "-z"], project, check=False).decode("utf-8", "surrogateescape")
+    return {row.partition("\t")[2] for row in listed.split("\0") if row.startswith("100755")}
+
+
 def _snapshot(store: _Store, automation: au.Automation) -> str:
     """Tree id of the project as it goes to GitHub."""
     project = Path(automation.workdir)
@@ -512,13 +536,12 @@ def _snapshot(store: _Store, automation: au.Automation) -> str:
             source = Path(tmp)
             au._extract_commit(project, source)
         names = files_to_send(automation, source)[0]
-        # Windows has no executable bit, but scripts need theirs on Linux.
-        listed = au._git(["ls-files", "-s", "-z"], project, check=False).decode("utf-8", "surrogateescape")
-        runnable = {row.partition("\t")[2] for row in listed.split("\0") if row.startswith("100755")}
+        runnable = _runnable(project)
         shas = store.blobs(source, names)
         if len(shas) != len(names):
             raise CloudError("The project changed while it was being sent. It will be sent again.")
-        return store.tree({n: ("100755" if n in runnable else "100644", s) for n, s in zip(names, shas)})
+        folder = folder_name(automation.workdir)
+        return store.tree({f"{folder}/{n}": ("100755" if n in runnable else "100644", s) for n, s in zip(names, shas)})
 
 
 def _runner_files() -> List[Tuple[Path, List[str]]]:
@@ -561,6 +584,7 @@ def _settings_for(automation: au.Automation, settled: List[str]) -> Tuple[Dict[s
         "apply": automation.apply, "check": automation.check,
         "max_minutes": automation.max_minutes, "provider": provider, "model": model, "address": address,
         "settled": settled, "schedule": automation.schedule, "enabled": automation.enabled,
+        "folder": folder_name(automation.workdir),
     }, key
 
 
@@ -590,9 +614,11 @@ _moving: Dict[str, Tuple[str, float]] = {}
 def _files_due(automation: au.Automation, sent: Dict[str, Any], now: bool) -> str:
     """The signature to send, or "" when nothing new should go yet."""
     signature = _signature(automation)
-    if signature == sent.get("files"):
+    # Copies sent before the project had its own folder there are sent again.
+    old = sent.get("folder") != folder_name(automation.workdir)
+    if signature == sent.get("files") and not old:
         return ""
-    if now or not sent:
+    if now or old:
         return signature
     if automation.sync == "manual":
         return ""
@@ -641,7 +667,8 @@ def sync(now: str = "") -> bool:
 def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: str, problems: List[str]) -> bool:
     account = state["accounts"][login]
     repo, sent = str(account["repo"]), account.setdefault("sent", {})
-    elsewhere = {i for i, on in sent_ids(state).items() if on != login}
+    from . import servers
+    elsewhere = {i for i, on in sent_ids(state).items() if on != login} | set(servers.sent_ids())
     changed: Dict[str, Dict[str, Any]] = {}
     github: Optional[GitHub] = None
     store: Optional[_Store] = None
@@ -661,7 +688,7 @@ def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: 
         before = dict(sent.get(automation.id) or {})
         try:
             if automation.id in elsewhere:
-                raise CloudError("it could not leave the other GitHub account yet. It is tried again.")
+                raise CloudError("it could not leave its previous place yet. It is tried again.")
             if (state.get("approved") or {}).get(automation.id) != {"account": login, "workdir": automation.workdir}:
                 raise CloudError("the folder changed. Choose GitHub under Where it runs again to agree to its files.")
             files = _files_due(automation, before, now in ("all", automation.id))
@@ -684,7 +711,7 @@ def _sync_account(state: Dict[str, Any], login: str, home: Dict[str, str], now: 
                     commit = git.commit(tree, "Project files")
                     git.git("push", "-q", "--force", git.url, f"{commit}:refs/heads/project/{automation.id}")
                     git.git("update-ref", f"refs/sent/{automation.id}", commit)
-                entry.update(tree=tree, files=files, sent_at=time.time())
+                entry.update(tree=tree, files=files, folder=folder_name(automation.workdir), sent_at=time.time())
             changed[automation.id] = {"entry": entry, "settings": settings, "workflow": workflow}
         except (CloudError, RuntimeError, OSError, ValueError) as exc:
             problems.append(f"{automation.name}: {exc}")
@@ -750,44 +777,71 @@ def _cell(text: Any, limit: int = 90) -> str:
     return re.sub(r"([\\`*_\[\]<>|#~!&@])", r"\\\1", line)
 
 
+def _logo(line: str, blue: str) -> str:
+    """The logo of CMDAI CODE inside a cloud."""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 36" width="176" height="132" fill="none" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="CMDAI Code Cloud">
+  <path stroke="{line}" stroke-width="2.4" d="M12.5 33.5a9.7 9.7 0 0 1-1.6-19.2A13.6 13.6 0 0 1 36.6 12.7a10.5 10.5 0 0 1-1.1 20.8Z"/>
+  <g transform="translate(14.7 11.3) scale(.78)" stroke-width="2.8">
+    <path stroke="{line}" d="M20.6 7L12 2L3.4 7V17L12 22L20.6 17"/>
+    <path stroke="{blue}" d="M16 10L12 7.7L8.2 9.9V14.1L12 16.3L16 14"/>
+  </g>
+</svg>
+"""
+
+
 def _readme(settings: List[Dict[str, Any]]) -> str:
     """The front page of the repository."""
     rows = []
     for item in sorted(settings, key=lambda i: str(i.get("name")).lower()):
         when = au.describe_schedule(str(item.get("schedule") or "manual")) if item.get("enabled", True) else "Paused"
-        rows.append(f"| **{_cell(item.get('name'))}** | {_cell(when)} | {_cell(item.get('prompt'))} "
-                    f"| {_cell(str(item.get('model')).rsplit('/', 1)[-1])} "
+        folder = str(item.get("folder") or "")
+        project = f"[📁 {_cell(folder)}](../../tree/project/{item['id']}/{quote(folder)})" if folder else ""
+        rows.append(f"| **{_cell(item.get('name'))}**<br>{_cell(item.get('prompt'))} | {_cell(when)} | {project} "
+                    f"| {_cell(au.ACCESS.get(str(item.get('access')), ''))} | {_cell(str(item.get('model')).rsplit('/', 1)[-1])} "
                     f"| [Open](../../actions/workflows/{item['id']}.yml) |")
-    table = "\n".join(["| Name | When it runs | What it does | AI model | Runs |", "| --- | --- | --- | --- | --- |", *rows]) \
+    table = "\n".join(["| Automation | When it runs | Project | What it may do | AI model | Runs |",
+                       "| --- | --- | --- | --- | --- | --- |", *rows]) \
         if rows else "No automations here yet. Create one in CMDAI CODE with `/automations`."
-    return f"""# CMDAI Code Cloud
+    return f"""<div align="center">
 
-Your automations from [CMDAI CODE](https://github.com/DevP10TR/CMDAI-CODE) run here, also when your computer is off.
-Only you can see this repository.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="CMDAI Code Cloud logo" width="176">
+</picture>
+
+<h1>CMDAI Code Cloud</h1>
+
+<p><strong>Your automations run here, also when your computer is off.</strong><br>
+Only you can see this repository. It is made by <a href="https://github.com/DevP10TR/CMDAI-CODE">CMDAI CODE</a>.</p>
+
+</div>
 
 ## Automations
 
 {table}
 
+Open a project to see the copy of your files that the agent works on.
+
 ## How it works
 
-1. At the set time GitHub starts the automation on its own machine.
-2. The agent works on a copy of your project and saves the result under **Runs**.
-3. CMDAI CODE downloads the result the next time it is open and shows you the changes.
+1. **Start.** At the set time GitHub starts the automation on its own machine. It can be some minutes late.
+2. **Work.** The agent works on a copy of the project. Your files do not change.
+3. **Result.** The next time CMDAI CODE is open, it downloads the result and shows you the changes.
 
-To change, pause or delete an automation, open `/automations` in CMDAI CODE.
-Changes made here by hand are overwritten.
+> [!NOTE]
+> To change, pause or delete an automation, open `/automations` in CMDAI CODE. Changes made here by hand are overwritten.
 
-## What is in this repository
+## What is where
 
 | Place | What it holds |
 | --- | --- |
+| 📁 Projects in the table above | The project folders, each on its own `project/…` branch |
 | `automations/` | The settings of every automation |
 | `.github/workflows/` | When each automation starts |
 | `runner/` | The part of CMDAI CODE that does the work |
-| `project/…` branches | Copies of the projects the agent works on |
 
-Times are those of the computer the automation was made on. Your API key is not in the files. It is an encrypted secret.
+Files with keys and passwords stay on your computer. Your API key is stored as an encrypted secret, not in the files.
+Times are those of the computer the automation was made on.
 """
 
 
@@ -825,6 +879,8 @@ def _publish(store: _Store, changed: Dict[str, Dict[str, Any]], gone: List[str])
                 except ValueError:
                     continue
         entries["README.md"] = ("100644", store.text(_readme(listed)))
+        for name, line, blue in (("dark", "#fff", "#3b82f6"), ("light", "#18181b", "#2563eb")):
+            entries[f"assets/logo-{name}.svg"] = ("100644", store.text(_logo(line, blue)))
         tree = store.tree(entries)
         if tree == store.git("rev-parse", f"{parent}^{{tree}}").decode().strip():
             return
@@ -839,10 +895,11 @@ def _publish(store: _Store, changed: Dict[str, Dict[str, Any]], gone: List[str])
 
 
 def moving() -> bool:
-    """Whether an automation still has to arrive on GitHub or leave it."""
-    if not accounts():
-        return False
-    return {a.id: account_of(a) for a in au.list_automations() if a.where == "github"} != sent_ids()
+    """Whether an automation still has to arrive at another place or leave it."""
+    from . import servers
+    if servers.moving():
+        return True
+    return bool(accounts()) and {a.id: account_of(a) for a in au.list_automations() if a.where == "github"} != sent_ids()
 
 
 def sync_in_background() -> None:
@@ -851,25 +908,29 @@ def sync_in_background() -> None:
 
 def sync_on_exit() -> None:
     """Send the last changes after CMDAI CODE closes, without making it wait."""
-    if accounts() and (moving() or any(a.where == "github" and a.sync == "auto" for a in au.list_automations())):
+    from . import servers
+    if (accounts() or servers.servers()) and (moving() or any(a.where != "local" and a.sync == "auto" for a in au.list_automations())):
         sync_in_background()
 
 
 def sync_everything() -> None:
-    try:
-        sync()  # Also takes away what left GitHub.
-    except (CloudError, TimeoutError):
-        pass  # Kept in the state and shown in /automations.
+    from . import servers
+    for place in (sync, servers.sync):
+        try:
+            place()  # Also takes away what left.
+        except (CloudError, TimeoutError):
+            pass  # Kept in the state and shown in /automations.
     for automation in au.list_automations():
-        if automation.where == "github" and automation.sync == "auto":
+        if automation.where != "local" and automation.sync == "auto":
             try:
-                sync(automation.id)
+                (sync if automation.where == "github" else servers.sync)(automation.id)
             except (CloudError, TimeoutError):
                 pass
 
 
 def delete_everything() -> None:
-    """Delete every automation here and on GitHub, and sign out of GitHub."""
+    """Delete every automation here, on GitHub and on servers, and sign out everywhere."""
+    from . import servers
     automations = au.list_automations()
     if any(r.status == "running" and not r.remote for r in au.list_runs()):
         raise CloudError("An automation is working right now. Stop it first.")
@@ -887,6 +948,8 @@ def delete_everything() -> None:
         au.delete_automation(automation.id)
     for login in accounts():
         disconnect(login)
+    for address in servers.servers():
+        servers.disconnect(address, move=True)
     au._rmtree(au.root_dir())
 
 
@@ -1037,6 +1100,14 @@ def _unpack(archive: bytes, run: au.Run) -> None:
             if info.file_size > _MAX_RESULT_BYTES:
                 raise CloudError("The result is too large to download.")
             packed = outer.read(info)
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile) as exc:
+        run.status, run.reason = "failed", f"The result from GitHub could not be read: {exc}"[:500]
+        return
+    _unpack_result(packed, run)
+
+
+def _unpack_result(packed: bytes, run: au.Run) -> None:
+    try:
         with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as tar:
             members = {m.name: m for m in tar.getmembers() if m.isfile()}
             if sum(m.size for m in members.values()) > _MAX_RESULT_BYTES:
@@ -1062,8 +1133,8 @@ def _unpack(archive: bytes, run: au.Run) -> None:
                 if status != "D":
                     au._write_bytes(folder / "new" / rel, new or b"")
                 files.append({"path": rel, "status": status})
-    except (KeyError, ValueError, AttributeError, TypeError, OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
-        run.status, run.reason = "failed", f"The result from GitHub could not be read: {exc}"[:500]
+    except (KeyError, ValueError, AttributeError, TypeError, OSError, EOFError, tarfile.TarError) as exc:
+        run.status, run.reason = "failed", f"The result could not be read: {exc}"[:500]
         return
     run.status = data.get("status") if data.get("status") in ("done", "failed", "stopped") else "failed"
     for key in ("reason", "report", "check_output"):
@@ -1081,8 +1152,10 @@ _fetched_at = 0.0
 
 
 def update() -> None:
-    """Everything the open app does for GitHub, in one background step."""
+    """Everything the open app does for GitHub and the servers, in one background step."""
     global _fetched_at
+    from . import servers
+    servers.update()
     if not accounts():
         return
     try:
