@@ -225,8 +225,8 @@ def test_scrolling_back_down_reaches_the_real_end(make_app):
             last.finish(1.0, 5, 1.0)
             _wheel(chat, events.MouseScrollDown, 8)
             await pilot.pause(0.3)
+            await _until(pilot, lambda: chat.scroll_y == chat.max_scroll_y)
             assert app.auto_scroll_enabled
-            assert chat.scroll_y == chat.max_scroll_y
             assert last.footer_widget.region.bottom <= chat.region.bottom
             # Reading above is never interrupted.
             _wheel(chat, events.MouseScrollUp, 5)

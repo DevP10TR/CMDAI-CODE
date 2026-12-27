@@ -3037,7 +3037,6 @@ class WorkerMixin:
                                                 )
                                             except Exception:
                                                 pass
-                                        sub_rendered[0] = len("".join(sub_chunks))
                                         setattr(task, "_live_tool_name", "")
                                         setattr(task, "_live_tool_arg", "")
 

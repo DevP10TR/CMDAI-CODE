@@ -13,7 +13,7 @@ Run it fully offline with local GGUF models, or plug in the cloud provider you a
 <p>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square" alt="Python 3.10+"></a>
   <a href="https://github.com/ggml-org/llama.cpp"><img src="https://img.shields.io/badge/Local-GGUF%20%2F%20llama.cpp-3b82f6?style=flat-square" alt="llama.cpp"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Personal%20%2F%20Non--Commercial-52525b?style=flat-square" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available%2C%20no%20resale-52525b?style=flat-square" alt="License"></a>
 </p>
 
 <p>
@@ -31,13 +31,31 @@ Run it fully offline with local GGUF models, or plug in the cloud provider you a
 
 ## Install
 
+Download the installer, read it, then run it.
+
 **Windows (PowerShell)**, no Git or Node.js needed:
+
+```powershell
+irm https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.ps1 -OutFile install.ps1
+notepad install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+**Linux / macOS** (needs Git and Python 3.10+):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh -o install.sh
+less install.sh
+bash install.sh
+```
+
+The installer checks every Python package against a fixed SHA-256 checksum. On Windows it asks before it changes your PATH, and it does not start the program.
+
+Or in one line, without reading it first:
 
 ```powershell
 irm https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.ps1 | iex
 ```
-
-**Linux / macOS:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash
@@ -178,7 +196,7 @@ You can change the shortcuts in `/settings`.
 cmdai code --update
 ```
 
-This updates the CLI, and the web UI too if you have it installed. It never installs the web UI for you.
+It shows the new version and the list of changes, then asks. Nothing is installed without your yes (`--yes` skips the question). It covers the CLI, and the web UI too if you have it installed.
 
 ### Channels and single components
 
@@ -200,7 +218,7 @@ The installers take the same options:
 ```
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/main/install.sh | bash -s -- --component all --channel demo
+bash install.sh --component all --channel demo
 ```
 
 ## Project structure
@@ -222,8 +240,25 @@ CMDAI-CODE/
     └── mcp/               Model Context Protocol client
 ```
 
+## Security
+
+- **Web UI and `--serve`** answer only requests that carry a secret token. `cmdai code --web` opens the browser with it; the plain address answers `401`. For `--serve`, pass the printed token with `--token` or `CMDAI_SERVER_TOKEN`.
+- **API keys** are kept in the password store of your system (for example Windows Credential Manager). Without one they stay in a file only you can read, and the app warns you. `cmdai code --doctor` shows where they are.
+- **`/tunnel`** gives remote access to your files and commands to anyone who has the link and the PIN. Do not share them.
+- **GitHub Copilot sign-in** appears only when you set your own OAuth app in `CMDAI_GITHUB_COPILOT_CLIENT_ID`.
+
 ## License
 
-Personal and non-commercial use. See [LICENSE](LICENSE) for the full terms.
+CMDAI CODE is **source-available, not open source**: the code is public, but reselling it is not allowed.
 
-Copyright (c) 2026 DevP10TR. All Rights Reserved.
+| | |
+| :--- | :--- |
+| Use it for free, privately and at work | ✅ |
+| Read the code and change your own copy | ✅ |
+| Fork it to send a change here as a Pull Request | ✅ |
+| Publish your own version somewhere else | ❌ |
+| Sell it, charge for access or put it in your product | ❌ |
+
+What you make with CMDAI CODE is yours. The full terms are in [LICENSE](LICENSE), and [CONTRIBUTING.md](CONTRIBUTING.md) explains how to send a change.
+
+Copyright (c) 2026 DevP10TR.

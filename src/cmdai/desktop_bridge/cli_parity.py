@@ -212,7 +212,7 @@ def register_cli_parity(
         model = req.model or str(cfg.get("default_model") or "")
         if not provider or not model:
             raise HTTPException(status_code=400, detail="No model selected")
-        api_key = str((cfg.get("api_keys") or {}).get(provider) or "") or mgr.get_api_key(provider)
+        api_key = mgr.get_api_key(provider)
         workdir = str(state["workdir"])
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
@@ -308,22 +308,22 @@ def register_cli_parity(
 
     @app.get("/api/oauth/accounts")
     def oauth_accounts() -> Dict[str, Any]:
-        from cmdai.core.oauth import OAUTH_PROVIDER_SPECS, get_oauth_manager
+        from cmdai.core.oauth import get_oauth_manager, oauth_providers
         return {
             "ok": True,
             "accounts": [a.to_public_dict() for a in get_oauth_manager().list_accounts()],
             "providers": [
                 {"id": pid, "name": str(s.get("name") or pid), "flow": str(s.get("flow") or "")}
-                for pid, s in OAUTH_PROVIDER_SPECS.items()
+                for pid, s in oauth_providers().items()
             ],
         }
 
     @app.post("/api/oauth/connect")
     async def oauth_connect(payload: Dict[str, Any]) -> Dict[str, Any]:
         """Runs the same flow as `/oauth` in the TUI; sign-in opens on this PC."""
-        from cmdai.core.oauth import OAUTH_PROVIDER_SPECS, get_oauth_manager
+        from cmdai.core.oauth import get_oauth_manager, oauth_providers
         pid = str(payload.get("provider") or "")
-        if pid not in OAUTH_PROVIDER_SPECS:
+        if pid not in oauth_providers():
             raise HTTPException(status_code=404, detail="Unknown OAuth provider")
         mgr = get_oauth_manager()
         if pid == "openrouter_oauth":

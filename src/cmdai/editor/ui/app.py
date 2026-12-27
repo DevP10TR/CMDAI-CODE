@@ -291,7 +291,7 @@ class CMDAIEditorApp(App[None]):
                 yield DiagnosticTextArea("", id="code-area",
                                          show_line_numbers=True,
                                          soft_wrap=False)
-                yield EditorFileDiffPane(self.root_dir, id="diff-pane", classes="hidden")
+                yield self._diff_pane()
                 yield EmptyEditorWelcome(id="empty-welcome", classes="hidden")
 
                 yield BottomPanel(self.root_dir, id="bottom-panel",
@@ -300,6 +300,10 @@ class CMDAIEditorApp(App[None]):
         yield InAppDropdownMenu(id="inapp-dropdown")
 
         yield PromptOverlay(id="prompt-overlay")
+
+    def _diff_pane(self) -> EditorFileDiffPane:
+        """The review sheet. The automations put their own one here."""
+        return EditorFileDiffPane(self.root_dir, id="diff-pane", classes="hidden")
 
     def on_mount(self) -> None:
         self.title = "CMDAI CODE Editor"

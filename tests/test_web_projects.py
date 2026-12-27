@@ -4,9 +4,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
-
-from cmdai.desktop_bridge import server
+from conftest import web_client
 
 
 @pytest.fixture
@@ -16,7 +14,7 @@ def env(tmp_path, monkeypatch):
     for name in ("main", "second"):
         (apps / name).mkdir(parents=True)
         (apps / name / "package.json").write_text("{}")
-    return apps, lambda: TestClient(server.create_app(app_root=apps / "main", workdir=apps / "main"))
+    return apps, lambda: web_client(app_root=apps / "main", workdir=apps / "main")
 
 
 def test_folder_picker_lists_folders_only(env):
@@ -57,7 +55,7 @@ def test_added_and_removed_projects_survive_restart(tmp_path, monkeypatch):
         main.mkdir(parents=True)
 
         def start():
-            return TestClient(server.create_app(app_root=main, workdir=main))
+            return web_client(app_root=main, workdir=main)
 
         def names(c):
             return [p["name"] for p in c.get("/api/projects").json()["projects"]]

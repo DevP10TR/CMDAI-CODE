@@ -1,13 +1,11 @@
 import asyncio
 import json
 
-from fastapi.testclient import TestClient
-
+from conftest import web_client
 from rich.text import Text
 
 from cmdai.core.branding import START_LOGOS, get_start_logo
 from cmdai.core.settings import SettingsManager
-from cmdai.desktop_bridge.server import create_app
 from cmdai.tui.app import CMDAICodeTUI
 from cmdai.tui.modals.settings import SettingsModal
 
@@ -69,7 +67,7 @@ def test_chat_image_serves_only_project_pictures(tmp_path):
     (project / "a b.png").write_bytes(b"\x89PNG")
     (project / "secret.txt").write_text("x")
     (tmp_path / "outside.png").write_bytes(b"\x89PNG")
-    client = TestClient(create_app(workdir=project))
+    client = web_client(workdir=project)
     status = lambda path: client.get("/api/image", params={"path": str(path)}).status_code
     assert status("a b.png") == status(project / "a b.png") == 200
     assert status("secret.txt") == status("missing.png") == 404

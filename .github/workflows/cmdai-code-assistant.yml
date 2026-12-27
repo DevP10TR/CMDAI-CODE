@@ -1,0 +1,74 @@
+name: CMDAI CODE Assistant (coming soon)
+
+# COMING SOON: still being built, so it is OFF. To turn it on: Settings -> Secrets and variables -> Actions.
+#   Secrets:   OPENROUTER_API_KEY  the key (never write it in a file)
+#   Variables: CMDAI_BOT_MODEL     a model ID from openrouter.ai/models
+#              CMDAI_BOT_ENABLED   true
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+  issue_comment:
+    types: [created]
+
+# Each job asks for more only where it needs it.
+permissions:
+  contents: read
+
+jobs:
+  pr-review:
+    # Pull requests from forks get no secrets, so the review could not run there.
+    if: >-
+      vars.CMDAI_BOT_ENABLED == 'true' && vars.CMDAI_BOT_MODEL != '' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install CMDAI CODE
+        run: pip install --require-hashes -r requirements.lock
+      - name: Run Automated PR Review
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOT_MODEL: ${{ vars.CMDAI_BOT_MODEL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python cmdai.py code ci review --provider openrouter --model "$BOT_MODEL" --base "origin/$BASE_REF" --post --max-budget-usd 0.50
+
+  mention-assistant:
+    # The agent runs commands, so only people trusted with this repository may start it.
+    if: >-
+      vars.CMDAI_BOT_ENABLED == 'true' && vars.CMDAI_BOT_MODEL != '' &&
+      github.event_name == 'issue_comment' &&
+      contains(github.event.comment.body, '@cmdai-code') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install CMDAI CODE
+        run: pip install --require-hashes -r requirements.lock
+      - name: Run @cmdai-code Task
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          BOT_MODEL: ${{ vars.CMDAI_BOT_MODEL }}
+          # Passed as data on stdin. Pasted into the script, a comment could run commands.
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          printf '%s' "$COMMENT_BODY" | python cmdai.py code run --provider openrouter --model "$BOT_MODEL" --format json --max-turns 12 --max-budget-usd 1.00

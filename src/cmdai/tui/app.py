@@ -664,6 +664,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._update_terminal_title()
         self.set_timer(0.6, self._maybe_show_update_notice)
         self.set_timer(3.0, self._maybe_auto_update_check)
+        self.set_timer(1.5, self._maybe_warn_about_plain_keys)
         self._refresh_hero_version()
         self._refresh_hero_version_live()
         self._refresh_session_tabs()
@@ -673,6 +674,7 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             pass
         self.apply_appearance_settings()
         self.set_timer(0.8, self._prefetch_models_background)
+        self.set_timer(1.2, self._start_automations)
         if getattr(self, "_startup_resume_session", ""):
             self.set_timer(0.15, self._apply_startup_resume)
 
@@ -682,6 +684,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
             for idx, m in enumerate(modals):
                 is_top = idx == len(modals) - 1
                 want_vis = "visible" if is_top else "hidden"
+                if not is_top and getattr(m, "STAYS_VISIBLE", False):
+                    continue  # A full-screen page remains behind its own pickers.
                 if is_top:
                     if hasattr(m, "_stack_saved_bg"):
                         m.styles.background = m._stack_saved_bg

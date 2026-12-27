@@ -55,9 +55,16 @@ function resolvePython() {
     console.error('[>] Installing Python dependencies (this can take a few minutes)...');
     runSetup(
         venv,
-        ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '-r', path.join(rootDir, 'requirements.txt')],
+        ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--require-hashes', '-r', path.join(rootDir, 'requirements.lock')],
         'Installing Python dependencies'
     );
+    // Voice dictation is optional: some systems have no build of it.
+    const voice = spawnSync(
+        venvPython,
+        ['-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--require-hashes', '-r', path.join(rootDir, 'requirements-voice.lock')],
+        { stdio: 'ignore', windowsHide: true }
+    );
+    if (voice.status !== 0) console.error('[!] Voice dictation is not available on this system. Everything else works.');
     return venv;
 }
 

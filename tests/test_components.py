@@ -126,6 +126,9 @@ def test_plan_skips_component_with_no_changes(tmp_path):
     rel.mkdir(parents=True)
     exe = "cmdai-web.exe" if sys.platform == "win32" else "cmdai-web"
     (rel / exe).write_bytes(b"binary")
+    marker = tmp_path / comps.get_component("automations").marker
+    marker.parent.mkdir(parents=True)
+    marker.write_text("")
     with patch.object(comps, "needs_update", return_value=(False, 0)):
         plan = comps.plan_actions(str(tmp_path), {"cli": "stable", "web_ui": "stable"})
     assert all(p["action"] == "skip" for p in plan)
@@ -212,12 +215,16 @@ def web_repo(tmp_path, monkeypatch):
     releases = MagicMock()
     releases.get_display_version.return_value = "v1"
 
+    def update(**kw):
+        offer = updater.check_update(str(app), releases_module=releases, **kw)
+        return updater.run_update(str(app), releases_module=releases, offer=offer, **kw)
+
     def publish(text):
         (origin / "web" / "ui" / "app.js").write_text(text)
         _git(origin, "commit", "-qam", text)
 
     return SimpleNamespace(app=app, page=app / "web" / "ui" / "app.js", builds=builds, publish=publish,
-                           update=lambda **kw: updater.run_update(str(app), releases_module=releases, **kw))
+                           update=update)
 
 
 def test_update_skips_a_web_ui_that_is_not_installed(web_repo):

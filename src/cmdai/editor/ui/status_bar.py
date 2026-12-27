@@ -207,7 +207,7 @@ class EditorStatusBar(Horizontal):
         self.query_one("#status-diag", Static).update(diag)
 
         self.query_one("#status-info", Static).update(
-            Text("E edit  ·  R revert  ·  Esc back", style="#6e7681")
+            Text(getattr(self, "diff_hints", "E edit  ·  R revert  ·  Esc back"), style="#6e7681")
         )
 
     def clear_diff(self) -> None:

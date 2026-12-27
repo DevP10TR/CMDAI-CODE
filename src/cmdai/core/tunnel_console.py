@@ -43,6 +43,7 @@ _tunnel_spec.loader.exec_module(_tunnel_mod)
 TRYCLOUDFLARE_RE = _tunnel_mod.TRYCLOUDFLARE_RE
 find_cloudflared = _tunnel_mod.find_cloudflared
 get_rust_web_binary = _tunnel_mod.get_rust_web_binary
+start_web_host = _tunnel_mod.start_web_host
 render_qr_unicode = _tunnel_mod.render_qr_unicode
 
 
@@ -391,6 +392,7 @@ def main() -> int:
                 app_root = os.path.abspath(os.path.join(_THIS_DIR, "..", "..", ".."))
                 bridge_script = os.path.join(app_root, "src", "cmdai", "desktop_bridge", "server.py")
                 env = os.environ.copy()
+                env["CMDAI_BRIDGE_TOKEN"] = token
                 env["PYTHONPATH"] = _SRC_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
                 bridge_proc = subprocess.Popen(
                     [
@@ -409,27 +411,18 @@ def main() -> int:
                 deadline = time.time() + 12.0
                 while time.time() < deadline:
                     try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{bridge_port}/api/bootstrap", timeout=1.0) as r:
+                        ready_req = urllib.request.Request(
+                            f"http://127.0.0.1:{bridge_port}/api/bootstrap",
+                            headers={"X-CMDAI-Token": token},
+                        )
+                        with urllib.request.urlopen(ready_req, timeout=1.0) as r:
                             if r.status < 500:
                                 break
                     except Exception:
                         time.sleep(0.25)
 
                 web_port = _pick_free_port()
-                web_cmd = [
-                    rust_web,
-                    "--host", "127.0.0.1",
-                    "--port", str(web_port),
-                    "--backend", f"127.0.0.1:{bridge_port}",
-                    "--token", token,
-                ]
-                if args.pin:
-                    web_cmd += ["--pin", args.pin]
-                web_proc = subprocess.Popen(
-                    web_cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                web_proc = start_web_host(rust_web, web_port, bridge_port, token, pin=args.pin)
                 time.sleep(0.35)
                 local_url = f"http://127.0.0.1:{web_port}"
             else:

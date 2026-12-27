@@ -7,6 +7,7 @@ from typing import List, Tuple
 
 def run_doctor() -> int:
     import psutil
+    from . import secret_store
     from .branding import get_hero_logo, get_plain_logo
     from .providers import PROVIDERS_CATALOG, load_custom_providers
     from .resource_limits import get_dynamic_context_limit
@@ -58,7 +59,8 @@ def run_doctor() -> int:
     active_loader = str(cfg.get("active_loader", "cpu") or "cpu").upper()
     flash_attn = bool(cfg.get("flash_attn", True))
     kv_type = str(cfg.get("kv_cache_type", "auto") or "auto")
-    use_kr = bool(cfg.get("settings", {}).get("use_system_keyring", False))
+    use_kr = bool(cfg.get("settings", {}).get("use_system_keyring", True)) and secret_store.available()
+    key_warning = settings.key_storage_warning()
 
     def_prov = str(cfg.get("default_provider", "local_gguf") or "local_gguf")
     def_mod = str(cfg.get("default_model", "") or "(not set)")
@@ -170,7 +172,8 @@ def run_doctor() -> int:
             ("[#58a6ff]·[/]", "Default Provider", _esc(def_prov)),
             ("[#58a6ff]·[/]", "Default Model", f"{_esc(def_mod_disp)} [dim](L_ctx: {dyn_limit:,} tokens)[/]"),
             ("[#58a6ff]·[/]", "GGUF Runtime", f"loader={_esc(active_loader)} · flash_attn={'ON' if flash_attn else 'OFF'} · kv={_esc(kv_type)}"),
-            ("[#58a6ff]·[/]", "API Keyring", "ON (Windows Credential Manager)" if use_kr else "[dim]OFF (config.json / env)[/]"),
+            ("[#58a6ff]·[/]", "API Keyring", "ON (system password store)" if use_kr else "[dim]OFF (config.json / env)[/]"),
+            *([("[#d29922]![/]", "API Keys", _esc(key_warning))] if key_warning else []),
             ("[#7ee787]✔[/]" if v_ready else "[#d29922]![/]", "Voice Dictation", f"{_esc(v_prov)}:{_esc(v_mod)} ({_esc(v_lang)}) — " + ("[#7ee787]Ready[/]" if v_ready else "[#d29922]Not installed / no key[/]")),
         ])
 

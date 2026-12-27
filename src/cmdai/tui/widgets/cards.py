@@ -1,41 +1,33 @@
 from __future__ import annotations
 
-import difflib
 import html
-import json
 import os
 import re
 import time
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from rich.markdown import Markdown
 from rich.text import Text
-from textual import events, on
-from textual.app import ComposeResult
-from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.message import Message
-from textual.widgets import Button, Static, TextArea
+from textual import events
+from textual.containers import Vertical
+from textual.widgets import Static
 
 from ...agent.render import (
     render_command_output,
     render_edit_diff_opencode,
-    render_edit_diff_side_by_side,
     render_tool_header,
     strip_internal_markup,
 )
 from ...core.capabilities import clean_model_name
 from ...core.live_code import canonical_tool_name as _canonical_tool_name
 
-from .helpers import get_lexer_for_path, is_api_error_message, copy_text_to_clipboard, subprocess_run_copy, SPINNER_INTERVAL
+from .helpers import get_lexer_for_path, is_api_error_message, SPINNER_INTERVAL
 
-from .user_card import _ActionStatic, UserMessageCard, ClickableMessage
+from .user_card import _ActionStatic
 from .thinking_block import LoadingBlock, ThinkingBlock
 from .history_window import FreezableTurn
 from .live_tool import LiveToolIndicator
 from .step_group import FOLDED_CLASS, StepGroup
-from .todo_bar import TodoPreviewBar
 from .streaming_markdown import SelectableMarkdownStatic, StreamingMarkdownView, _normalize_status_emojis
 
 
@@ -464,6 +456,7 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                         or ex_norm.startswith(norm_tgt)
                     )
                     if matches:
+                        self._count_live_tokens(existing_b, live_text)
                         if target and (not ex_raw or (len(target) > len(ex_raw) and not target.rstrip().endswith(("…", "...")))):
                             existing_b.target = target
                             try:
@@ -501,6 +494,8 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                     # Known before the row exists: "npm run" and "npm run build" are two calls.
                     self._announced_idx[(low_name, norm_tgt)] = call_idx
                 self.add_tool(tool_name, target, allow_concurrent=True, announced=True)
+                if self.tool_blocks:
+                    self._count_live_tokens(self.tool_blocks[-1], live_text)
                 if low_name in ("write", "edit") and live_text:
                     self._store_live_code(tool_name, target, live_text)
                 return
@@ -593,6 +588,12 @@ class AssistantTurnCard(FreezableTurn, Vertical):
             str(tool_name or "").lower().strip(),
             str(target or "").strip().lower(),
         )
+
+    @staticmethod
+    def _count_live_tokens(block: Any, live_text: str) -> None:
+        """Let the token bar grow while the arguments of a tool still stream in."""
+        size = len(str(live_text or "")) + len(str(getattr(block, "target", "") or ""))
+        block._token_chars = max(int(getattr(block, "_token_chars", 0) or 0), size)
 
     def _store_live_code(self, tool_name: str, target: str, code: str) -> None:
         text = str(code or "")
@@ -1645,7 +1646,6 @@ class AssistantTurnCard(FreezableTurn, Vertical):
     def update_pre_tool_content(self, text: str) -> None:
         """Update the text widget positioned above a currently-running server tool."""
         w = getattr(self, "_pre_tool_body_widget", None)
-        import re
         text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if w is not None and text.strip():
             self._last_finalized_text = text.strip()
@@ -1664,7 +1664,6 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                     pass
 
     def update_last_body(self, text: str) -> None:
-        import re
         text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text.strip():
             # Empty final text must not wipe a body that still holds streamed
@@ -1685,7 +1684,6 @@ class AssistantTurnCard(FreezableTurn, Vertical):
         self.finish_running_tools()
         if self.loading_block and not self.loading_block.is_finished:
             self.loading_block.finish()
-        import re
         text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             return
@@ -1793,7 +1791,6 @@ class AssistantTurnCard(FreezableTurn, Vertical):
         self.raw_text = ""
 
     def _render_body(self, text: str) -> None:
-        import re
         text = strip_internal_markup(str(text or ""), keep_thinking=False).strip()
         if not text:
             if self.current_body_widget is not None:
@@ -2043,7 +2040,7 @@ class AssistantTurnCard(FreezableTurn, Vertical):
             if gen_text.strip():
                 out_cnt = max(1, len(gen_text) // 4)
                 is_estimated = True
-                if tok_s <= 0 and self.elapsed > 0:
+                if tok_s <= 0 and self.elapsed > 0.05:  # A reopened chat has no real time.
                     tok_s = out_cnt / self.elapsed
 
         if tokens_in > 0:
@@ -2889,7 +2886,6 @@ class ToolBlock(Vertical):
                     float(getattr(self, "subagent_thinking_elapsed", 0.0) or 0.0), p_think
                 )
             tool = str(getattr(progress, "current_tool", "") or "")
-            arg = str(getattr(progress, "tool_arg", "") or "")
             thought = str(getattr(progress, "thought", "") or getattr(progress, "thinking", "") or "")
             # Only a Thinking event may replace the reasoning text. Token and
             # tool progress also carry assistant text, and using it overwrote

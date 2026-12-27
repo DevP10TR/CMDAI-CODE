@@ -5,9 +5,8 @@ module is just the data layer: reading the block with defaults filled in,
 persisting changes, and answering the two questions the app asks - "is a check
 due?" and "how old is the last one?".
 
-Automatic updates mean a `git pull` the user did not ask for, so the default
-is off; when it is on, a detected update is installed without any prompt and
-without any notification. The startup check runs on every launch.
+`auto_update` opens the list of changes by itself when the startup check finds
+something. It never installs without a yes. The check runs on every launch.
 
 `last_check` is stored rather than inferred, because "have we checked recently"
 has to survive a restart to be worth anything.

@@ -361,6 +361,8 @@ class CommandsMixin:
             "/rules": self._cmd_rules,
             "/agents": self._cmd_rules,
             "/loop": self._cmd_loop,
+            "/automations": self._cmd_automations,
+            "/automation": self._cmd_automations,
             "/loader": self._cmd_loader,
             "/exit": self._cmd_quit,
         }
@@ -605,6 +607,77 @@ class CommandsMixin:
         self._start_loop_ui_lock()
         self._feedback(f"Loop started ({job.schedule_spec}). Press Esc twice to stop.", title="Loop")
         self._tick_loop_scheduler()
+
+    def _cmd_automations(self, arg: str = "") -> None:
+        from ...core import automations_part as part
+
+        if not part.ready():
+            self.notify("Automations are not installed yet. Press Enter to install them.", title="Automations")
+            self._cmd_settings("sys_automations_install")
+            return
+        window = part.load("window")
+        window.use_style(self)
+        self.push_screen(window.AutomationsModal(self.workdir, self.current_provider, self.current_model_id))
+
+    def _start_automations(self) -> None:
+        self._automations_busy = False
+        self._automations_greeted = False
+        self._check_automations()
+        self.set_interval(20.0, self._check_automations)
+
+    def _check_automations(self) -> None:
+        """Start due automations and report finished ones, off the UI thread."""
+        from ...core import automations_part as part
+
+        if self._automations_busy or not part.ready():
+            return
+        automations = part.load("automations")
+        if not (automations.root_dir() / "items").is_dir():
+            return
+        self._automations_busy = True
+
+        def _work() -> None:
+            finished: List[Any] = []
+            try:
+                automations.tick()
+                try:
+                    part.load("cloud").update()
+                except Exception:
+                    import logging
+                    logging.exception("GitHub automations check failed")
+                finished = automations.unseen_runs()
+            except Exception:
+                import logging
+                logging.exception("Automations check failed")
+            finally:
+                self._automations_busy = False
+            if finished:
+                try:
+                    self.call_from_thread(self._report_automations, finished)
+                except RuntimeError:
+                    pass  # The app closed meanwhile; they stay unseen.
+
+        threading.Thread(target=_work, daemon=True, name="cmdai-automations").start()
+
+    def _report_automations(self, runs: List[Any]) -> None:
+        from ...core import automations_part as part
+
+        if not part.ready():
+            return
+        store, window = part.load("automations"), part.load("window")
+
+        if not self._automations_greeted:
+            if len(self.screen_stack) > 1 or self.is_generating:
+                self.set_timer(3.0, self._check_automations)
+                return
+            self._automations_greeted = True
+            window.use_style(self)
+            self.push_screen(window.AutomationNoticeModal(runs))
+        elif not part.load("background").supported():
+            # Windows has already shown its own message.
+            for run in runs[:3]:
+                self.notify(f"{store.outcome_text(run)}. Open /automations", title=run.name, timeout=6.0)
+        store.mark_seen([r.id for r in runs])
 
     def _cmd_custom(self, arg: str = "") -> None:
         from ..modals.custom_commands import CustomCommandsModal
@@ -1395,7 +1468,9 @@ class CommandsMixin:
                 except Exception:
                     pass
 
-        self.push_screen(SettingsModal(), _on_settings_closed)
+        # A setting's id opens the window on that row.
+        item = arg if str(arg).startswith("sys_") else ""
+        self.push_screen(SettingsModal("system" if item else "appearance", item), _on_settings_closed)
 
 
     def _cmd_summarize(self, arg: str = "") -> None:
@@ -1491,8 +1566,8 @@ class CommandsMixin:
     def _check_for_updates(self, silent_if_current: bool = False) -> None:
         """Look for newer GitHub Releases or commits on the configured channel.
 
-        With `auto_update` on, a detection is installed right away and NOTHING
-        is reported: no badge, no toast. That is the whole point of the switch.
+        With `auto_update` on, the list of changes opens by itself instead of a
+        toast. Installing always needs a yes.
         """
         from ...core.releases import get_bundled_release, get_display_version, get_release_list, get_releases
         from ...core.updater import check_remote_commits_behind, get_current_branch, resolve_app_root
@@ -1527,10 +1602,8 @@ class CommandsMixin:
                         self.call_from_thread(self.notify, "CMDAI CODE is up to date.", timeout=2.5)
                     return
 
-                # Hand off to the silent installer before any UI is touched.
-                if ucfg.get("auto_update"):
-                    self._pending_update_badge = ""
-                    self._run_silent_update(app_root)
+                if ucfg.get("auto_update") and silent_if_current:
+                    self.call_from_thread(self._cmd_update, "", True)
                     return
 
                 if branch_diff:
@@ -1564,11 +1637,24 @@ class CommandsMixin:
         threading.Thread(target=_work, daemon=True).start()
 
 
+    def _maybe_warn_about_plain_keys(self) -> None:
+        """Say once per set of files that API keys are kept as plain text."""
+        try:
+            files = self.settings.plain_text_key_files()
+            if not files or files == self.settings.config.get("key_warning_shown"):
+                return
+            self.notify(self.settings.key_storage_warning(), title="API keys",
+                        severity="warning", timeout=12.0, markup=False)
+            self.settings.config["key_warning_shown"] = files
+            self.settings.save_config()
+        except Exception:
+            pass
+
     def _maybe_auto_update_check(self) -> None:
         """Startup check, gated on the user's own settings.
 
         Runs on every launch (see is_check_due). When `auto_update` is ON the
-        check ends in a silent install instead of a notification.
+        check ends in the list of changes and a question.
         """
         try:
             from ..modals.update_settings import is_check_due
@@ -1577,58 +1663,14 @@ class CommandsMixin:
         except Exception:
             pass
 
-    def _run_silent_update(self, app_root: str) -> bool:
-        """Install pending updates without telling the user anything.
-
-        `auto_update` means "just do it": no progress window, no toast, no
-        badge. Whatever is already current is skipped by the updater itself, so
-        calling this on every start costs a `git fetch` and nothing else.
-        """
-        from ...core.components import component_channel, default_update_names, list_components
-        from ...core.updater import run_update
-
-        if getattr(self, "_update_running", False) or getattr(self, "is_generating", False):
-            return False
-        try:
-            channels = {c.name: component_channel(self.settings, c.name)
-                        for c in list_components()}
-        except Exception:
-            channels = {"cli": "stable", "web_ui": "stable"}
-
-        class _SilentReporter:
-            def step(self, label, work_fn, min_time=1.0, timeout=300.0, header="", gap=0):
-                return work_fn()
-
-            def message(self, text):
-                pass
-
-            def finish(self, text):
-                pass
-
-        try:
-            self._update_running = True
-            try:
-                run_update(
-                    app_root,
-                    reporter=_SilentReporter(),
-                    components=default_update_names(app_root),
-                    channels=channels,
-                )
-            finally:
-                self._update_running = False
-        except Exception:
-            return False
-        return True
-
-
     def _cmd_releases(self, arg: str = "") -> None:
         self.push_screen(ReleasesModal(), lambda _: None)
 
 
-    def _cmd_update(self, arg: str = "") -> None:
-        """/update -> the same update `cmdai code --update` runs.
+    def _cmd_update(self, arg: str = "", at_start: bool = False) -> None:
+        """/update -> show what is new, ask, then run the same update `cmdai code --update` runs.
 
-        Both go through core.updater.run_update, so they cannot drift apart.
+        `at_start` keeps quiet when there is nothing to offer. Both go through core.updater.run_update, so they cannot drift apart.
         The only difference is who draws the steps: the terminal animator on the
         CLI, a progress window here. Nothing on this path may print - escape
         codes on stdout land inside the rendered frame.
@@ -1640,8 +1682,8 @@ class CommandsMixin:
             save_component_channel,
         )
         from ...core.releases import write_pending_notice
-        from ...core.updater import run_update, resolve_app_root
-        from ..modals.update import TuiReporter, UpdateProgressModal
+        from ...core.updater import check_update, resolve_app_root, run_update
+        from ..modals.update import TuiReporter, UpdateOfferModal, UpdateProgressModal
         from ..modals.update_settings import save_update_config
 
         if getattr(self, "_update_running", False):
@@ -1681,19 +1723,49 @@ class CommandsMixin:
                 channels = {"cli": "stable", "web_ui": "stable"}
 
         app_root = resolve_app_root(getattr(self.settings, "base_dir", None))
-        modal = UpdateProgressModal()
+        names = default_update_names(app_root)
         self._update_running = True
-        self.push_screen(modal, lambda _: None)
 
-        def _run() -> None:
+        def _check() -> None:
+            try:
+                offer = check_update(app_root, components=names, channels=channels)
+            except Exception as exc:
+                self.call_from_thread(self._finish_update, None, str(exc))
+                return
+            self.call_from_thread(_ask, offer)
+
+        def _ask(offer: Any) -> None:
+            if not offer.items:
+                self._update_running = False
+                if offer.error and not at_start:
+                    self.notify(offer.error, title="Update", severity="error", timeout=6.0)
+                elif not at_start:
+                    self.notify(f"CMDAI CODE is up to date ({offer.version_before}).", timeout=3.0)
+                return
+            self.push_screen(UpdateOfferModal(offer), lambda yes: _answer(offer, bool(yes)))
+
+        def _answer(offer: Any, yes: bool) -> None:
+            if not yes:
+                self._update_running = False
+                return
+            if self.is_generating:
+                self._update_running = False
+                self.notify("Finish the current turn before updating.", severity="warning", timeout=3.0)
+                return
+            modal = UpdateProgressModal()
+            self.push_screen(modal, lambda _: None)
+            threading.Thread(target=_run, args=(offer, modal), daemon=True).start()
+
+        def _run(offer: Any, modal: Any) -> None:
             reporter = TuiReporter(self, modal)
             try:
                 result = run_update(
                     app_root,
                     reporter=reporter,
                     on_updated=write_pending_notice,
-                    components=default_update_names(app_root),
+                    components=names,
                     channels=channels,
+                    offer=offer,
                 )
             except Exception as e:
                 reporter.message(f"[#f85149]Update failed: {e}[/]")
@@ -1701,7 +1773,9 @@ class CommandsMixin:
                 return
             self.call_from_thread(self._finish_update, result, "")
 
-        threading.Thread(target=_run, daemon=True).start()
+        if not at_start:
+            self.notify("Checking for updates...", timeout=2.0)
+        threading.Thread(target=_check, daemon=True).start()
 
 
     def _finish_update(self, result: Any, error: str) -> None:
@@ -1714,7 +1788,7 @@ class CommandsMixin:
             self.notify("Update failed. See the window for details.",
                         severity="error", timeout=6.0)
             return
-        if result.changed:
+        if result.changed or result.cli_updated:
             self.notify(f"{result.summary} - restart CMDAI CODE to run the new code.",
                         timeout=8.0)
         else:

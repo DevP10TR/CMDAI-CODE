@@ -6,15 +6,24 @@ Please read through this guide before submitting contributions. It outlines how 
 
 ---
 
-## 1. Intellectual Property & Licensing Agreement
+## 1. How it works
 
-CMDAI CODE is governed by a custom non-commercial license (see [LICENSE](LICENSE)). All intellectual property, architecture, code, trademarks, and associated materials remain exclusively my property (**DevP10TR**).
+You cannot change the project directly, and you do not need to. Instead:
 
-By submitting a Pull Request or contributing code to this repository, you explicitly certify and agree that:
-1. **Authorship:** You are the original author of the code you submit, or you have explicit authorization and legal rights to submit it.
-2. **Inbound Licensing:** Once merged, any code you submit becomes part of the CMDAI CODE software and is governed by the project's [LICENSE](LICENSE).
-3. **Grant of Rights:** You grant me (**DevP10TR**) a perpetual, worldwide, non-exclusive, royalty-free, transferable license to use, modify, adapt, build upon, and manage your contributions as part of this project.
-4. **Non-Commercial Terms:** You understand that this project cannot be commercially sold or monetized by third parties without my prior written consent.
+1. You make your own copy of the repository on GitHub (a **fork**).
+2. You change the code in your copy.
+3. You send me the change as a **Pull Request**. I look at it and decide whether to merge it.
+
+Once merged, your change is part of CMDAI CODE and everyone gets it with the next update.
+
+### Licensing
+
+CMDAI CODE is source-available under its own [LICENSE](LICENSE): everyone may use it for free and change their own copy, nobody may sell it, and changes are published only here. A fork is fine for preparing a Pull Request, but not as a separate version of the program.
+
+By opening a Pull Request you confirm that:
+1. **Authorship:** You wrote the code, or you have the right to submit it.
+2. **Your rights:** You keep the copyright to your contribution.
+3. **License to me:** You give me (**DevP10TR**) the license described in section 3(c) of the [LICENSE](LICENSE). It lets me use and distribute your contribution as part of CMDAI CODE, also under a different license in the future, including commercially.
 
 ---
 
@@ -54,9 +63,11 @@ By submitting a Pull Request or contributing code to this repository, you explic
      ```
 3. Install project dependencies and testing tools:
    ```bash
-   pip install -r requirements.txt
-   pip install pytest
+   pip install --require-hashes -r requirements.lock
+   pip install --no-deps -e .
+   pip install pytest pytest-asyncio httpx2
    ```
+   After changing the dependencies in `pyproject.toml`, regenerate both lock files with the commands at the top of `requirements.lock` and `requirements-voice.lock`.
 
 ---
 

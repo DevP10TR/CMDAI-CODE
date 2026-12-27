@@ -36,3 +36,6 @@ bin/cloudflared*
 bin/llama-vulkan/
 app/usage_stats.json
 .cmdaicode/
+
+# The optional automations part; its code lives on the "automations" branch.
+/automations/

@@ -33,14 +33,21 @@ _SRC_DIR = _APP_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
+from cmdai.desktop_bridge.automations_api import register_automations, start_when_due
 from cmdai.desktop_bridge.cli_parity import register_cli_parity
+from cmdai.core.local_auth import (
+    BRIDGE_TOKEN_ENV,
+    foreign_request_reason,
+    new_token,
+    token_from_headers,
+    tokens_match,
+)
 from cmdai.core.capabilities import (
     clean_model_name,
     cycle_order,
@@ -287,7 +294,7 @@ def _build_providers_payload(settings_mgr: SettingsManager, force_refresh: bool 
         {
             "dp": cfg.get("default_provider"),
             "dm": cfg.get("default_model"),
-            "ak": sorted((cfg.get("api_keys") or {}).keys()),
+            "ak": settings_mgr.configured_key_ids(),
             "cm": cfg.get("custom_models"),
             "cp": cfg.get("custom_providers"),
             "md": (cfg.get("agent") or {}).get("mode"),
@@ -305,7 +312,6 @@ def _build_providers_payload(settings_mgr: SettingsManager, force_refresh: bool 
     ):
         return _PROVIDERS_CACHE["payload"]
 
-    api_keys = cfg.get("api_keys") or {}
     custom_models = cfg.get("custom_models") or {}
     load_custom_providers()
 
@@ -317,7 +323,7 @@ def _build_providers_payload(settings_mgr: SettingsManager, force_refresh: bool 
     cfg_active_model = str(cfg.get("default_model") or "")
 
     for pid, pinfo in PROVIDERS_CATALOG.items():
-        key_val = str(api_keys.get(pid) or "")
+        key_val = settings_mgr.get_api_key(pid)
         raw_models: List[str] = []
         if pid == "local_gguf":
             raw_models = list(gguf_files) or ["(No .gguf weights found in models/)"]
@@ -415,7 +421,6 @@ def _build_providers_payload(settings_mgr: SettingsManager, force_refresh: bool 
                     }
                 )
 
-        key_val = str(api_keys.get(pid) or "")
         providers_list.append(
             {
                 "id": pid,
@@ -782,6 +787,10 @@ class GeneralSettingsReq(BaseModel):
     auto_copy_selection: Optional[bool] = None
     enable_thinking_animation: Optional[bool] = None
     hide_context_on_type: Optional[bool] = None
+    enable_teams: Optional[bool] = None
+    enable_worktree: Optional[bool] = None
+    auto_compact_threshold: Optional[int] = None
+    trim_history: Optional[bool] = None
     check_on_start: Optional[bool] = None
     auto_update: Optional[bool] = None
     interval_hours: Optional[int] = None
@@ -842,6 +851,10 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
         "auto_copy_selection": bool(set_cfg.get("auto_copy_selection", True)),
         "enable_thinking_animation": bool(set_cfg.get("enable_thinking_animation", True)),
         "hide_context_on_type": bool(set_cfg.get("hide_context_on_type", True)),
+        "enable_teams": bool(set_cfg.get("enable_teams", True)),
+        "enable_worktree": bool(set_cfg.get("enable_worktree", False)),
+        "auto_compact_threshold": int((cfg.get("session") or {}).get("auto_compact_threshold") or 97),
+        "trim_history": bool((cfg.get("session") or {}).get("trim_history", True)),
         # Updates are checked on every start; only auto_update is configurable.
         "auto_update": bool(upd_cfg.get("auto_update", False)),
         "cli_repo_path": default_cli_path,
@@ -855,8 +868,9 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
 
 
 def _load_merged_settings(workdir: Path, resolved_root: Path) -> SettingsManager:
-    """Load global Desktop config while inheriting API keys & custom providers from CLI/project configs."""
+    """Load global Desktop config while inheriting custom providers from CLI/project configs."""
     mgr = SettingsManager(str(resolved_root))
+    mgr.migrate_api_keys()
     cfg = mgr.config
     res_norm = resolved_root.resolve()
     candidates = [workdir, resolved_root.parent / "CMDAI CODE"]
@@ -870,7 +884,7 @@ def _load_merged_settings(workdir: Path, resolved_root: Path) -> SettingsManager
             other = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
             if not isinstance(other, dict):
                 continue
-            for section in ("api_keys", "custom_models", "custom_providers", "provider_urls"):
+            for section in ("custom_models", "custom_providers", "provider_urls"):
                 other_sec = other.get(section)
                 if not isinstance(other_sec, dict):
                     continue
@@ -887,17 +901,19 @@ def _load_merged_settings(workdir: Path, resolved_root: Path) -> SettingsManager
     return mgr
 
 
-def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) -> FastAPI:
+def create_app(
+    app_root: Optional[Path] = None,
+    workdir: Optional[Path] = None,
+    *,
+    auth_token: str,
+) -> FastAPI:
+    """Build the backend. Every request must carry `auth_token`."""
+    if not auth_token:
+        raise ValueError("The web UI backend needs an access token.")
     resolved_root = (app_root or _APP_ROOT).resolve()
     resolved_workdir = (workdir or resolved_root).resolve()
 
     app = FastAPI(title="CMDAI CODE Desktop Bridge", version="1.0.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     @app.middleware("http")
     async def _no_cache_ui(request, call_next):
@@ -906,6 +922,17 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         if p == "/" or p.endswith((".js", ".css", ".html")):
             response.headers["Cache-Control"] = "no-store, must-revalidate"
         return response
+
+    # Added last, so it runs before everything else. This backend edits files
+    # and runs commands, so no path is exempt, the static files included.
+    @app.middleware("http")
+    async def _require_token(request, call_next):
+        reason = foreign_request_reason(request.headers)
+        if reason:
+            return JSONResponse({"error": reason}, status_code=403)
+        if not tokens_match(token_from_headers(request.headers), auth_token):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        return await call_next(request)
 
     state: Dict[str, Any] = {
         "app_root": resolved_root,
@@ -1135,7 +1162,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
     def get_capabilities_endpoint(model: str = Query(...), provider: str = Query("")) -> Dict[str, Any]:
         wd: Path = state["workdir"]
         mgr = _load_merged_settings(wd, resolved_root)
-        api_key = str((mgr.config.get("api_keys") or {}).get(provider) or "")
+        api_key = mgr.get_api_key(provider)
         cap = get_model_capability(model, provider, api_key=api_key, timeout=0.6)
         has_t = bool(cap.thinking)
         return {
@@ -1157,7 +1184,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         wd: Path = state["workdir"]
         mgr = _load_merged_settings(wd, resolved_root)
         cfg = mgr.config or {}
-        api_key = str((cfg.get("api_keys") or {}).get(provider_id) or "")
+        api_key = mgr.get_api_key(provider_id)
         custom_models = (cfg.get("custom_models") or {}).get(provider_id) or []
         from cmdai.core.providers import fetch_remote_models
 
@@ -1809,6 +1836,27 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         parent = ("/" if os.name == "nt" else None) if at_root else _norm_ws_path(target.parent)
         return {"ok": True, "path": _norm_ws_path(target), "parent": parent, "dirs": dirs}
 
+    @app.post("/api/fs/ask")
+    def ask_for_folder(start: str = Body(default="", embed=True)) -> Dict[str, Any]:
+        """The folder window of the File Explorer, on the computer CMDAI CODE runs on."""
+        from cmdai.core.folder_window import ask_folder
+
+        folder = ask_folder(start)
+        if folder is None:
+            raise HTTPException(status_code=400, detail="The File Explorer window can't be opened on this computer")
+        return {"folder": _norm_ws_path(folder) if folder else ""}
+
+    @app.post("/api/fs/create")
+    def create_folder(path: str = Body(embed=True)) -> Dict[str, Any]:
+        target = Path(path).expanduser()
+        if not target.is_absolute():
+            raise HTTPException(status_code=400, detail="Choose where to create the folder")
+        try:
+            target.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Couldn't create the folder: {exc.strerror}")
+        return {"folder": _norm_ws_path(target)}
+
     @app.get("/api/project/details")
     def project_details(path: Optional[str] = None) -> Dict[str, Any]:
         wd: Path = state["workdir"]
@@ -1973,7 +2021,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         if req.model:
             mgr.config["default_model"] = req.model
         if req.api_key is not None and req.provider and req.api_key.strip():
-            mgr.config.setdefault("api_keys", {})[req.provider] = req.api_key.strip()
+            mgr.set_api_key(req.provider, req.api_key.strip())
         if req.base_url is not None and req.provider:
             mgr.set_provider_base_url(req.provider, req.base_url)
         if req.confirm_exit is not None:
@@ -1984,6 +2032,14 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             mgr.config.setdefault("settings", {})["enable_thinking_animation"] = bool(req.enable_thinking_animation)
         if req.hide_context_on_type is not None:
             mgr.config.setdefault("settings", {})["hide_context_on_type"] = bool(req.hide_context_on_type)
+        if req.enable_teams is not None:
+            mgr.config.setdefault("settings", {})["enable_teams"] = bool(req.enable_teams)
+        if req.enable_worktree is not None:
+            mgr.config.setdefault("settings", {})["enable_worktree"] = bool(req.enable_worktree)
+        if req.auto_compact_threshold is not None:
+            mgr.config.setdefault("session", {})["auto_compact_threshold"] = max(50, min(99, int(req.auto_compact_threshold)))
+        if req.trim_history is not None:
+            mgr.config.setdefault("session", {})["trim_history"] = bool(req.trim_history)
         if req.cli_repo_path is not None:
             mgr.config.setdefault("settings", {})["cli_repo_path"] = req.cli_repo_path.strip()
         if req.check_on_start is not None:
@@ -2027,7 +2083,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             mgr.config.setdefault("generation", {})["reasoning_level"] = req.reasoning_level
         new_key = (req.api_key or "").strip()
         if new_key:
-            mgr.config.setdefault("api_keys", {})[req.provider] = new_key
+            mgr.set_api_key(req.provider, new_key)
         mgr.save_config()
         if not new_key:
             # Picking a model changes no list. Asking every provider again took seconds.
@@ -2330,7 +2386,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
     def _preferred_shell() -> str:
         try:
             sm_set = SettingsManager(state["workdir"])
-            return str((sm_set.get("shell") or "")).strip()
+            return str((sm_set.get("terminal") or {}).get("shell") or "").strip()
         except Exception:
             return ""
 
@@ -2738,7 +2794,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         cfg = settings_mgr.config or {}
         provider = req.provider or str(cfg.get("default_provider") or "openrouter")
         model = req.model or str(cfg.get("default_model") or "deepseek/deepseek-r1:free")
-        api_key = str((cfg.get("api_keys") or {}).get(provider) or "")
+        api_key = settings_mgr.get_api_key(provider)
         session_id = req.session_id or f"desktop_{uuid.uuid4().hex[:8]}"
 
         pinfo = PROVIDERS_CATALOG.get(provider)
@@ -3151,7 +3207,6 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
 
                         _b_eng.add_listener(_on_browser_ev)
                         try:
-                            max_steps_cfg = int((cfg.get("agent") or {}).get("max_iterations") or 50)
                             final = runtime.run_turn(
                                 ctx_prefix + req.prompt,
                                 on_token=lambda tok: loop.call_soon_threadsafe(q.put_nowait, ("token", {"text": tok})),
@@ -3162,7 +3217,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
                                 on_subagent_event=_on_subagent_event,
                                 on_shot_captured=_on_shot_captured,
                                 on_context=lambda n: loop.call_soon_threadsafe(q.put_nowait, ("context", {"messages": n})),
-                                max_steps=max(15, max_steps_cfg),
+                                max_steps=0,
                                 images=saved_image_paths,
                             )
                         finally:
@@ -3724,9 +3779,31 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "releases": rels[:15],
         }
 
+    @app.get("/api/update/check")
+    async def api_update_check() -> Dict[str, Any]:
+        """What an update would install. Installs nothing."""
+        from cmdai.core.updater import check_update
+
+        offer = await asyncio.to_thread(check_update, str(resolved_root))
+        state["update_offer"] = offer
+        return {
+            "ok": not offer.error,
+            "error": offer.error,
+            "available": bool(offer.items),
+            "title": offer.title,
+            "version_before": offer.version_before,
+            "lines": offer.lines(),
+            "approve": offer.approved,
+        }
+
     @app.post("/api/update/run")
-    async def api_update_run() -> Dict[str, Any]:
+    async def api_update_run(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Install the offer the user just saw: `approve` must repeat its commits."""
         from cmdai.core.updater import run_update
+
+        offer = state.pop("update_offer", None)
+        if offer is None or not offer.items or payload.get("approve") != offer.approved:
+            raise HTTPException(status_code=409, detail="Check for updates again and confirm the changes.")
 
         steps_log: List[Dict[str, str]] = []
         msgs_log: List[str] = []
@@ -3746,7 +3823,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             def finish(self, text: str) -> None:
                 msgs_log.append(str(text))
 
-        res = await asyncio.to_thread(run_update, str(resolved_root), _WebReporter())
+        res = await asyncio.to_thread(run_update, str(resolved_root), _WebReporter(), offer=offer)
         return {
             "ok": bool(getattr(res, "ok", False)),
             "version_before": str(getattr(res, "version_before", "") or ""),
@@ -3836,7 +3913,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
             "limit": limit,
             "total_tokens": total,
             "pct": round(min(100.0, (total / max(1, limit)) * 100.0), 1),
-            "compact_at": max(50, min(95, int((cfg.get("session") or {}).get("auto_compact_threshold", 85) or 85))),
+            "compact_at": max(50, min(99, int((cfg.get("session") or {}).get("auto_compact_threshold") or 97))),
             "breakdown": [
                 {"label": "System Prompt & Tools", "tokens": sys_toks},
                 {"label": "Conversation Messages", "tokens": msg_toks},
@@ -4044,6 +4121,7 @@ def create_app(app_root: Optional[Path] = None, workdir: Optional[Path] = None) 
         return {"ok": True, "stopped": stopped}
 
     register_cli_parity(app, state, resolved_root, _load_merged_settings)
+    register_automations(app)
 
     ui_dir = resolved_root / "web" / "ui"
     if not ui_dir.is_dir():
@@ -4059,20 +4137,15 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--workdir", default=str(_APP_ROOT))
-    parser.add_argument("--open", action="store_true", help="Open desktop window when ready")
     args = parser.parse_args()
 
-    app = create_app(app_root=_APP_ROOT, workdir=Path(args.workdir))
-    if args.open:
-        url = f"http://{args.host}:{args.port}"
-
-        def _open_later():
-            time.sleep(1.1)
-            import webbrowser
-
-            webbrowser.open(url)
-
-        threading.Thread(target=_open_later, daemon=True).start()
+    # Out of the environment, or every command the agent starts would inherit it.
+    token = os.environ.pop(BRIDGE_TOKEN_ENV, "").strip()
+    if not token:
+        token = new_token()
+        print(f"Access token (send it as X-CMDAI-Token): {token}", flush=True)
+    app = create_app(app_root=_APP_ROOT, workdir=Path(args.workdir), auth_token=token)
+    start_when_due()
 
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

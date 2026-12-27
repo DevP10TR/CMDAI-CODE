@@ -1,4 +1,12 @@
-Copyright (c) 2026 DevP10TR. All Rights Reserved.
+CMDAI CODE Source-Available License, version 2.0
+
+Copyright (c) 2026 DevP10TR. All rights reserved except as granted below.
+
+In short (this summary is not part of the terms):
+- Everyone may use the Software for free, also at work.
+- Everyone may read the code and change their own copy.
+- Changes are published only through the Official Repository, by Pull Request.
+- Nobody may sell the Software.
 
 0. DEFINITIONS
 "Software" means the software and associated documentation files in the
@@ -6,50 +14,62 @@ repository that contains this License file.
 "Official Repository" means the repository that contains this License file and
 is maintained by the author (DevP10TR) on GitHub or another platform chosen by
 the author. Copies, mirrors, and forks of it are not the Official Repository.
+"Output" means code, text, and other results that you produce by using the
+Software, excluding any part of the Software itself.
 
 1. GRANT OF USE
-Permission is hereby granted to any individual to download, install, and
-execute the Software solely for personal, educational, and non-commercial
-purposes, subject to the terms of this License. You may also modify the
-Software locally for your own personal, educational, non-commercial use,
-provided those modifications are not published or distributed.
+(a) Everyone, including companies and other organizations, may download,
+    install, and run the Software free of charge, for any purpose that section
+    2 does not forbid. This includes using it as a tool in paid work.
+
+(b) You may read the source code and modify it for your own use, or for use
+    inside your organization, provided the modified version is not published
+    or given to anyone else except as described in section 3.
+
+(c) The author claims no rights to your Output. You may use and sell it.
 
 2. RESTRICTIONS
 Except as expressly permitted by the author in writing:
 
-(a) Commercial Use: You may not use, integrate, or embed the Software, in
-    whole or in part, in any commercial product, service, SaaS platform, or
-    revenue-generating activity.
+(a) No Selling: You may not sell, rent, lease, or sublicense the Software or a
+    modified version of it, charge for access to it, offer it to others as a
+    hosted or managed service, or include it, in whole or in part, in a
+    product or service that you offer to others.
 
-(b) Redistribution: You may not sell, rent, lease, sublicense, distribute,
-    mirror, or publicly re-host the Software or its binary distributions.
+(b) No Redistribution: You may not distribute, mirror, or publicly re-host the
+    Software or its binary distributions. Linking to the Official Repository
+    is always allowed.
 
-(c) Derivative Works and Forks: You may not publish or distribute derivative
-    works, modifications, standalone forks, or repackaged versions of the
-    Software anywhere other than the Official Repository.
+(c) No Separate Versions: You may not publish or distribute derivative works,
+    modifications, standalone forks, or repackaged versions of the Software
+    anywhere other than the Official Repository.
 
-3. CONTRIBUTIONS AND BRANCHES
-(a) Modifications, bug fixes, and feature enhancements are welcomed within the
-    Official Repository, in the form of branches (e.g. main, test, or feature
-    branches) and Pull Requests. The author decides which changes are merged
-    into each branch.
+(d) Notices: You may not remove this License or the copyright notices.
 
-(b) A fork created on GitHub solely for the purpose of preparing a Pull
-    Request to the Official Repository is permitted, provided it is not used
-    to distribute the Software or derivative works independently.
+3. CONTRIBUTIONS AND FORKS
+(a) Everyone is welcome to propose modifications, bug fixes, and features to
+    the Official Repository by Pull Request. The author decides which changes
+    are merged.
 
-(c) By submitting a contribution, you represent that you have the right to do
-    so, and you grant the author a perpetual, worldwide, irrevocable,
-    royalty-free, sublicensable license to use, modify, and distribute your
-    contribution as part of the Software, under this License or any other
-    license the author chooses. Merged contributions become part of the
-    Software.
+(b) You may fork the Official Repository on GitHub, and publish your changes in
+    that fork, for the purpose of preparing a Pull Request to the Official
+    Repository. The fork must keep this License and must not be promoted or
+    distributed as a separate product. Nothing in this License limits the
+    rights that the GitHub Terms of Service give to other GitHub users.
+
+(c) You keep the copyright to your contribution. By submitting it, you
+    represent that you have the right to do so, and you grant the author a
+    perpetual, worldwide, irrevocable, non-exclusive, royalty-free,
+    transferable, sublicensable license to use, modify, distribute, and
+    otherwise exploit your contribution as part of the Software, under this
+    License or any other license the author chooses, including commercially.
 
 4. INTELLECTUAL PROPERTY
-All rights, title, and interest in and to the Software, including source code,
-architecture, branding, names, and trademarks, remain the exclusive property
-of DevP10TR. No right to use the names or branding of the Software is granted
-except to refer to the Software itself.
+Except for contributions, which stay the property of their contributors and
+are licensed under section 3(c), all rights, title, and interest in and to the
+Software, including source code, architecture, branding, names, and
+trademarks, remain the property of DevP10TR. No right to use the names or
+branding of the Software is granted except to refer to the Software itself.
 
 5. TERMINATION
 This License terminates automatically if you breach any of its terms. Upon

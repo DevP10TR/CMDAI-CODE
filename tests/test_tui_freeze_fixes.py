@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -6,6 +7,8 @@ import time
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+
+from textual.app import App
 
 from cmdai.agent.subagents.worker_proc import FileBackedSubagentStream, _atomic_write_json
 from cmdai.tui.app import CMDAICodeTUI
@@ -76,10 +79,19 @@ def test_streaming_markdown_block_splitting_and_fence_closing():
     open_tail = "```python\nx = 1"
     assert close_open_fence(open_tail) == "```python\nx = 1\n```"
 
-    view = StreamingMarkdownView()
-    view.update_markdown("First.\n\n```py\nx = 1")
-    assert view._frozen_blocks == ["First."]
-    assert "```" in view._last_tail
+    class _MarkdownApp(App):
+        def compose(self):
+            yield StreamingMarkdownView()
+
+    async def _run() -> None:
+        app = _MarkdownApp()
+        async with app.run_test():
+            view = app.query_one(StreamingMarkdownView)
+            view.update_markdown("First.\n\n```py\nx = 1")
+            assert view._frozen_blocks == ["First."]
+            assert "```" in view._last_tail
+
+    asyncio.run(_run())
 
 
 def test_file_backed_stream_events_bisect_and_atomic_write_retry(tmp_path):

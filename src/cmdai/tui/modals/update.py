@@ -8,6 +8,7 @@ Nothing in here may print. Writing to stdout from a Textual screen injects
 escape codes into the rendered frame.
 """
 
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -269,6 +270,45 @@ class UpdateProgressModal(ModalScreen[bool]):
 
     def action_close(self) -> None:
         self.dismiss(self.done)
+
+
+class UpdateOfferModal(ModalScreen[bool]):
+    """Shows what an update would install and asks. True only on "Install"."""
+
+    BINDINGS = [Binding("escape", "decline", "Not now", priority=True)]
+
+    def __init__(self, offer: Any):
+        super().__init__()
+        self.offer = offer
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog", classes="update-dialog"):
+            with Horizontal(id="modal-header"):
+                yield Static("Update available", id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            yield Static(Text(self.offer.title, style="bold"), id="update-step")
+            with VerticalScroll(id="update-log"):
+                # Text, not markup: commit titles may contain square brackets.
+                yield Static(Text("\n".join(self.offer.lines())), id="update-log-body")
+            yield OptionList(
+                Option("Not now", id="decline"),
+                Option("Install these changes", id="install"),
+                id="update-actions-list",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#update-log").styles.display = "block"
+        actions = self.query_one("#update-actions-list", OptionList)
+        actions.styles.display = "block"
+        actions.highlighted = 0
+        actions.focus()
+
+    @on(OptionList.OptionSelected, "#update-actions-list")
+    def _on_choice(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option_id == "install")
+
+    def action_decline(self) -> None:
+        self.dismiss(False)
 
 
 class TuiReporter:

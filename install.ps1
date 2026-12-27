@@ -39,7 +39,7 @@ function Install-WebComponent {
     & git -C $Dir fetch origin $Branch --quiet 2>$null
     & git -C $Dir checkout "origin/$Branch" -- web 2>$null
     $manifest = Join-Path $Dir "web\Cargo.toml"
-    & cargo build --release --manifest-path $manifest
+    & cargo build --release --locked --manifest-path $manifest
     return (Test-WebBuilt -Dir $Dir)
 }
 
@@ -180,15 +180,32 @@ if (-not (Test-Path $venvPython)) {
 }
 
 if (-not (Test-Path $venvPython)) {
-    $venvPython = $pyCmd
+    Write-Host ""
+    Write-Host "Error: could not create a Python environment in $venvDir." -ForegroundColor Red
+    exit 1
 }
 
 Render-Progress -Percent 75
 
-# 3. Install dependencies
-$reqFile = Join-Path $installDir "requirements.txt"
-if (Test-Path $reqFile) {
-    & $venvPython -m pip install -r $reqFile --quiet --disable-pip-version-check 2>$null
+# 3. Install dependencies: exact versions, each file checked against its SHA-256
+$lockFile = Join-Path $installDir "requirements.lock"
+if (-not (Test-Path $lockFile)) {
+    Write-Host ""
+    Write-Host "Error: requirements.lock is missing in $installDir. Nothing more was installed." -ForegroundColor Red
+    exit 1
+}
+& $venvPython -m pip install --require-hashes -r $lockFile --quiet --disable-pip-version-check
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ""
+    Write-Host "Error: installing the dependencies failed (see above). CMDAI CODE is not ready to use." -ForegroundColor Red
+    exit 1
+}
+# Voice dictation is optional
+$voiceNote = $null
+$voiceFile = Join-Path $installDir "requirements-voice.lock"
+if (Test-Path $voiceFile) {
+    & $venvPython -m pip install --require-hashes -r $voiceFile --quiet --disable-pip-version-check 2>$null
+    if ($LASTEXITCODE -ne 0) { $voiceNote = "Voice dictation is not available on this system. Everything else works." }
 }
 
 Render-Progress -Percent 88
@@ -212,28 +229,50 @@ if ($Component -eq "web" -or $Component -eq "all") {
     Install-WebComponent -Dir $installDir -Branch $BranchWeb | Out-Null
 }
 
-# 5. Add to User PATH if remote install
+Render-Progress -Percent 100
+Start-Sleep -Milliseconds 350
+
+# 5. The `cmdai` command. PATH is changed only after a yes.
+# For unattended installs set CMDAI_ADD_TO_PATH to yes or no.
+$binDir = Join-Path $installDir "bin"
 if (-not $Local) {
-    $binDir = Join-Path $installDir "bin"
     if (-not (Test-Path $binDir)) {
         New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     }
     $cmdaiCmd = Join-Path $binDir "cmdai.cmd"
     $cmdaiContent = "@echo off`r`n`"$installDir\cmdai code.bat`" %*"
     [System.IO.File]::WriteAllText($cmdaiCmd, $cmdaiContent, [System.Text.Encoding]::ASCII)
+}
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($userPath -notlike "*$binDir*") {
-        [Environment]::SetEnvironmentVariable("Path", "$binDir;$userPath", "User")
-        $env:Path = "$binDir;$env:Path"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$onPath = (-not $Local) -and (($userPath -split ";") -contains $binDir)
+if (-not $onPath) {
+    $answer = $env:CMDAI_ADD_TO_PATH
+    if (-not $answer) {
+        Write-Host ""
+        Write-Host "  To run 'cmdai' in any terminal, its folder has to be on your user PATH."
+        try { $answer = Read-Host "  Add it to PATH? [y/N]" } catch { $answer = "n" }
+    }
+    if ("$answer".Trim() -match "^(y|yes|t|tak)$") {
+        if ($Local) {
+            & $venvPython (Join-Path $installDir "cmdai.py") --install-launcher
+        } else {
+            $newPath = if ($userPath) { "$binDir;$userPath" } else { $binDir }
+            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+            $env:Path = "$binDir;$env:Path"
+        }
+        $onPath = $true
     }
 }
 
-Render-Progress -Percent 100
-Start-Sleep -Milliseconds 350
-
-# 6. Automatic start
-$mainScript = Join-Path $installDir "cmdai.py"
-if (-not $env:CMDAI_NO_START) {
-    & $venvPython $mainScript code
+# 6. Done. Nothing starts by itself.
+Write-Host ""
+Write-Host "  CMDAI CODE is installed in $installDir"
+if ($voiceNote) { Write-Host "  $voiceNote" -ForegroundColor Yellow }
+if ($onPath) {
+    Write-Host "  Open a new terminal in your project and run: cmdai code"
+} else {
+    Write-Host "  PATH was not changed. Start it with:"
+    Write-Host "    & `"$installDir\cmdai code.bat`""
 }
+Write-Host ""

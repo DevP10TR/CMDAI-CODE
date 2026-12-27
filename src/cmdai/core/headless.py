@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
 import os
 import re
 import sys
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -100,6 +103,26 @@ def _estimate_step_cost_usd(step_usage: Dict[str, Any], messages: List[Dict[str,
     return (pt * 3.0 + ct * 15.0) / 1_000_000.0
 
 
+# The same tool calls returning the same results this many turns in a row means
+# the model is stuck. It is told so once, then the run stops.
+_STALL_NUDGE = 4
+_STALL_STOP = 7
+
+# Providers that run on the user's own hardware: tokens there cost nothing.
+_FREE_PROVIDERS = frozenset({"local_gguf", "localllmapi", "ollama", "lmstudio", "vllm"})
+
+
+def _turn_signature(tool_results: List[Tuple[str, Dict[str, Any], Any]]) -> str:
+    raw = json.dumps(
+        [[name, args, res] for name, args, res in tool_results],
+        sort_keys=True, ensure_ascii=False, default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+
+
+_MODEL_ERRORS = ("Connection error:", "⚠ API Error", "Provider error:", "Error: Python 'requests'")
+
+
 def run_headless(
     prompt: str,
     workdir: str = ".",
@@ -110,15 +133,28 @@ def run_headless(
     title: str = "",
     files: Optional[List[str]] = None,
     output_format: str = "text",
-    max_turns: int = 12,
+    max_turns: int = 0,
     allowed_tools: Optional[List[str]] = None,
     disallowed_tools: Optional[List[str]] = None,
     max_budget_usd: float = 0.0,
     json_schema: Optional[Dict[str, Any]] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     completion_fn: Optional[Callable[..., Tuple[str, str]]] = None,
+    max_seconds: float = 0.0,
+    is_aborted: Optional[Callable[[], bool]] = None,
+    tool_guard: Optional[Callable[[str, Dict[str, Any]], str]] = None,
+    resume_messages: Optional[List[Dict[str, Any]]] = None,
+    on_checkpoint: Optional[Callable[[List[Dict[str, Any]], float], None]] = None,
+    save_session: bool = True,
 ) -> Dict[str, Any]:
-    """Execute a headless agent run and return a structured result dict."""
+    """Execute a headless agent run and return a structured result dict.
+
+    ``max_turns``, ``max_budget_usd`` and ``max_seconds`` are off at 0. A run
+    without a turn limit still ends when it repeats itself without progress.
+    ``tool_guard`` returns a reason to refuse a call, or "" to let it through.
+    ``on_checkpoint`` receives the messages after every complete turn; passing
+    them back as ``resume_messages`` continues an interrupted run.
+    """
     abs_workdir = os.path.abspath(workdir or ".")
     settings = get_settings()
     prov = provider or settings.config.get("default_provider", "local_gguf")
@@ -171,6 +207,11 @@ def run_headless(
     else:
         messages[0] = {"role": "system", "content": sys_prompt}
 
+    if resume_messages:
+        messages = [messages[0]] + [
+            m for m in resume_messages if isinstance(m, dict) and m.get("role") != "system"
+        ]
+
     full_prompt = _attach_files_to_prompt(prompt, files, abs_workdir)
     messages.append({"role": "user", "content": full_prompt})
 
@@ -206,20 +247,38 @@ def run_headless(
     error_msg: Optional[str] = None
     total_cost_usd = 0.0
     budget_exceeded = False
+    stop_reason = ""
+    turn_limit = max(0, int(max_turns or 0))
+    started_at = time.monotonic()
+    last_signature = ""
+    schema_failures = 0
+    repeats = 0
 
-    def _filter_calls(raw_calls: List[Tuple[str, Dict[str, Any]]]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
+    def _should_stop() -> str:
+        if is_aborted is not None and is_aborted():
+            return "stopped"
+        if max_seconds and time.monotonic() - started_at >= float(max_seconds):
+            return "time"
+        return ""
+
+    def _filter_calls(raw_calls: List[Tuple[str, Dict[str, Any]]]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any], str]]]:
         permitted: List[Tuple[str, Dict[str, Any]]] = []
-        blocked: List[Tuple[str, Dict[str, Any]]] = []
+        blocked: List[Tuple[str, Dict[str, Any], str]] = []
         for t_name, t_args in raw_calls:
             low = str(t_name or "").strip().lower()
             if (allowed_set and low not in allowed_set) or (low in disallowed_set):
-                blocked.append((t_name, t_args))
+                blocked.append((t_name, t_args, f"Tool '{t_name}' is not allowed by CLI policy."))
+            elif tool_guard is not None and (why := tool_guard(t_name, t_args)):
+                blocked.append((t_name, t_args, why))
             else:
                 permitted.append((t_name, t_args))
         return permitted, blocked
 
     try:
-        for turn_idx in range(max(1, int(max_turns))):
+        for turn_idx in (range(turn_limit) if turn_limit else itertools.count()):
+            stop_reason = _should_stop()
+            if stop_reason:
+                break
             _emit("turn_start", turn=turn_idx + 1, session_id=active_sid)
             resp_text, _thinking, step_usage = call_model_step(
                 prov,
@@ -229,9 +288,20 @@ def run_headless(
                 gen_params=gen_params,
                 native_tools=native_tools,
                 on_token=(lambda tok: _emit("text", delta=tok)) if on_event else None,
+                is_aborted=(lambda: bool(_should_stop())),
                 completion_fn=completion_fn,
             )
-            total_cost_usd += _estimate_step_cost_usd(step_usage, messages, resp_text)
+            if completion_fn is not None or prov not in _FREE_PROVIDERS:
+                total_cost_usd += _estimate_step_cost_usd(step_usage, messages, resp_text)
+            stop_reason = _should_stop()
+            if stop_reason:
+                # The reply was cut off; running half a tool call is worse than none.
+                break
+            if resp_text.lstrip().startswith(_MODEL_ERRORS):
+                # The model clients return their errors as if they were an answer.
+                error_msg = resp_text.strip()
+                _emit("error", error=error_msg)
+                break
             tool_calls = runner.parse_xml_tool_calls(resp_text)
             clean_text = _strip_xml_tool_calls_clean(resp_text).strip()
             if clean_text:
@@ -248,7 +318,8 @@ def run_headless(
                             raise ValueError(err)
                         structured_output = parsed
                     except Exception as schema_exc:
-                        if turn_idx + 1 < max(1, int(max_turns)):
+                        schema_failures += 1
+                        if schema_failures <= 5 and (not turn_limit or turn_idx + 1 < turn_limit):
                             messages.append({
                                 "role": "user",
                                 "content": f"Your previous output did not match the required JSON Schema ({schema_exc}). Return ONLY valid JSON matching the schema.",
@@ -259,8 +330,8 @@ def run_headless(
 
             permitted_calls, blocked_calls = _filter_calls(tool_calls)
             tool_results: List[Tuple[str, Dict[str, Any], Any]] = []
-            for b_name, b_args in blocked_calls:
-                err_res = {"success": False, "error": f"Tool '{b_name}' is not allowed by CLI policy."}
+            for b_name, b_args, b_why in blocked_calls:
+                err_res = {"success": False, "error": b_why}
                 executed_tools.append({"tool": b_name, "args": b_args, "ok": False})
                 tool_results.append((b_name, b_args, err_res))
                 _emit("tool_end", tool=b_name, ok=False, error=err_res["error"])
@@ -292,20 +363,46 @@ def run_headless(
             )
             _emit("turn_end", turn=turn_idx + 1, cost_usd=round(total_cost_usd, 6))
 
+            signature = _turn_signature(tool_results)
+            repeats = repeats + 1 if signature == last_signature else 1
+            last_signature = signature
+            if repeats == _STALL_NUDGE:
+                messages.append({
+                    "role": "user",
+                    "content": "You have repeated the same tool calls with the same results several times. "
+                               "Try a different approach, or finish and report what is blocking you.",
+                })
+            elif repeats >= _STALL_STOP:
+                stop_reason = "stalled"
+                break
+
+            if on_checkpoint is not None:
+                on_checkpoint(messages, total_cost_usd)
+
             if max_budget_usd and float(max_budget_usd) > 0 and total_cost_usd >= float(max_budget_usd):
                 budget_exceeded = True
+                stop_reason = "budget"
                 error_msg = f"Budget limit exceeded (${total_cost_usd:.4f} >= ${float(max_budget_usd):.4f})."
                 _emit("error", error=error_msg)
                 break
 
-        sm.save_session(
-            session_id=active_sid,
-            messages=messages,
-            model_id=mod or prov,
-            title=(title or "").strip() or clean_title_from_prompt(prompt),
-            workdir=abs_workdir,
-            agent_mode="auto",
-        )
+        if stop_reason and error_msg is None:
+            error_msg = {
+                "stopped": "Stopped by the user.",
+                "time": "Time limit reached.",
+                "stalled": "Stopped: the agent kept repeating the same step without progress.",
+            }.get(stop_reason, stop_reason)
+            _emit("error", error=error_msg)
+
+        if save_session:
+            sm.save_session(
+                session_id=active_sid,
+                messages=messages,
+                model_id=mod or prov,
+                title=(title or "").strip() or clean_title_from_prompt(prompt),
+                workdir=abs_workdir,
+                agent_mode="auto",
+            )
     except Exception as exc:
         error_msg = str(exc)
         _emit("error", error=error_msg)
@@ -319,6 +416,7 @@ def run_headless(
         "tool_calls": executed_tools,
         "cost_usd": round(total_cost_usd, 6),
         "budget_exceeded": budget_exceeded,
+        "stop_reason": stop_reason,
         "error": error_msg,
     }
     if json_schema is not None:

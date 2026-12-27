@@ -5,6 +5,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
+from . import secret_store
 from .keybinds import DEFAULT_KEYBINDS
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -73,7 +74,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "updates": {
         # Updates are checked on every start - there is no interval and no
         # "last check". `auto_update` decides what happens on a hit: off means
-        # "show me there is an update", on means "install it, quietly".
+        # "show me there is an update", on means "open the list of changes and
+        # ask". Nothing is ever installed without a yes.
         "auto_update": False,
         # Channel of the CLI component. The web UI keeps its own channel in
         # `components.web_ui`, so the two switch independently.
@@ -94,7 +96,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enable_thinking_animation": True,
         "enable_teams": True,
         "enable_worktree": False,
-        "use_system_keyring": False,
+        "use_system_keyring": True,
         "hide_context_on_type": True,
         "idle_sleep_enabled": True,
         "idle_sleep_minutes": 15,
@@ -246,12 +248,12 @@ class SettingsManager:
         return out
 
     @staticmethod
-    def _merge_provider_payload(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+    def _merge_provider_payload(dst: Dict[str, Any], src: Dict[str, Any], keys: bool = True) -> None:
         """Merge api_keys, provider_urls, custom_providers, and custom_models without overwriting non-empty values."""
         if not isinstance(src, dict):
             return
         src_keys = src.get("api_keys")
-        if isinstance(src_keys, dict):
+        if keys and isinstance(src_keys, dict):
             dst_keys = dst.setdefault("api_keys", {})
             if isinstance(dst_keys, dict):
                 for k, v in src_keys.items():
@@ -342,7 +344,10 @@ class SettingsManager:
             try:
                 with open(spath, "r", encoding="utf-8") as f:
                     s_data = json.load(f)
-                self._merge_provider_payload(merged, s_data)
+                # Keys of other copies of the program are taken over once, by
+                # migrate_api_keys. Later they would only spread plain text.
+                own = spath == self._SHARED_STORE_PATH
+                self._merge_provider_payload(merged, s_data, keys=own or not merged.get("api_keys_migrated"))
             except Exception:
                 pass
 
@@ -364,6 +369,7 @@ class SettingsManager:
                     val = str(v or "").strip()
                     if val:
                         dst_keys[k] = val
+                shared["api_keys"] = self._plain_keys(dst_keys)
             if deleted_api_key:
                 dst_keys = shared.get("api_keys")
                 if isinstance(dst_keys, dict):
@@ -430,11 +436,7 @@ class SettingsManager:
             if isinstance(cur_set, dict) and cur_set.get("visible_models") is not None:
                 shared.setdefault("settings", {})["visible_models"] = copy.deepcopy(cur_set["visible_models"])
 
-            os.makedirs(os.path.dirname(self._SHARED_STORE_PATH), exist_ok=True)
-            tmp_p = self._SHARED_STORE_PATH + ".tmp"
-            with open(tmp_p, "w", encoding="utf-8") as f:
-                json.dump(shared, f, indent=2, ensure_ascii=False)
-            os.replace(tmp_p, self._SHARED_STORE_PATH)
+            secret_store.write_json(self._SHARED_STORE_PATH, shared, private=bool(shared.get("api_keys")))
         except Exception:
             pass
 
@@ -537,8 +539,8 @@ class SettingsManager:
 
     def save_config(self, deleted_api_key: str = "") -> bool:
         try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2, ensure_ascii=False)
+            plain = self._plain_keys(self.config.get("api_keys"))
+            secret_store.write_json(self.config_path, {**self.config, "api_keys": plain}, private=bool(plain))
 
             s_dict = dict(self.config.get("settings", {}))
             if "server" in self.config and "port" in self.config["server"]:
@@ -553,7 +555,6 @@ class SettingsManager:
         except Exception:
             return False
 
-    _KEYRING_SERVICE = "CMDAI_CODE"
     _PROVIDER_ENV_ALIASES: Dict[str, tuple[str, ...]] = {
         "gemini": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
         "huggingface": ("HF_TOKEN", "HUGGINGFACE_API_KEY", "HUGGINGFACEHUB_API_TOKEN"),
@@ -568,40 +569,71 @@ class SettingsManager:
                 names.append(cand)
         return names
 
-    def _keyring_get(self, provider_id: str) -> str:
-        try:
-            import keyring
-            pid = str(provider_id or "").strip().lower()
-            for svc in (self._KEYRING_SERVICE, "CMDAI_CODE" if self._KEYRING_SERVICE != "CMDAI_CODE" else "CMDAI"):
-                val = keyring.get_password(svc, pid)
-                if val and str(val).strip():
-                    return str(val).strip()
-            return ""
-        except Exception:
-            return ""
+    @staticmethod
+    def _plain_keys(keys: Any) -> Dict[str, str]:
+        """The keys that still need a place in a file: not in the password store."""
+        if not isinstance(keys, dict):
+            return {}
+        return {pid: val for pid, val in keys.items()
+                if str(val or "").strip() and secret_store.load(pid) != str(val).strip()}
 
-    def _keyring_set(self, provider_id: str, key: str) -> bool:
-        try:
-            import keyring
-            pid = str(provider_id or "").strip().lower()
-            clean = key.strip()
-            if clean:
-                keyring.set_password(self._KEYRING_SERVICE, pid, clean)
-            else:
-                try:
-                    keyring.delete_password(self._KEYRING_SERVICE, pid)
-                except Exception:
-                    pass
-            return True
-        except Exception:
-            return False
+    def migrate_api_keys(self) -> None:
+        """Move plain-text keys into the password store of the system, once.
+
+        A key leaves the files only after it was read back from the store. A key
+        that differs from the one already stored stays where it is.
+        """
+        if self.config.get("api_keys_migrated") or os.environ.get("CMDAI_KEY_MIGRATION") == "off":
+            return
+        if not any(str(v or "").strip() for v in (self.config.get("api_keys") or {}).values()):
+            return
+        if not secret_store.available():
+            return
+        failed = False
+        for pid, raw in dict(self.config.get("api_keys") or {}).items():
+            val = str(raw or "").strip()
+            if val and not secret_store.load(pid):
+                failed = not secret_store.store(pid, val) or failed
+        self.config.setdefault("settings", {})["use_system_keyring"] = True
+        self.config["api_keys_migrated"] = not failed
+        self.save_config()
+        self.config["api_keys"] = self._plain_keys(self.config.get("api_keys"))
+
+    def plain_text_key_files(self) -> List[str]:
+        """Files that hold API keys as plain text, other copies of the program included."""
+        found: List[str] = []
+        for path in (self.config_path, self._SHARED_STORE_PATH, *self._peer_config_paths(self.config)):
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    keys = json.load(f).get("api_keys")
+                if isinstance(keys, dict) and any(str(v or "").strip() for v in keys.values()):
+                    found.append(path)
+            except (OSError, ValueError, AttributeError):
+                continue
+        return found
+
+    def key_storage_warning(self) -> str:
+        """What to tell the user about keys kept as plain text, or ""."""
+        files = self.plain_text_key_files()
+        if not files:
+            return ""
+        why = ("" if secret_store.available()
+               else "There is no system password store here, so API keys stay in a file only you can read. ")
+        return f"{why}API keys are stored as plain text in: {', '.join(files)}"
+
+    def configured_key_ids(self) -> List[str]:
+        """Providers that have a key, wherever it is kept."""
+        from .providers import PROVIDERS_CATALOG
+
+        ids = {*PROVIDERS_CATALOG, *(self.config.get("api_keys") or {})}
+        return sorted(pid for pid in ids if self.get_api_key(pid))
 
     def get_api_key_source(self, provider_id: str) -> str:
         for name in self._env_names_for_provider(provider_id):
             val = os.environ.get(name)
             if val and val.strip():
                 return "env"
-        if self._keyring_get(provider_id):
+        if secret_store.load(provider_id):
             return "keyring"
         api_keys = self.config.get("api_keys", {})
         if isinstance(api_keys, dict) and str(api_keys.get(provider_id, "") or "").strip():
@@ -614,7 +646,7 @@ class SettingsManager:
             if val and val.strip():
                 return val.strip()
 
-        kr_val = self._keyring_get(provider_id)
+        kr_val = secret_store.load(provider_id)
         if kr_val:
             return kr_val
 
@@ -624,15 +656,16 @@ class SettingsManager:
     def set_api_key(self, provider_id: str, key: str) -> bool:
         clean_k = key.strip()
         deleted_id = provider_id if not clean_k else ""
-        use_kr = bool(self.config.get("settings", {}).get("use_system_keyring", False))
-        if use_kr and self._keyring_set(provider_id, clean_k):
-            api_keys = self.config.setdefault("api_keys", {})
-            if isinstance(api_keys, dict) and provider_id in api_keys:
-                api_keys.pop(provider_id, None)
-            return self.save_config(deleted_api_key=deleted_id)
-
-        if "api_keys" not in self.config:
+        use_kr = bool(self.config.get("settings", {}).get("use_system_keyring", True))
+        if not isinstance(self.config.get("api_keys"), dict):
             self.config["api_keys"] = {}
+        if clean_k and use_kr and secret_store.store(provider_id, clean_k):
+            self.config["api_keys"].pop(provider_id, None)
+            # Drops an older plain-text copy from the shared file as well.
+            return self.save_config(deleted_api_key=provider_id)
+
+        # The store is asked first, so an old value there would win over this one.
+        secret_store.delete(provider_id)
         if clean_k:
             self.config["api_keys"][provider_id] = clean_k
         else:
@@ -837,4 +870,5 @@ def get_settings() -> SettingsManager:
     global _instance
     if _instance is None:
         _instance = SettingsManager()
+        _instance.migrate_api_keys()
     return _instance

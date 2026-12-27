@@ -11,7 +11,8 @@ import urllib.request
 import webbrowser
 from typing import Optional
 
-from .tunnel import get_app_root, get_rust_web_binary
+from .local_auth import BRIDGE_TOKEN_ENV, TOKEN_HEADER, new_token
+from .tunnel import get_app_root, get_rust_web_binary, start_web_host
 
 
 def _pick_free_port(preferred: int = 8787) -> int:
@@ -25,11 +26,12 @@ def _pick_free_port(preferred: int = 8787) -> int:
     return 8787
 
 
-def _wait_for_http(url: str, timeout: float = 15.0) -> bool:
+def _wait_for_http(url: str, token: str, timeout: float = 15.0) -> bool:
+    req = urllib.request.Request(url, headers={TOKEN_HEADER: token})
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=1.5) as r:
+            with urllib.request.urlopen(req, timeout=1.5) as r:
                 if r.status < 500:
                     return True
         except Exception:
@@ -37,10 +39,11 @@ def _wait_for_http(url: str, timeout: float = 15.0) -> bool:
     return False
 
 
-def start_desktop_bridge_process(workdir: str, port: int) -> subprocess.Popen:
+def start_desktop_bridge_process(workdir: str, port: int, token: str) -> subprocess.Popen:
     app_root = get_app_root()
     bridge_script = os.path.join(app_root, "src", "cmdai", "desktop_bridge", "server.py")
     env = os.environ.copy()
+    env[BRIDGE_TOKEN_ENV] = token
     src_dir = os.path.join(app_root, "src")
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return subprocess.Popen(
@@ -125,6 +128,7 @@ def print_web_start_screen(web_url: str, backend_port: int, workdir: str,
             ("Backend", f"127.0.0.1:{backend_port}"),
         ])
         _section("Controls", [
+            ("Web UI link", "private: whoever opens it can edit files and run commands"),
             ("Ctrl+C", "stop the web UI and its backend"),
             ("cmdai code --web", "open another window on a different port"),
             ("/tunnel", "expose this session through a Cloudflare tunnel"),
@@ -144,17 +148,22 @@ def install_web_ui(app_root: str = "") -> int:
     branch - the same rule the rest of the component system follows.
     """
     from .components import ensure_installed, get_component, print_web_install_screen
-    from .updater import update_component
+    from .updater import ask_in_terminal, check_update, update_component
 
     root = app_root or get_app_root()
     comp = get_component("web_ui")
 
     if comp.is_installed(root):
         print("\n  Web UI is already installed - checking for updates...")
-        done, detail = update_component("web_ui", root, channel="stable")
+        offer = check_update(root, components=["web_ui"])
+        if not offer.items:
+            print(f"  [!] {offer.error}" if offer.error else "  ✔ Web UI is up to date.")
+            return 1 if offer.error else 0
+        if not ask_in_terminal(offer):
+            return 0
+        done, detail = update_component("web_ui", root, channel="stable", rev=offer.approved["web_ui"])
         if done:
-            print("  ✔ Web UI is up to date." if detail == "already up to date"
-                  else "  ✔ Web UI updated.")
+            print("  ✔ Web UI updated.")
             return 0
         print(f"  [!] update failed: {detail}")
         return 1
@@ -206,18 +215,20 @@ def run_web_ui(
 
     backend_port = _pick_free_port(7860)
     web_port = _pick_free_port(port)
-    web_url = f"http://127.0.0.1:{web_port}"
+    token = new_token()
+    # The link carries the token; the plain address answers 401.
+    web_url = f"http://127.0.0.1:{web_port}/r/{token}"
 
     # Shown only while the backend boots, then wiped so the logo comes first.
     live = sys.stdout.isatty()
     if live:
         print("  Starting...", end="", flush=True)
 
-    bridge_proc = start_desktop_bridge_process(workdir, backend_port)
+    bridge_proc = start_desktop_bridge_process(workdir, backend_port, token)
     # A cold start imports gguf/whisper and friends, which can take well over
     # 15 s on a first run; the old fixed limit reported a failure for a backend
     # that was still booting.
-    ready = _wait_for_http(f"http://127.0.0.1:{backend_port}/api/bootstrap", timeout=60.0)
+    ready = _wait_for_http(f"http://127.0.0.1:{backend_port}/api/bootstrap", token, timeout=60.0)
     if live:
         print("\r             \r", end="", flush=True)
     if not ready:
@@ -228,16 +239,7 @@ def run_web_ui(
             pass
         return 1
 
-    web_proc = subprocess.Popen(
-        [
-            rust_bin,
-            "--host", "127.0.0.1",
-            "--port", str(web_port),
-            "--backend", f"127.0.0.1:{backend_port}",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    web_proc = start_web_host(rust_bin, web_port, backend_port, token, local=True)
 
     print_web_start_screen(web_url, backend_port, workdir, branch=web_branch)
 

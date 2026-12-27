@@ -10,7 +10,7 @@ from cmdai.tui.modals.context import ContextInspectorModal
 from cmdai.tui.modals.settings import SettingsModal
 from cmdai.tui.modals.voice_model import VoiceModelModal
 from cmdai.tui.styles import SWIFT_CSS
-from cmdai.tui.widgets.cards import (
+from cmdai.tui.widgets import (
     AssistantTurnCard,
     ClickableMessage,
     LiveToolIndicator,
@@ -182,6 +182,8 @@ def test_voice_modal_tabs_and_settings_defaults():
             prompts = [str(ol.get_option_at_index(i).prompt) for i in range(ol.option_count)]
             assert any("⌬" in p for p in prompts)
             assert not any(p.startswith("*") for p in prompts)
+            vm.query_one("#modal-list").focus()  # in the search field the arrows move the cursor
+            await pilot.pause()
             vm.action_next_tab()
             await pilot.pause()
             assert vm.active_tab == "settings"
@@ -220,7 +222,7 @@ def test_live_write_and_thinking_update_bottom_token_bar():
             self.messages = []
             self.stats = {"tokens_in": 0, "tokens_out": 0}
             self.is_generating = True
-            self.settings = SimpleNamespace(config={"ui": {}, "session": {}})
+            self.settings = SimpleNamespace(config={"ui": {"fold_steps": False}, "session": {}})
             self.card = AssistantTurnCard("test-model", has_thinking=True)
             self._current_assistant_card = self.card
             self.bar = BottomStatusBar(workdir=self.workdir, id="bottom-status-bar")
@@ -249,7 +251,8 @@ def test_live_write_and_thinking_update_bottom_token_bar():
             app.card.thinking_block.append_chunk("reasoning " * 200)
             app._update_bottom_token_bar(force=True)
             await pilot.pause()
-            assert app.bar.current_tokens > base_tokens
+            # Thinking is not sent with the next turn, so it does not count.
+            assert app.bar.current_tokens == base_tokens
 
             after_think = app.bar.current_tokens
             prev_scrolls = app.scroll_calls
@@ -419,7 +422,7 @@ def test_bottom_token_bar_keeps_tokens_for_server_tool_without_tool_calls_in_mes
     asyncio.run(_run())
 
 
-def test_bottom_token_bar_keeps_tokens_after_thinking_collapses():
+def test_bottom_token_bar_does_not_count_thinking():
     from types import SimpleNamespace
     from cmdai.tui.app_parts.ui_mixin import UIMixin
 
@@ -450,13 +453,15 @@ def test_bottom_token_bar_keeps_tokens_after_thinking_collapses():
     async def _run() -> None:
         app = _ThinkingTokenApp()
         async with app.run_test(size=(80, 24)) as pilot:
+            app._update_bottom_token_bar(force=True)
+            before = app.bar.current_tokens
             app.card.start_thinking()
             tb = app.card.thinking_block
             tb.append_chunk("reasoning step " * 200)
             app._update_bottom_token_bar(force=True)
             await pilot.pause()
             during_thinking = app.bar.current_tokens
-            assert during_thinking > 700
+            assert during_thinking == before
 
             app.card.finish_thinking()
             app.is_generating = False
@@ -466,7 +471,7 @@ def test_bottom_token_bar_keeps_tokens_after_thinking_collapses():
             assert tb.is_finished is True
             assert tb.is_expanded is False
             assert app.card.thinking_block is None
-            assert app.bar.current_tokens >= during_thinking
+            assert app.bar.current_tokens == before
 
     asyncio.run(_run())
 
@@ -599,6 +604,7 @@ def test_voice_modal_shows_installing_indicator_next_to_downloading_model():
             app.push_screen(modal)
             await pilot.pause()
 
+            modal._selected_provider = "local"
             modal._installing = True
             modal._installing_model = "large-v3-turbo"
             modal.rebuild()

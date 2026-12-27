@@ -17,7 +17,7 @@ from textual.widgets.option_list import Option
 
 from ...core.sessions import format_relative_time
 from ...core.settings import get_settings
-from ...core.tunnel import find_cloudflared, install_cloudflared
+from ...core.tunnel import CLOUDFLARED_VERSION, find_cloudflared, install_cloudflared
 
 
 class CloudflaredInstallModal(ModalScreen[bool]):
@@ -59,8 +59,11 @@ class CloudflaredInstallModal(ModalScreen[bool]):
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield Static(
                 "Cloudflare Quick Tunnel creates a free temporary HTTPS link with a QR code\n"
-                "(no account or API key required). Official cloudflared.exe (~35 MB) will be\n"
-                "saved into bin/cloudflared.exe.",
+                f"(no account or API key required). cloudflared {CLOUDFLARED_VERSION} (~55 MB) will be saved\n"
+                "into bin/cloudflared.exe after its checksum is verified.\n\n"
+                "[bold #f0883e]Warning:[/] a /tunnel link gives remote access to this computer. Whoever\n"
+                "has the link and the PIN can read and change your files and run commands.\n"
+                "Never share them, and close the tunnel window when you are done.",
                 id="cf-desc",
             )
             yield Static("[dim]Ready to install.[/dim]", id="cf-status")
@@ -81,7 +84,7 @@ class CloudflaredInstallModal(ModalScreen[bool]):
         opt_cancel.append("Cancel", style="#8b949e")
         ol.add_option(Option(opt_cancel, id="cancel"))
 
-        ol.highlighted = 0
+        ol.highlighted = 1  # Cancel: installing takes a deliberate choice
         ol.focus()
 
     def action_cursor_up(self) -> None:

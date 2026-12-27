@@ -2,11 +2,10 @@
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
+from conftest import web_client
 
 from cmdai.core import providers
 from cmdai.core.sessions import SessionManager
-from cmdai.desktop_bridge import server
 
 
 @pytest.fixture
@@ -16,7 +15,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     wd = tmp_path / "proj"
     wd.mkdir()
-    c = TestClient(server.create_app(app_root=wd, workdir=wd))
+    c = web_client(app_root=wd, workdir=wd)
     c.wd = wd
     c.sessions = SessionManager(project_dir=str(wd))
     c.sessions.save_session(
