@@ -76,7 +76,7 @@ STYLE = """
 }
 
 /* Automations pages: the look of /settings. */
-AutomationsModal, AutomationFormModal, _WatchModal {
+AutomationsModal, AutomationFormModal, _ResultModal {
     width: 100%;
     height: 100%;
     align: center top;
@@ -189,13 +189,59 @@ _Rows, _Rows:focus {
     background: #161b22;
 }
 
-#watch-log {
+#live {
+    height: auto;
+    padding: 0 2;
+    margin-bottom: 1;
+}
+
+#improve {
+    height: 1;
+    margin: 0 1 1 1;
+}
+
+#b-improve {
+    margin-left: 0;
+}
+
+/* The report and the changed files of one run. */
+_ResultModal #automations-column {
+    max-width: 150;
+}
+
+#result {
     height: 1fr;
+}
+
+_ResultModal #automations-scroll {
+    width: 34;
+    border-right: solid #21262d;
+}
+
+#result-view {
+    width: 1fr;
+    padding-left: 1;
+}
+
+#result-name {
+    height: 2;
     padding: 0 1;
+}
+
+#diff {
+    height: 1fr;
     background: transparent;
+    border: none;
+    padding: 0;
     scrollbar-size-vertical: 1;
     scrollbar-color: #30363d;
+    scrollbar-color-hover: #484f58;
+    scrollbar-color-active: #484f58;
     scrollbar-background: #000000;
+}
+
+#diff:focus {
+    scrollbar-color: #58a6ff;
 }
 
 #automations-footer {
@@ -224,7 +270,7 @@ _Rows, _Rows:focus {
 }
 
 /* The first of the row, so its edge meets the wide button below. */
-#b-save, #b-manual, #b-stop {
+#b-save, .automations-button.is-first {
     margin-left: 0;
 }
 
