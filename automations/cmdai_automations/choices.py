@@ -37,7 +37,7 @@ VALUE_HELP: Dict[str, Dict[str, str]] = {
     },
 }
 
-PROJECT = {"folder": "Folder on this computer", "cloud": "CMDAI Code Cloud", "repo": "Repository on GitHub"}
+PROJECT = {"folder": "Folder on this computer", "cloud": "CMDAI CODE Cloud", "repo": "Repository on GitHub"}
 REPEAT = {
     "once": "Custom (choose a date)",
     "daily": "Every day",

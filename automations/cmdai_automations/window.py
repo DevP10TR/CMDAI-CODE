@@ -1757,7 +1757,7 @@ class AutomationFormModal(_Page):
                 self._choose_folder(place)
 
         count = f"{len(there)} project{'' if len(there) == 1 else 's'} in your private repository" if there else "Nothing there yet"
-        self._ask(_PickModal("CMDAI Code Cloud", {"there": "Already in the cloud", "new": "New project"},
+        self._ask(_PickModal("CMDAI CODE Cloud", {"there": "Already in the cloud", "new": "New project"},
                              "there" if os.path.normcase(now) in copied or there and not now else "new",
                              notes={"there": count, "new": "Send a folder from this computer"}), _which)
 

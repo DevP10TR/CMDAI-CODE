@@ -49,7 +49,7 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 - **Your own words.** Write what the agent should do. CMDAI CODE can improve the text and the name for you.
 - **Simple schedule.** One date from the calendar, every day, once a week or once a month.
 - **Nothing changes behind your back.** The agent works on a copy of the project. You see the differences, then save or reject them, and you can undo a save.
-- **Three kinds of project.** A folder on this computer, a project in CMDAI Code Cloud (your private repository), or one of your repositories on GitHub. Changes to a repository become a pull request when you say so.
+- **Three kinds of project.** A folder on this computer, a project in CMDAI CODE Cloud (your private repository), or one of your repositories on GitHub. Changes to a repository become a pull request when you say so.
 - **Own settings for each.** Model, project, what it may do and what happens when it finishes.
 - **Countdown.** See how much time is left until the next start.
 - **Report and chat.** Read what was done, or open the whole run step by step in a panel beside it.

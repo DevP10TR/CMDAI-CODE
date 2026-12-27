@@ -662,7 +662,7 @@ def _put_secret(github: GitHub, repo: str, name: str, value: str) -> None:
 
 
 def folders_there() -> List[str]:
-    """Folders of this computer that have a copy in CMDAI Code Cloud."""
+    """Folders of this computer that have a copy in CMDAI CODE Cloud."""
     copies = {i for account in accounts().values() for i, entry in (account.get("sent") or {}).items() if entry.get("tree")}
     found = [a.workdir for a in au.list_automations() if a.id in copies and os.path.isdir(a.workdir)]
     return list({os.path.normcase(folder): folder for folder in found}.values())
@@ -1012,7 +1012,7 @@ def _cell(text: Any, limit: int = 90) -> str:
 
 def _logo(line: str, blue: str) -> str:
     """The logo of CMDAI CODE inside a cloud."""
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 36" width="176" height="132" fill="none" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="CMDAI Code Cloud">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 36" width="176" height="132" fill="none" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="CMDAI CODE Cloud">
   <path stroke="{line}" stroke-width="2.4" d="M12.5 33.5a9.7 9.7 0 0 1-1.6-19.2A13.6 13.6 0 0 1 36.6 12.7a10.5 10.5 0 0 1-1.1 20.8Z"/>
   <g transform="translate(14.7 11.3) scale(.78)" stroke-width="2.8">
     <path stroke="{line}" d="M20.6 7L12 2L3.4 7V17L12 22L20.6 17"/>
@@ -1042,10 +1042,10 @@ def _readme(settings: List[Dict[str, Any]]) -> str:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo-light.svg" alt="CMDAI Code Cloud logo" width="176">
+  <img src="assets/logo-light.svg" alt="CMDAI CODE Cloud logo" width="176">
 </picture>
 
-<h1>CMDAI Code Cloud</h1>
+<h1>CMDAI CODE Cloud</h1>
 
 <p><strong>Your automations run here, also when your computer is off.</strong><br>
 Only you can see this repository. It is made by <a href="https://github.com/DevP10TR/CMDAI-CODE">CMDAI CODE</a>.</p>
