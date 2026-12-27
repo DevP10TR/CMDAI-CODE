@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo-light.svg" alt="CMDAI CODE Automations logo" width="165">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/automations-logo-dark.svg">
+  <img src="assets/automations-logo-light.svg" alt="CMDAI CODE Automations logo" width="165">
 </picture>
 
 <h1>CMDAI CODE Automations</h1>
@@ -55,7 +55,7 @@ Then open `/automations` in the terminal, or **Automations** in the web UI. Both
 - **Messages.** Windows tells you when a run is done, and CMDAI CODE shows what happened while you were away.
 
 <p align="center">
-  <img src="assets/screenshots/terminal.png" alt="The same automation in the terminal" width="85%">
+  <img src="assets/screenshots/automations-terminal.png" alt="The same automation in the terminal" width="85%">
 </p>
 
 ## Where an automation runs
