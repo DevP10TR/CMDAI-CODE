@@ -221,13 +221,7 @@ _Rows, _Rows:focus {
 
 .automations-button.is-wide {
     width: 100%;
-    height: 3;
     margin: 0 0 1 0;
-    content-align: center middle;
-}
-
-.is-small .automations-button.is-wide {
-    height: 1;
 }
 
 .automations-button.is-delete {
