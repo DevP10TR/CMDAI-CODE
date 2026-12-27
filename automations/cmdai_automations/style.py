@@ -1,37 +1,41 @@
 """How the automations windows look."""
 
 STYLE = """
-/* Automations: same chrome as the MCP window, with room for the settings. */
+/* Automations: the same window as /models. */
 #modal-dialog.automations-dialog {
-    width: 94;
-    max-width: 94%;
+    width: 82;
+    max-width: 92%;
     height: auto;
     max-height: 88%;
 }
 
 #modal-dialog.automations-dialog #modal-list {
     height: auto;
-    max-height: 26;
+    max-height: 16;
+    scrollbar-size-vertical: 0;
+}
+
+#modal-dialog.automations-dialog #releases-preview {
+    height: auto;
+    max-height: 18;
+}
+
+#question-buttons {
+    height: 1;
 }
 
 #automations-info {
     height: auto;
     max-height: 8;
+    margin-top: 1;
     border-top: solid #21262d;
     color: #8b949e;
 }
 
-#modal-dialog.automation-pick {
-    width: 78;
-}
-
-#modal-dialog.automation-calendar {
-    width: 48;
-}
-
 #calendar-month {
+    width: 42;
     height: 2;
-    padding: 0 1;
+    margin-left: 18;
 }
 
 #calendar-back, #calendar-next {
@@ -48,16 +52,17 @@ STYLE = """
 #calendar-days {
     width: 42;
     height: auto;
-    margin: 0 1 1 1;
+    margin-left: 18;
 }
 
-#modal-dialog.automation-folders {
-    width: 76;
+#form-line {
+    height: auto;
+    padding: 0 1;
+    border-left: thick #30363d;
 }
 
 #request-note {
     height: auto;
-    padding: 0 1;
     margin-bottom: 1;
 }
 

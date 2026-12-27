@@ -15,6 +15,7 @@ import webbrowser
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from rich.markdown import Markdown
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -22,11 +23,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.geometry import Region
 from textual.screen import ModalScreen
-from textual.widgets import Input, OptionList, RichLog, Static, TextArea
+from textual.widgets import Button, Input, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from cmdai.core import folder_window
-from cmdai.tui.modals.mcp_servers import _PromptScreen
 from cmdai.tui.widgets.helpers import copy_text_to_clipboard
 
 from . import automations as au
@@ -90,6 +90,14 @@ def _heading(label: str) -> Option:
     return Option(Text(label, style=f"bold {_MUTED}"), disabled=True)
 
 
+def _hints(**keys: str) -> Text:
+    """The line at the bottom, like in the other windows: a key and what it does."""
+    line = Text()
+    for key, meaning in keys.items():
+        line.append("   " if line else "").append(key.replace("_", "+"), style=_DIM).append(f" {meaning}", style=_MUTED)
+    return line
+
+
 def use_style(app: Any) -> None:
     """Add the look of these windows to the app. Call it before opening one."""
     if not app.stylesheet.has_source("cmdai_automations", "STYLE"):
@@ -136,12 +144,71 @@ class _ListModal(ModalScreen[Optional[str]]):
             self.listing.highlighted = next((i for i, r in enumerate(rows) if not r.disabled), None)
 
 
-class _TokenScreen(_PromptScreen):
-    """The same prompt with the typed text hidden."""
+class _FormModal(ModalScreen[Optional[List[str]]]):
+    """A few labelled fields and one button, like Add MCP Server. Returns what was typed."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Back", priority=True),
+        Binding("up", "app.focus_previous", "", show=False, priority=True),
+        Binding("down", "app.focus_next", "", show=False, priority=True),
+        Binding("ctrl+y", "copy", "", show=False, priority=True),
+    ]
+
+    def __init__(self, title: str, text: str, fields: List[Tuple[str, str, str]], yes: str, line: str = "", hidden: bool = False) -> None:
+        super().__init__()
+        self.form_title, self.text, self.fields, self.yes, self.line, self.hidden = title, text, fields, yes, line, hidden
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
+            with Horizontal(id="modal-header"):
+                yield Static(Text(self.form_title, style="bold white"), id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            with VerticalScroll(id="question-scroll", can_focus=False):
+                yield Static(Text(self.text, style=_DIM), id="request-note")
+                if self.line:
+                    yield Static(Text(self.line, style=_TEXT), id="form-line")
+            with Vertical(id="mcp-add-form"):
+                for label, example, value in self.fields:
+                    yield Static(Text(label, style=_MUTED), classes="mcp-add-label")
+                    yield Input(value=value, placeholder=example, password=self.hidden, classes="form-field")
+            yield Button(self.yes, id="mcp-add-save-btn")
+            yield Static(_hints(Enter=self.yes, **({"Ctrl_Y": "Copy the line"} if self.line else {})), id="automations-info")
 
     def on_mount(self) -> None:
-        super().on_mount()
-        self.query_one("#mcp-rename-input", Input).password = True
+        inputs = list(self.query(Input))
+        next((i for i in inputs if not i.value), inputs[0]).focus()
+
+    def action_copy(self) -> None:
+        if self.line and copy_text_to_clipboard(self.line):
+            self.app.notify("The line is copied.", title="Automations", timeout=3.0)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Input.Submitted)
+    @on(Button.Pressed)
+    def _send(self, event: Any) -> None:
+        event.stop()
+        typed = [i.value.strip() for i in self.query(Input)]
+        if all(typed):
+            self.dismiss(typed)
+        else:
+            list(self.query(Input))[typed.index("")].focus()
+
+
+def _tree(files: List[str]) -> List[str]:
+    """Paths as lines, every folder once and its files under it."""
+    lines: List[str] = []
+    open_folders: List[str] = []
+    for path in sorted(files, key=lambda f: ("/" not in f, f.lower())):
+        *folders, name = path.split("/")
+        same = 0
+        while same < min(len(folders), len(open_folders)) and folders[same] == open_folders[same]:
+            same += 1
+        lines += [f"{'  ' * (depth + 1)}{folders[depth]}/" for depth in range(same, len(folders))]
+        open_folders = folders
+        lines.append(f"{'  ' * (len(folders) + 1)}{name}")
+    return lines
 
 
 class _SendModal(_ListModal):
@@ -154,22 +221,23 @@ class _SendModal(_ListModal):
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("[bold white]Send this project there?[/]", id="modal-title")
+                yield Static(Text(f"Send this project to {'your server' if '@' in self.plan['repo'] else 'GitHub'}?", style="bold white"), id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             yield OptionList(id="modal-list")
             yield Static(Text(
-                f"Goes to {self.plan['repo']}{'' if '@' in self.plan['repo'] else ', visible only to you'}. "
+                f"The folder {self.plan['folder']} goes to {self.plan['repo']}{'' if '@' in self.plan['repo'] else ', visible only to you'}. "
                 f"Your {self.plan['provider']} API key is stored there "
                 f"{'in a file only that user can read' if '@' in self.plan['repo'] else 'as an encrypted secret'}, and the agent can use it. A separate key only for this is safest.",
                 style=_DIM), id="automations-info")
 
     def on_mount(self) -> None:
         files, skipped, shown = self.plan["files"], self.plan["skipped"], 1000
-        size = self.plan["bytes"] / 1_048_576
-        rows = [_row("Send", f"{len(files)} file{'' if len(files) == 1 else 's'}, {size:.1f} MB", id="send"), _row("Cancel", id="cancel")]
+        size = self.plan["bytes"]
+        size = f"{size / 1_048_576:.1f} MB" if size > 104_857 else f"{-(-size // 1024)} KB"
+        rows = [_row("Send", f"{len(files)} file{'' if len(files) == 1 else 's'}, {size}", id="send"), _row("Cancel", id="cancel")]
         if skipped:
             rows += [_heading("Stays here: keys, passwords or very large files")] + [_row(f) for f in skipped[:shown]]
-        rows += [_heading(f"Files in the folder {self.plan['folder']}")] + [_row(f) for f in files[:shown]]
+        rows += [_heading("Files that are sent"), _row(f"{self.plan['folder']}/", style=f"bold {_TEXT}")] + [_row(line) for line in _tree(files[:shown])]
         if len(files) > shown:
             rows.append(_row(f"and {len(files) - shown} more"))
         self.fill(rows, "send")
@@ -194,11 +262,12 @@ class _PickModal(_ListModal):
         super().__init__()
         self.notes = notes or {}
         self.pick_title, self.names, self.current, self.many = title, names, current, many
+        self.beside = False
         if many:
             self.current = list(current)
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-dialog", classes="automations-dialog automation-pick"):
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static(Text(self.pick_title, style="bold white"), id="modal-title")
                 yield Static("[dim]esc done[/]" if self.many else "[dim]esc[/]", id="modal-esc")
@@ -207,15 +276,26 @@ class _PickModal(_ListModal):
 
     @on(OptionList.OptionHighlighted)
     def _marked(self) -> None:
-        text = Text(style=_DIM)
-        if any(self.notes.values()):
-            text.append(f"{self.notes.get(self.selected(), '')}\n\n", style=_TEXT)
-        text.append("↑↓ Move   Enter On or off   Esc Done" if self.many else "↑↓ Move   Enter Choose   Esc Back")
-        self.query_one("#automations-info", Static).update(text)
+        text = Text()
+        note = "" if self.beside else self.notes.get(self.selected(), "")
+        if note:
+            text.append(f"{note}\n\n", style=_DIM)
+        self.query_one("#automations-info", Static).update(text.append_text(_hints(Enter="On or off" if self.many else "Choose")))
 
     def _show(self, keep: str) -> None:
-        rows = [_row(f"{'● ' if k in self.current else '○ '}{name}" if self.many else name, id=k)
-                for k, name in self.names.items()]
+        wide = max(map(len, self.names.values())) + 3
+        # What a choice means stands beside it, or below the list when there is no room.
+        room = min(82, int(self.app.size.width * 0.92)) - 6
+        self.beside = all(wide + len(self.notes.get(k, "")) <= room for k in self.names)
+        rows = []
+        for key, name in self.names.items():
+            line = Text(no_wrap=True, overflow="ellipsis")
+            chosen = key in (self.current if self.many else [self.current])
+            line.append("• " if chosen else "  ", style="bold #58a6ff")
+            line.append(f"{name:<{wide}}" if self.beside else name, style="bold white" if chosen else "#e6edf3")
+            if self.beside:
+                line.append(self.notes.get(key, ""), style=_DIM)
+            rows.append(Option(line, id=key))
         self.fill(rows, keep)
 
     def on_mount(self) -> None:
@@ -256,7 +336,7 @@ class _CalendarModal(ModalScreen[Optional[str]]):
         self.day = current if self.any_month else max(self.today, date.fromisoformat(current))
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-dialog", classes="automations-dialog automation-calendar"):
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static(Text("Day of the month" if self.any_month else "Choose a date", style="bold white"),
                              id="modal-title")
@@ -266,8 +346,8 @@ class _CalendarModal(ModalScreen[Optional[str]]):
                 yield Static("", id="calendar-name")
                 yield Static("›", id="calendar-next")
             yield Static("", id="calendar-days")
-            yield Static(Text("←→↑↓ Day   Enter Choose" if self.any_month
-                              else "←→↑↓ Day   PgUp/PgDn Month   Enter Choose", style=_DIM), id="automations-info")
+            yield Static(_hints(Enter="Choose") if self.any_month
+                         else _hints(**{"PgUp/PgDn": "Month", "Enter": "Choose"}), id="automations-info")
 
     def on_mount(self) -> None:
         self.query_one("#calendar-month").display = not self.any_month
@@ -355,7 +435,7 @@ class _FolderModal(_ListModal):
         self.entries: List[Tuple[str, str]] = []  # name, path
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-dialog", classes="automations-dialog automation-folders"):
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static(Text("Choose the project folder", style="bold white"), id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
@@ -415,9 +495,9 @@ class _FolderModal(_ListModal):
                 keep = f"d{index}" if path == came_from else keep
         self.fill(rows, keep)
         self.query_one("#folder-path", Static).update(Text(self.folder or "This computer", style=_TEXT, overflow="fold"))
-        hint = f"Search: {self.search}   Backspace Delete" if self.search else \
-            "Enter Open   ← Folder above   Type to search   Esc Cancel"
-        self.query_one("#automations-info", Static).update(Text(hint, style=_DIM))
+        self.query_one("#automations-info", Static).update(
+            Text(f"Search: {self.search}   ", style=_TEXT).append_text(_hints(Backspace="Delete")) if self.search
+            else _hints(**{"Enter": "Open", "←": "Folder above", "Type": "Search"}))
 
     def action_up(self) -> None:
         if self.folder:
@@ -475,7 +555,7 @@ class _TimeModal(ModalScreen[Optional[str]]):
         self.hour, self.minute, self.cell = hour, minute, hour
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-dialog", classes="automations-dialog automation-calendar"):
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static("", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
@@ -500,8 +580,8 @@ class _TimeModal(ModalScreen[Optional[str]]):
             text.append("\n" if cell % 6 == 5 else " ")
         text.rstrip()
         self.query_one("#calendar-days", Static).update(text)
-        self.query_one("#automations-info", Static).update(Text(
-            "Arrows Move   Enter Choose the hour" if self.cell < 24 else "Arrows Move   Enter Choose the minutes", style=_DIM))
+        self.query_one("#automations-info", Static).update(
+            _hints(Enter="Choose the hour" if self.cell < 24 else "Choose the minutes"))
 
     def _go(self, cell: int) -> None:
         self.cell = cell
@@ -924,11 +1004,14 @@ class _Page(ModalScreen[Any]):
         def _confirmed(yes: Optional[bool]) -> None:
             if yes:
                 self._try(au.delete_automation, a.id)
+                if a.where != "local" and au.get_automation(a.id) is None:
+                    cloud.sync_in_background()  # It also leaves GitHub or the server at once.
                 self.redraw()
 
+        gone = {"github": " It also disappears from your repository on GitHub.", "server": " It also disappears from your server."}.get(a.where, "")
         self.open_over(_QuestionModal(
             "Delete automation",
-            f"Delete '{a.name}' with its results and any changes still waiting?",
+            f"Delete '{a.name}' with its results and any changes still waiting?{gone}",
             "Delete", danger=True), _confirmed)
 
 
@@ -998,34 +1081,38 @@ def _report_text(run: au.Run) -> str:
 
 
 class _QuestionModal(ModalScreen[bool]):
-    """Yes or no with real buttons. "Cancel" comes first, so Enter alone changes nothing."""
+    """Yes or no, two buttons in one line. "Cancel" comes first, so Enter alone changes nothing."""
 
-    BINDINGS = [Binding("escape", "close", "Back", priority=True)]
+    BINDINGS = [Binding("escape", "dismiss_modal", "Back", priority=True),
+                *[Binding(key, "app.focus_next", "", show=False, priority=True) for key in ("left", "right", "up", "down")]]
 
     def __init__(self, title: str, text: str, yes: str, danger: bool = False) -> None:
         super().__init__()
         self.question, self.text, self.yes, self.danger = title, text, yes, danger
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-dialog", classes="automations-dialog automation-pick"):
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
                 yield Static(Text(self.question, style="bold white"), id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
             with VerticalScroll(id="question-scroll", can_focus=False):
-                yield Static(Text(self.text, style=_TEXT), id="request-note")
-            yield _Button("no", wide=True)
-            yield _Button("yes", wide=True)
+                yield Static(Text(self.text, style=_DIM), id="request-note")
+            with Horizontal(id="question-buttons"):
+                yield _Button("no")
+                yield _Button("yes")
 
     def on_mount(self) -> None:
-        self.query_one("#b-no", _Button).show("Cancel")
-        self.query_one("#b-yes", _Button).show(self.yes)
-        self.query_one("#b-yes").set_class(self.danger, "is-delete")
-        self.query_one("#b-no").focus()
+        no, yes = self.query_one("#b-no", _Button), self.query_one("#b-yes", _Button)
+        no.show("Cancel")
+        yes.show(self.yes)
+        no.add_class("is-first")
+        yes.set_class(self.danger, "is-delete")
+        no.focus()
 
     def press(self, key: str) -> None:
         self.dismiss(key == "yes")
 
-    def action_close(self) -> None:
+    def action_dismiss_modal(self) -> None:
         self.dismiss(False)
 
 
@@ -1396,7 +1483,7 @@ class AutomationFormModal(_Page):
         if self.is_new:
             for kind, name in (("github", "GitHub"), ("server", "Your own server")):
                 if not any(place.startswith(f"{kind}:") for place in places):
-                    places[kind] = f"{name} (connect after creating)"
+                    places[kind] = f"{name} (connect later)"
         elif self.values["where"] not in places:
             places[self.values["where"]] = au.place_label(self.values["where"])
         return places
@@ -1600,8 +1687,9 @@ class AutomationFormModal(_Page):
     def _picked(self, key: str, new: str) -> None:
         if key == "check":
             if new == "type":
-                self._ask(_PromptScreen("Command that tests the project", self.values["check"]),
-                          lambda typed: typed and self._set("check", typed))
+                self._ask(_FormModal("Command that tests the project", "The agent runs it after its changes, to check that everything still works.",
+                                     [("Command", "npm test", self.values["check"])], "Save"),
+                          lambda typed: typed and self._set("check", typed[0]))
                 return
             new = "" if new == "auto" else new
         self._set(key, new)
@@ -1659,6 +1747,8 @@ class AutomationFormModal(_Page):
         else:
             self._choose_server() if place == "server" else self._choose_connection()
 
+    _server_typed: List[str] = ["", ""]
+
     def _choose_server(self) -> None:
         ways = {"new": "Connect a server", **{f"off:{address}": f"Disconnect {address}" for address in servers.servers()}}
         notes = {"new": VALUE_HELP["where"]["server"],
@@ -1673,22 +1763,18 @@ class AutomationFormModal(_Page):
         self._ask(_PickModal("Your servers", ways, "", notes=notes), _chosen)
 
     def _ask_for_server(self, line: str) -> None:
-        def _agreed(yes: Optional[bool]) -> None:
-            if yes:
-                copy_text_to_clipboard(line)
-                self._ask(_PromptScreen("The line is copied. Paste it there, then write your user name on the server"), _named)
+        def _typed(answer: Optional[List[str]]) -> None:
+            if answer:
+                self._server_typed = answer  # Still there when the server did not let us in.
+                self._in_background("Preparing the server. This can take a minute…",
+                                    lambda: servers.connect("@".join(answer)), self._server_connected)
 
-        def _named(user: Optional[str]) -> None:
-            if user:
-                self._ask(_PromptScreen("Address of the server, for example 192.168.1.20"), lambda address: address and self._in_background(
-                    "Preparing the server. This can take a minute…", lambda: servers.connect(f"{user}@{address}"), self._server_connected))
-
-        self._ask(_QuestionModal(
+        user, address = self._server_typed
+        self._ask(_FormModal(
             "Connect your server",
-            "It needs Linux or macOS, with SSH, Python 3.10, Git and cron. Paste this line in its terminal. "
-            f"It lets this computer in without a password:\n\n{line}\n\n"
-            "Everything there is in one folder, ~/.cmdai-automations, and one line in cron. "
-            "The agent works with the rights of that user.", "Copy the line"), _agreed)
+            "A rented server or your other computer with Linux or macOS. It needs SSH, Python 3.10, Git and cron. "
+            "Paste this line in its terminal. It lets this computer in without a password.",
+            [("User name on the server", "ubuntu", user), ("Server address", "192.168.1.20", address)], "Connect", line), _typed)
 
     def _server_connected(self, address: str) -> None:
         self.say(f"Connected to {address}.")
@@ -1736,15 +1822,19 @@ class AutomationFormModal(_Page):
             if not yes:
                 return
             webbrowser.open(cloud.NEW_TOKEN_URL)
-            self._ask(_TokenScreen("GitHub access token"), lambda token: token and self._in_background(
-                "Connecting…", lambda: cloud.connect(token), self._connected))
+            self._ask(_FormModal(
+                "Connect your GitHub account",
+                "GitHub opened in the browser with the permissions already selected. Choose how long the token should work, "
+                "press Generate token at the bottom, copy it and paste it here.",
+                [("Access token", "ghp_...", "")], "Connect", hidden=True), lambda typed: typed and self._in_background(
+                    "Connecting…", lambda: cloud.connect(typed[0]), self._connected))
 
         self._ask(_QuestionModal(
             "Connect your GitHub account",
             "CMDAI CODE will create one private repository on your account, cmdai-code-cloud, for all your automations.\n\n"
             "GitHub has no narrower permission for this, so the login could also reach your other repositories. "
             "CMDAI CODE does not use them, and the login is stored only on this computer.",
-            "Connect"), _agreed)
+            "Open GitHub"), _agreed)
 
     def _sign_out(self, login: str) -> None:
         def _out(_: Any) -> None:
@@ -1890,57 +1980,75 @@ class AutomationFormModal(_Page):
         self.dismiss({**self.values, "name": name, "prompt": prompt, "schedule": schedule})
 
 
+class _ReportModal(ModalScreen[None]):
+    """What one run did, in the window of a single release of the changelog."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Back", priority=True),
+        Binding("enter", "chat", "Open chat", priority=True),
+        Binding("up", "scroll(-2)", "", show=False, priority=True),
+        Binding("down", "scroll(2)", "", show=False, priority=True),
+    ]
+
+    def __init__(self, run: au.Run) -> None:
+        super().__init__()
+        self.run_shown = run
+
+    def compose(self) -> ComposeResult:
+        run = self.run_shown
+        text = run.report or f"{au.outcome_text(run)}."
+        if run.changes:
+            text += "\n\n**What changed**\n\n" + "\n".join(f"- {change}" for change in run.changes)
+        with Vertical(id="modal-dialog", classes="automations-dialog"):
+            with Horizontal(id="modal-header"):
+                yield Static(Text(run.name, style="bold white"), id="modal-title")
+                yield Static("[dim]esc[/]", id="modal-esc")
+            yield Static(Text(f"{au.format_when(run.started_at)} · {au.format_duration(run.seconds)} · {au.outcome_text(run)}", style=_DIM),
+                         id="releases-hint")
+            with VerticalScroll(id="releases-preview"):
+                yield Static(Markdown(text), id="releases-body")
+            yield Static(_hints(Enter="Open chat"), id="automations-info")
+
+    def action_scroll(self, lines: int) -> None:
+        self.query_one("#releases-preview").scroll_relative(y=lines, animate=False)
+
+    def action_chat(self) -> None:
+        _open_chat(self.app, self.run_shown.id)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class AutomationNoticeModal(_ListModal):
-    """What finished while CMDAI CODE was closed. The highlighted run unfolds."""
+    """What finished while CMDAI CODE was closed, listed like the changelog. Enter opens the report."""
 
     def __init__(self, runs: List[au.Run]) -> None:
         super().__init__()
         self.runs = runs
-        self._open = -1
 
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-dialog", classes="automations-dialog"):
             with Horizontal(id="modal-header"):
-                yield Static("[bold white]While you were away[/]", id="modal-title")
+                yield Static("While you were away", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
-            yield OptionList(*[Option(self._line(r, False), id=r.id) for r in self.runs], id="modal-list")
-            yield Static(Text("↑↓ select   Enter Open chat   Esc Later", style=_DIM), id="automations-info")
+            yield OptionList(id="modal-list")
+            yield Static(_hints(Enter="Open"), id="automations-info")
 
     def on_mount(self) -> None:
+        rows = []
+        for run in self.runs:
+            line = Text("  ", no_wrap=True, overflow="ellipsis")
+            line.append(run.name[:32], style="bold #58a6ff")
+            line.append(f"  {au.format_when(run.started_at)}  ", style=_DIM)
+            line.append(au.outcome_text(run), style=_TEXT)
+            rows.append(Option(line, id=run.id))
+        self.fill(rows)
         self.listing.focus()
-        self.listing.highlighted = 0
-        self._unfold(0)
-
-    @staticmethod
-    def _line(run: au.Run, unfolded: bool) -> Text:
-        line = Text()
-        line.append(f"{'▾' if unfolded else '▸'} {run.name[:40]:<42}", style="bold")
-        line.append(f"{au.format_when(run.started_at):<16}{au.format_duration(run.seconds)}")
-        if unfolded:
-            if run.changes:
-                line.append("\n    What changed")
-                for change in run.changes:
-                    line.append(f"\n    - {change}")
-            line.append(f"\n    {au.outcome_text(run)}")
-        return line
-
-    def _unfold(self, index: int) -> None:
-        if index == self._open:
-            return
-        if 0 <= self._open < len(self.runs):
-            self.listing.replace_option_prompt_at_index(self._open, self._line(self.runs[self._open], False))
-        self._open = index
-        self.listing.replace_option_prompt_at_index(index, self._line(self.runs[index], True))
-
-    @on(OptionList.OptionHighlighted)
-    def _highlighted(self, event: OptionList.OptionHighlighted) -> None:
-        event.stop()
-        self._unfold(event.option_index)
 
     @on(OptionList.OptionSelected)
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        _open_chat(self.app, self.runs[event.option_index].id)
+        self.app.push_screen(_ReportModal(self.runs[event.option_index]))
 
     def action_dismiss_modal(self) -> None:
         self.dismiss(None)

@@ -10,13 +10,13 @@ from . import automations as au
 # One plain sentence for every value, shown next to it.
 VALUE_HELP: Dict[str, Dict[str, str]] = {
     "repeat": {
-        "once": "You choose the date in a calendar. It runs one time.",
-        "daily": "It runs each day at the time you choose.",
-        "weekly": "It runs on one day of the week that you choose.",
-        "monthly": "It runs on one day of the month that you choose.",
+        "once": "One time, on the date you choose.",
+        "daily": "Each day at the time you choose.",
+        "weekly": "One day of the week that you choose.",
+        "monthly": "One day of the month that you choose.",
     },
     "access": {
-        "read": "It reads the project and writes you a report. Nothing changes.",
+        "read": "It reads and writes you a report. Nothing changes.",
         "edit": "It can change files, but cannot run anything.",
         "full": "It can change files, install packages and run tests.",
     },
@@ -27,8 +27,8 @@ VALUE_HELP: Dict[str, Dict[str, str]] = {
     },
     "where": {
         "local": "Works only while this computer is on.",
-        "github": "Works also when this computer is off. Files go to a private repository.",
-        "server": "Works also when this computer is off. A rented server or your other computer, with Linux or macOS.",
+        "github": "Also works with this computer off. Files go to a private repository.",
+        "server": "Also works with this computer off. Needs Linux or macOS.",
     },
 }
 
