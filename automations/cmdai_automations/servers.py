@@ -179,7 +179,7 @@ def connect(where: str) -> str:
     """Prepare a server, given as user@address or user@address:port. No project is sent yet."""
     address, _, port = str(where or "").strip().removeprefix("ssh ").strip().partition(":")
     if not _ADDRESS.fullmatch(address):
-        raise cloud.CloudError("Write the user and the address of the server, for example me@example.com.")
+        raise cloud.CloudError("Check the user name and the address of the server, for example ubuntu and 192.168.1.20.")
     try:
         number = int(port or 22)
     except ValueError:

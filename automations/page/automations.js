@@ -687,23 +687,26 @@ export function start(app) {
       <ol class="au-steps">
         <li>Open the terminal of your server or other computer. It needs Linux or macOS, with SSH, Python 3.10, Git and cron.</li>
         <li>Paste this line there and press <b>Enter</b>. It lets this computer in without a password.</li>
-        <li>Write below who you are there and its address.</li>
+        <li>Write below the user name you have there and the address of the server.</li>
       </ol>
       <div class="au-line"><code>${esc(line)}</code><button type="button" class="ed-action-btn" data-copy>Copy</button></div>
-      <label class="np-field"><span>User and address</span><input type="text" class="glass-input" autocomplete="off" spellcheck="false" placeholder="me@example.com" /></label>
-      <details><summary>What happens then</summary><p>CMDAI CODE puts everything in one folder there, ~/.cmdai-automations, and adds one line to cron that looks every minute whether something should start. The agent works there with the rights of that user, so a separate user only for this is safest. If the server does not use port 22, add the port: me@example.com:2222.</p></details>`,
+      <div class="au-two"><label class="np-field"><span>User name on the server</span><input type="text" class="glass-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ubuntu" /></label>
+      <label class="np-field"><span>Server address</span><input type="text" class="glass-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.1.20" /></label></div>
+      <details><summary>What happens then</summary><p>CMDAI CODE puts everything in one folder there, ~/.cmdai-automations, and adds one line to cron that looks every minute whether something should start. The agent works there with the rights of that user, so a separate user only for this is safest. If the server does not use port 22, add the port to the address: 192.168.1.20:2222.</p></details>`,
       [{ key: "", label: "Cancel" }, { key: "yes", label: "Connect", look: "primary" }],
       (overlay, close) => {
         const go = overlay.querySelector("[data-key=yes]");
-        const input = overlay.querySelector("input");
+        const [user, server] = overlay.querySelectorAll("input");
         const copy = overlay.querySelector("[data-copy]");
         copy.addEventListener("click", () => navigator.clipboard.writeText(line).then(() => (copy.textContent = "Copied"), () => toast("Select the line and copy it yourself.", "error")));
         go.disabled = true;
-        input.addEventListener("input", () => {
-          address = input.value.trim();
-          go.disabled = !address.includes("@");
-        });
-        input.addEventListener("keydown", (e) => e.key === "Enter" && !go.disabled && close("yes"));
+        for (const input of [user, server]) {
+          input.addEventListener("input", () => {
+            address = `${user.value.trim()}@${server.value.trim()}`;
+            go.disabled = !user.value.trim() || !server.value.trim();
+          });
+          input.addEventListener("keydown", (e) => e.key === "Enter" && !go.disabled && close("yes"));
+        }
       });
     if (key !== "yes") return "";
     toast("Preparing the server. This can take a minute...");
@@ -913,7 +916,7 @@ export function start(app) {
     const key = await dialog("While you were away", runs.map((r, i) => `
       <details class="au-news"${i ? "" : " open"}><summary><b>${esc(r.name)}</b><span>${esc(r.when)}, ${esc(r.took)}</span></summary>
         <div class="assistant-md">${formatMd([r.report || r.outcome, r.changes.length ? `**What changed**\n${r.changes.map((c) => `- ${c}`).join("\n")}` : ""].filter(Boolean).join("\n\n"))}</div>
-        <p class="mx-sub">${esc(r.outcome)}.</p><button type="button" class="ed-action-btn" data-run="${esc(r.id)}">Open chat</button></details>`).join(""),
+        <p class="mx-sub">${esc(r.outcome)}.</p><button type="button" class="au-row au-open" data-run="${esc(r.id)}">${ICONS.chat}<span><b>Open chat</b><small>See step by step what the agent did.</small></span>${ICON_NEXT}</button></details>`).join(""),
       [{ key: "", label: "Close" }, { key: "all", label: "Open automations", look: "primary" }],
       (overlay, close) => overlay.querySelectorAll("[data-run]").forEach((b) => b.addEventListener("click", () => close(b.dataset.run))));
     if (key === "all") app.openView();

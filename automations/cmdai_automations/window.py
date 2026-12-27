@@ -1676,8 +1676,12 @@ class AutomationFormModal(_Page):
         def _agreed(yes: Optional[bool]) -> None:
             if yes:
                 copy_text_to_clipboard(line)
-                self._ask(_PromptScreen("The line is copied. Paste it there, then write user@address"), lambda address: address and self._in_background(
-                    "Preparing the server. This can take a minute…", lambda: servers.connect(address), self._server_connected))
+                self._ask(_PromptScreen("The line is copied. Paste it there, then write your user name on the server"), _named)
+
+        def _named(user: Optional[str]) -> None:
+            if user:
+                self._ask(_PromptScreen("Address of the server, for example 192.168.1.20"), lambda address: address and self._in_background(
+                    "Preparing the server. This can take a minute…", lambda: servers.connect(f"{user}@{address}"), self._server_connected))
 
         self._ask(_QuestionModal(
             "Connect your server",
