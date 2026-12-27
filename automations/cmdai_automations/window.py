@@ -29,6 +29,7 @@ from cmdai.tui.modals.mcp_servers import _PromptScreen
 
 from . import automations as au
 from . import background, cloud
+from .choices import INTERVALS, OLD_REPEAT, REPEAT, VALUE_HELP, WEEK, join_schedule, split_schedule
 from .style import STYLE
 
 _TEXT, _DIM, _MUTED, _ERROR = "#c9d1d9", "#8b949e", "#6e7681", "#f85149"
@@ -74,31 +75,6 @@ _HELP: Dict[str, str] = {
     "undo": "Takes these changes out of your project again.",
     "delete": "Deletes this automation and its results. Your project stays.",
 }
-# The same for single values, shown in the list of choices.
-_VALUE_HELP: Dict[str, Dict[str, str]] = {
-    "repeat": {
-        "once": "You choose the date in a calendar. It runs one time.",
-        "daily": "It runs each day at the time you choose.",
-        "weekly": "It runs on one day of the week that you choose.",
-        "monthly": "It runs on one day of the month that you choose.",
-    },
-    "access": {
-        "read": "It reads the project and writes you a report. Nothing changes.",
-        "edit": "It can change files, but cannot run anything.",
-        "full": "It can change files, install packages and run tests.",
-    },
-    "apply": {
-        "ask": "You see the changes first and decide. Safest choice.",
-        "tests": "Saves the changes if the tests pass. Otherwise it asks you.",
-        "auto": "Saves the changes without asking. You can still undo them.",
-    },
-    "where": {
-        "local": "Works only while this computer is on.",
-        "github": "Works also when this computer is off. Files go to a private repository.",
-    },
-}
-
-
 def _row(label: str, value: str = "", id: str = "", style: str = _TEXT, note: str = "") -> Option:
     line = Text(no_wrap=True, overflow="ellipsis")
     line.append(f"  {label:<30}" if value else f"  {label}", style=style)
@@ -206,61 +182,6 @@ class _SendModal(_ListModal):
         self.dismiss(None)
 
 
-_REPEAT = {
-    "once": "Custom (choose a date)",
-    "daily": "Every day",
-    "weekly": "Once a week",
-    "monthly": "Once a month",
-}
-# Still understood and shown, but no longer offered.
-_OLD_REPEAT = {
-    "weekdays": "Monday to Friday",
-    "days": "On several days",
-    "interval": "Every few minutes or hours",
-    "manual": "Only when I start it",
-    "cron": "Cron",
-}
-_INTERVALS = {"5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes", "1h": "hour", "2h": "2 hours",
-              "3h": "3 hours", "6h": "6 hours", "12h": "12 hours"}
-_WEEK = {"mon": "Monday", "tue": "Tuesday", "wed": "Wednesday", "thu": "Thursday", "fri": "Friday",
-         "sat": "Saturday", "sun": "Sunday"}
-
-
-def split_schedule(schedule: str) -> Dict[str, Any]:
-    """The schedule text as separate choices, with defaults for the unused ones."""
-    parts: Dict[str, Any] = {"repeat": "manual", "time": "09:00", "days": ["mon"], "day": 1, "every": "1h",
-                             "date": (date.today() + timedelta(days=1)).isoformat(),
-                             "cron": "0 9 * * 1-5"}
-    words = au.normalize_schedule(schedule).split()
-    if words[0] in ("daily", "weekdays"):
-        parts.update(repeat=words[0], time=words[1])
-    elif words[0] == "monthly":
-        parts.update(repeat="monthly", day=int(words[1]), time=words[2])
-    elif words[0] == "once":
-        parts.update(repeat="once", date=words[1], time=words[2])
-    elif words[0] == "every":
-        parts.update(repeat="interval", every="".join(words[1:]))
-    elif words[0] == "hourly":
-        parts.update(repeat="interval", every="1h")
-    elif words[0][:3] in _WEEK and len(words) == 2:
-        days = words[0].split(",")
-        parts.update(repeat="weekly" if len(days) == 1 else "days", days=days, time=words[1])
-    elif words[0] != "manual":
-        parts.update(repeat="cron", cron=" ".join(words))
-    return parts
-
-
-def join_schedule(parts: Dict[str, Any]) -> str:
-    repeat = "weekly" if parts["repeat"] == "days" else parts["repeat"]
-    return au.normalize_schedule({
-        "daily": f"daily {parts['time']}", "weekdays": f"weekdays {parts['time']}",
-        "weekly": f"{','.join(d for d in _WEEK if d in parts['days'])} {parts['time']}",
-        "monthly": f"monthly {parts['day']} {parts['time']}", "interval": f"every {parts['every']}",
-        "once": f"once {parts['date']} {parts['time']}",
-        "manual": "manual", "cron": parts["cron"],
-    }[repeat])
-
-
 class _PickModal(_ListModal):
     """A drop-down: dismisses with the chosen key. With ``many`` Enter switches
     entries on and off, and closing returns all that are on."""
@@ -362,7 +283,7 @@ class _CalendarModal(ModalScreen[Optional[str]]):
         if not self.any_month:
             self.query_one("#calendar-name", Static).update(
                 Text(f"{au._MONTH_NAMES[self.day.month - 1]} {self.day.year}", style="bold #e6edf3"))
-            text.append("".join(f"{name[:2]:^{self._CELL}}" for name in _WEEK.values()) + "\n", style=_MUTED)
+            text.append("".join(f"{name[:2]:^{self._CELL}}" for name in WEEK.values()) + "\n", style=_MUTED)
         chosen = self.day if self.any_month else self.day.day
         for week in self._weeks():
             for number in week:
@@ -1473,9 +1394,9 @@ class AutomationFormModal(_Page):
         current = self._value(key)
         if key == "repeat":
             # Older automations may have a schedule that is no longer offered.
-            return {**_REPEAT, **({current: _OLD_REPEAT[current]} if current in _OLD_REPEAT else {})}
+            return {**REPEAT, **({current: OLD_REPEAT[current]} if current in OLD_REPEAT else {})}
         if key == "every":
-            return {current: _INTERVALS.get(current, current), **_INTERVALS}
+            return {current: INTERVALS.get(current, current), **INTERVALS}
         if key == "where":
             return self._places()
         return _CHOICES[key][1]
@@ -1502,9 +1423,9 @@ class AutomationFormModal(_Page):
         elif repeat == "monthly":
             when.append(("day", "Day of the month", str(w["day"])))
         elif repeat in ("weekly", "days"):
-            when.append(("days", "Day of the week", ", ".join(_WEEK[d] for d in _WEEK if d in w["days"])))
+            when.append(("days", "Day of the week", ", ".join(WEEK[d] for d in WEEK if d in w["days"])))
         elif repeat == "interval":
-            when.append(("every", "Every", _INTERVALS.get(w["every"], w["every"])))
+            when.append(("every", "Every", INTERVALS.get(w["every"], w["every"])))
         if repeat not in ("manual", "interval", "cron"):
             when.append(("time", "Time", w["time"]))
         self.query_one("#when", _Rows).put(when, keep)
@@ -1623,10 +1544,10 @@ class AutomationFormModal(_Page):
         if key == "where" and not self.is_new:
             self._choose_place()
         elif key == "days" and self.when["repeat"] == "days":
-            self._ask(_PickModal("On which days", _WEEK, self.when["days"], many=True),
+            self._ask(_PickModal("On which days", WEEK, self.when["days"], many=True),
                       lambda days: self._set("days", days) if days else self._complain("Choose at least one day."))
         elif key == "days":
-            self._ask(_PickModal("On which day", _WEEK, self.when["days"][0]), lambda day: day and self._set("days", [day]))
+            self._ask(_PickModal("On which day", WEEK, self.when["days"][0]), lambda day: day and self._set("days", [day]))
         elif key == "model":
             from cmdai.tui.modals.models import ModelSelectModal
             self._ask(ModelSelectModal(self.values["provider"], self.values["model"]), self._model_picked)
@@ -1638,7 +1559,7 @@ class AutomationFormModal(_Page):
             self._choose_folder()
         elif key != "cron":
             title = next(name for k, name, _ in event.option_list.items if k == key)
-            self._ask(_PickModal(title, self._names(key), self._value(key) or "auto", notes=_VALUE_HELP.get(key)),
+            self._ask(_PickModal(title, self._names(key), self._value(key) or "auto", notes=VALUE_HELP.get(key)),
                       lambda new: new is not None and self._picked(key, new))
 
     def _choose_folder(self) -> None:
@@ -1708,7 +1629,7 @@ class AutomationFormModal(_Page):
                 self._set("where", place)
 
         self._ask(_PickModal("Where it runs", {**self._places(), "connect": "+ Connect another place"}, self.values["where"],
-                             notes={**_VALUE_HELP["where"], "connect": "Set up a new place to run."}), _chosen)
+                             notes={**VALUE_HELP["where"], "connect": "Set up a new place to run."}), _chosen)
 
     def _choose_connection(self) -> None:
         ways = {"github-git": "GitHub, with your Git login"}

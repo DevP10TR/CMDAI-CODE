@@ -561,7 +561,8 @@ def _runner_files() -> List[Tuple[Path, List[str]]]:
     """The agent's own code and this part, without their windows: folders and the files in them."""
     import cmdai
 
-    skip = {"tui", "editor", "desktop_bridge", "acp", "__pycache__", "window.py", "style.py", "review.py", "background.py"}
+    skip = {"tui", "editor", "desktop_bridge", "acp", "__pycache__", "window.py", "style.py", "review.py", "background.py",
+            "webpage.py", "choices.py"}
     found = []
     for package in (Path(cmdai.__file__).resolve().parent, Path(__file__).resolve().parent):
         names = [p.relative_to(package.parent) for p in sorted(package.rglob("*.py"))]

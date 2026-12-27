@@ -1,37 +1,104 @@
-<h1 align="center">CMDAI CODE Automations</h1>
+<div align="center">
 
-<p align="center"><strong>Tasks the agent does for you on schedule.</strong></p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img src="assets/logo-light.svg" alt="CMDAI CODE logo" width="140">
+</picture>
 
-This branch holds only the automations, an optional part of [CMDAI CODE](https://github.com/DevP10TR/CMDAI-CODE).
-CMDAI CODE downloads it for you, so there is nothing to clone here.
+<h1>CMDAI CODE Automations</h1>
+
+<p><strong>Tasks the agent does for you on schedule.</strong><br>
+In the terminal and in the browser, on your computer or on GitHub.</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square" alt="Python">
+  <img src="https://img.shields.io/badge/Branch-automations-3b82f6?style=flat-square" alt="Branch automations">
+  <a href="https://github.com/DevP10TR/CMDAI-CODE/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Personal%20%2F%20Non--Commercial-52525b?style=flat-square" alt="License"></a>
+</p>
+
+<p>
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#where-an-automation-runs">Where it runs</a> ·
+  <a href="#how-it-works">How it works</a>
+</p>
+
+</div>
+
+![An automation in the browser, with its next start, changes and last report](assets/screenshots/web.png)
+
+> [!NOTE]
+> This branch holds only the automations, an optional part of CMDAI CODE. The agent and the terminal app are on [`main`](https://github.com/DevP10TR/CMDAI-CODE/tree/main), the web UI is on [`web`](https://github.com/DevP10TR/CMDAI-CODE/tree/web).
 
 ## Install
 
-Open `/automations` in CMDAI CODE and choose **Install**, or use **Settings → System → Automations**, or run:
+You need CMDAI CODE. There is no need to clone this branch, CMDAI CODE downloads it:
 
-```
-cmdai code --automations install
+```text
+cmdai code --automations install     install the automations
+cmdai code --automations update      get the newest version
+cmdai code --automations remove      take them away, the automations you made stay
 ```
 
-`update` and `remove` work the same way. Removing keeps the automations you made.
+You can also install them in **Settings → System → Automations**, or in the browser under **Automations**.
+
+Then open `/automations` in the terminal, or **Automations** in the web UI. Both show the same automations.
+
+## Features
+
+- **Your own words.** Write what the agent should do. CMDAI CODE can improve the text and the name for you.
+- **Simple schedule.** One date from the calendar, every day, once a week or once a month.
+- **Nothing changes behind your back.** The agent works on a copy of the project. You see the differences, then save or reject them, and you can undo a save.
+- **Own settings for each.** Model, project folder, what it may do and what happens when it finishes.
+- **Countdown.** See how much time is left until the next start.
+- **Report and chat.** Read what was done, or open the whole run step by step.
+- **Messages.** Windows tells you when a run is done, and CMDAI CODE shows what happened while you were away.
+
+<p align="center">
+  <img src="assets/screenshots/terminal.png" alt="The same automation in the terminal" width="85%">
+</p>
 
 ## Where an automation runs
 
 | Place | Computer | CMDAI CODE |
 | --- | --- | --- |
-| This computer (Windows) | must be on, with you signed in | may be closed |
+| This computer (Windows) | must be on, with you signed in | may be closed, if you switch that on |
 | This computer (macOS, Linux) | must be on | must be open |
 | GitHub | may be off | may be closed |
 
-On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should
-start. On GitHub the automations run in one private repository of your own, `CMDAI-Code-Cloud`.
+On Windows one entry in the Task Scheduler, named `CMDAI CODE automations`, looks once a minute whether something should start. You can switch it off.
 
-## What is inside
+On GitHub the automations run in one private repository of your own, `CMDAI-Code-Cloud`. Before anything is sent you see the list of files. Files with keys and passwords stay on your computer. The API key of the chosen model is stored there as an encrypted secret.
 
-| File | What it does |
-| --- | --- |
-| `automations.py` | Automations, their schedule, runs and results |
-| `background.py` | The Windows Task Scheduler entry and the message when a run is done |
-| `cloud.py`, `cloud_runner.py` | Running on GitHub |
-| `window.py`, `style.py` | The `/automations` windows |
-| `review.py` | The diff editor with the changes of a run |
+## How it works
+
+```text
+/automations in the terminal  ─┐
+                               ├─>  automations.py  ->  a separate process for every run
+Automations in the web UI     ─┘
+```
+
+```text
+automations/
+├── cmdai_automations/
+│   ├── automations.py               automations, schedule, runs and results
+│   ├── background.py                Windows Task Scheduler and messages
+│   ├── cloud.py, cloud_runner.py    running on GitHub
+│   ├── choices.py                   the choices and their descriptions
+│   ├── window.py, style.py          the terminal windows
+│   ├── review.py                    the diff editor with the changes of a run
+│   └── webpage.py                   the server side of the web page
+└── page/
+    ├── automations.js               the web page
+    └── automations.css
+```
+
+The web UI has only the **Automations** button. It loads the page from `automations/page/`, so an update of this part does not need a new build of the web UI.
+
+Your automations and their results are in `~/.cmdai/automations`, outside your projects.
+
+## License
+
+Personal and non-commercial use. See [LICENSE](https://github.com/DevP10TR/CMDAI-CODE/blob/main/LICENSE) for the full terms.
+
+Copyright (c) 2026 DevP10TR. All Rights Reserved.
