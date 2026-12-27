@@ -116,7 +116,8 @@ _VALUE_HELP: Dict[str, Dict[str, str]] = {
     },
     "sync": {
         "auto": "New changes go to GitHub by themselves.",
-        },
+        "manual": "Nothing is sent until you press Send files.",
+    },
     "missed": {
         "once": "It runs once, as soon as you open CMDAI CODE.",
         "skip": "It waits for its next time.",
@@ -271,6 +272,7 @@ _OLD_REPEAT = {
     "weekdays": "Monday to Friday",
     "days": "On several days",
     "interval": "Every few minutes or hours",
+    "manual": "Only when I start it",
     "cron": "Cron",
 }
 _LIMITS = {"0": "No limit", "15": "15 minutes", "30": "30 minutes", "60": "1 hour", "120": "2 hours", "300": "5 hours"}
@@ -311,7 +313,8 @@ def join_schedule(parts: Dict[str, Any]) -> str:
         "weekly": f"{','.join(d for d in _WEEK if d in parts['days'])} {parts['time']}",
         "monthly": f"monthly {parts['day']} {parts['time']}", "interval": f"every {parts['every']}",
         "once": f"once {parts['date']} {parts['time']}",
-        }[repeat])
+        "manual": "manual", "cron": parts["cron"],
+    }[repeat])
 
 
 class _PickModal(_ListModal):
