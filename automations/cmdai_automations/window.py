@@ -67,7 +67,7 @@ _HELP: Dict[str, str] = {
     "save": "Saves everything and goes back.",
     "run": "Starts it right now, without waiting for its time.",
     "stop": "Stops the current run after the step it is doing.",
-    "chat": "Opens this run as a chat with everything it did. You can continue the work there.",
+    "chat": "Shows everything it did, step by step. Esc brings you back here.",
     "pause": "It stops starting by itself until you press Resume.",
     "resume": "It starts by itself again at its time.",
     "report": "What the agent said at the end. The arrows scroll it.",
@@ -1001,7 +1001,7 @@ class _Page(ModalScreen[Any]):
 
         self.open_over(_QuestionModal(
             "Delete automation",
-            f"Delete '{a.name}' with its results and any changes still waiting?\n\nIts chat stays in /sessions.",
+            f"Delete '{a.name}' with its results and any changes still waiting?",
             "Delete", danger=True), _confirmed)
 
 
@@ -1048,6 +1048,18 @@ class _Report(RichLog, can_focus=True):
         self.can_focus = len(lines) > self.MOST
 
 
+def _open_chat(app: Any, run_id: str) -> None:
+    """Show a run in the window for subagent chats. Closing it leads back to where it was opened."""
+    from cmdai.tui.modals.subagent_chat import SubagentChatModal
+
+    try:
+        shown = au.chat(run_id)
+    except ValueError as exc:
+        app.notify(str(exc), title="Automations", severity="warning", timeout=4.0, markup=False)
+        return
+    app.push_screen(SubagentChatModal(shown["role"], shown["goal"], "", agents=[shown]))
+
+
 def _report_text(run: au.Run) -> str:
     parts = [re.sub(r"\*\*|`|^#+ ", "", run.report, flags=re.M).strip() or f"{au.outcome_text(run)}."]
     if run.changes:
@@ -1090,7 +1102,7 @@ class _QuestionModal(ModalScreen[bool]):
 
 
 class AutomationsModal(_Page):
-    """`/automations`: all of them. Dismisses with the id of a run whose chat should open."""
+    """`/automations`: all of them."""
 
     def __init__(self, workdir: str, provider: str = "", model: str = "") -> None:
         super().__init__()
@@ -1165,9 +1177,6 @@ class AutomationsModal(_Page):
 
     def _open(self, automation_id: str, connect: bool = False) -> None:
         def _closed(answer: Any) -> None:
-            if isinstance(answer, tuple):
-                self.dismiss(answer[1])  # The run whose chat should open.
-                return
             self.redraw()
             if answer == "new":
                 self.action_switch_tab()
@@ -1248,7 +1257,16 @@ class _DetailModal(_Page):
         working = [r for r in runs if r.status == "running"]
         self.query_one("#automations-title", Static).update(Text(a.name, style="bold #e6edf3"))
         state = Text(au.describe_schedule(a.schedule), style="#e6edf3")
-        state.append(f"\n{_running_text(working[0]) if working else au.outlook(a, False, background.enabled())}", style=_DIM)
+        left = au.time_left(a)
+        if left:
+            state.append(f"   {left}", style=_DIM)
+        if working:
+            state.append(f"\n{_running_text(working[0])}", style=_DIM)
+        elif not left or a.queued or a.where == "local" and not os.path.isdir(a.workdir):
+            state.append(f"\n{au.outlook(a, False, True)}", style=_DIM)
+        elif a.where == "local" and not background.enabled():
+            state.append("\nStarts only if CMDAI CODE is open then. You can change that in /settings, System, Automations."
+                         if background.supported() else "\nStarts only if CMDAI CODE is open then.", style=_DIM)
         self.query_one("#live", Static).update(state)
         waiting = au.pending_run(a.id)
         count = len(waiting.changed_files) if waiting else 0
@@ -1291,7 +1309,7 @@ class _DetailModal(_Page):
         if key == "view":
             self._review(au.pending_run(self.automation_id))
         elif key == "chat" and last:
-            self.dismiss(("chat", last.id))
+            _open_chat(self.app, last.id)
         elif key == "web" and last:
             webbrowser.open(last.remote)
         elif key == "undo" and last:
@@ -1902,7 +1920,7 @@ class AutomationNoticeModal(_ListModal):
     @on(OptionList.OptionSelected)
     def _chosen(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self.dismiss(self.runs[event.option_index].id)
+        _open_chat(self.app, self.runs[event.option_index].id)
 
     def action_dismiss_modal(self) -> None:
         self.dismiss(None)

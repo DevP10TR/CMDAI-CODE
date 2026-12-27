@@ -144,10 +144,6 @@ class Run:
     files_at: float = 0.0  # when the project copy on GitHub last changed
 
     @property
-    def chat_id(self) -> str:
-        return f"automation_{self.id}"
-
-    @property
     def seconds(self) -> float:
         return max(0.0, (self.finished_at or time.time()) - self.started_at)
 
@@ -1138,6 +1134,21 @@ def outlook(automation: Automation, running: bool = False, background: bool = Fa
     return f"{when}, after the current run" if running and left < 600 else when
 
 
+def time_left(automation: Automation, now: Optional[float] = None) -> str:
+    """The countdown to the next start, empty when none is planned."""
+    if not automation.enabled or not automation.next_run_at:
+        return ""
+    left = int(automation.next_run_at - (time.time() if now is None else now))
+    if left <= 0:
+        return "starts in a moment"
+    days, hours, minutes, seconds = left // 86400, left // 3600 % 24, left // 60 % 60, left % 60
+    if days:
+        return f"in {days} day{'' if days == 1 else 's'} {hours} h {minutes} min"
+    if hours:
+        return f"in {hours} h {minutes} min {seconds} s"
+    return f"in {minutes} min {seconds} s" if minutes else f"in {seconds} s"
+
+
 def outcome_text(run: Run) -> str:
     """One plain sentence on how the run ended and what it waits for."""
     if run.status == "running":
@@ -1158,13 +1169,9 @@ def outcome_text(run: Run) -> str:
 # -------------------------------------------------------------------- chat
 
 
-def open_chat(run_id: str) -> str:
-    """Make a run a normal conversation, with its tools and results, and return the id.
-
-    Every run has its own one, made when it is first opened: a single one for
-    all runs would grow with each of them and mix old work into new questions.
-    """
-    from cmdai.core.sessions import SessionManager, transcript_from_messages
+def chat(run_id: str) -> Dict[str, Any]:
+    """A run as the window for subagent chats shows it. Nothing of it is saved among the sessions."""
+    from cmdai.core.sessions import transcript_from_messages
 
     run = get_run(run_id)
     automation = get_automation(run.automation_id) if run else None
@@ -1172,34 +1179,28 @@ def open_chat(run_id: str) -> str:
         raise ValueError("That run no longer exists.")
     if run.status in ("running", "skipped"):
         raise ValueError("There is nothing to show yet.")
-    manager = SessionManager(project_dir=automation.workdir)
-    if (manager.load_session(run.chat_id) or {}).get("messages"):
-        return run.chat_id  # The user may have continued it.
     try:
         messages = json.loads((_run_dir(run_id) / "chat.json").read_text(encoding="utf-8"))["messages"]
     except (OSError, ValueError, KeyError, TypeError):
         messages = []
+    task, events = automation.prompt, []
     if messages:
-        # The instructions about working alone are not for the reader, nor for the work after it.
-        messages[0]["content"] = str(messages[0].get("content") or "").split(_ALONE)[0]
-        transcript = transcript_from_messages(messages)
+        # The instructions about working alone are not for the reader.
+        task = str(messages[0].get("content") or "").split(_ALONE)[0]
+        for event in transcript_from_messages(messages[1:]):
+            if event["kind"] == "assistant":
+                events.append({"type": "text", "content": event["text"]})
+            elif event.get("tool"):
+                result = event.get("result") or {}
+                events.append({"tool": event["tool"], "target": event.get("target", ""), "result": result,
+                               "ok": bool(result.get("success", True))})
     else:
         # From GitHub or an older version: only the names of the steps are known.
-        messages = [{"role": "user", "content": automation.prompt}]
-        transcript = transcript_from_messages(messages)
         for step in run.steps[-50:]:
             tool, _, target = step.partition(" ")
-            transcript.append({"kind": "tool", "tool": tool, "target": target, "result": {"success": True, "content": ""}})
-    answer = _run_message(run)
-    messages.append({"role": "assistant", "content": answer})
-    transcript.append({"kind": "assistant", "text": answer})
-    # No model is stored: opening a session switches the whole app to its model.
-    if not manager.save_session(
-        session_id=run.chat_id, messages=messages, model_id="", transcript=transcript, workdir=automation.workdir,
-        title=f"{run.name}, {time.strftime('%d.%m %H:%M', time.localtime(run.started_at))}", agent_mode="auto",
-    ):
-        raise ValueError("The conversation could not be saved.")
-    return run.chat_id
+            events.append({"tool": tool, "target": target, "result": {"success": True, "content": ""}, "ok": True})
+    events.append({"type": "text", "content": _run_message(run)})
+    return {"role": run.name, "goal": task, "system_prompt": "", "status": "completed", "elapsed": run.seconds, "events": events}
 
 
 def _run_message(run: Run) -> str:
@@ -1209,7 +1210,7 @@ def _run_message(run: Run) -> str:
     if run.check_output:
         parts.append("**Tests**\n" + run.check_output.splitlines()[0])
     if run.apply_state == "pending":
-        parts.append("These changes are not in your project yet. Open `/automations` to review them.")
+        parts.append("These changes are not in your project yet.")
     return "\n\n".join(parts)
 
 
