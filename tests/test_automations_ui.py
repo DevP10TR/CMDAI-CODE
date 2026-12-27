@@ -738,7 +738,7 @@ def test_repository_and_branch_are_chosen(tmp_path, monkeypatch):
         highlight(page, "#how", "project")
         await pilot.press("enter")
         await pilot.pause()
-        assert list(app.screen.names.values()) == ["Folder on this computer", "CMDAI Code Cloud", "Repository on GitHub"]
+        assert list(app.screen.names.values()) == ["Folder on this computer", "CMDAI CODE Cloud", "Repository on GitHub"]
         await pilot.press("down", "down", "enter")
         await pilot.pause(0.3)
         assert list(app.screen.names) == ["me/blog", "me/shop", "me/shoes"]
