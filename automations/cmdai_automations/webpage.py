@@ -93,7 +93,7 @@ def _choices(_data: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "repeat": REPEAT, "old_repeat": OLD_REPEAT, "week": WEEK, "every": INTERVALS, "access": au.ACCESS, "apply": au.APPLY,
         "where": places, "notes": VALUE_HELP, "when": split_schedule("daily 09:00"),
-        "ways": _ways(), "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
+        "login": bool(cloud.CLIENT_ID), "new_token": cloud.NEW_TOKEN_URL, "explorer": background.supported(), "home": str(Path.home()),
     }
 
 
@@ -303,7 +303,7 @@ def _part(_data: Dict[str, Any]) -> Dict[str, Any]:
     return {"background": {"supported": background.supported(), "on": background.enabled(refresh=True)},
             "accounts": [{"login": login, "repo": account["repo"], "problem": str(account.get("error") or ""),
                           "automations": [a.name for a in cloud.using(login)]} for login, account in cloud.accounts().items()],
-            "ways": _ways(), "new_token": cloud.NEW_TOKEN_URL, "folder": str(au.root_dir()), "explorer": os.name == "nt"}
+            "login": bool(cloud.CLIENT_ID), "new_token": cloud.NEW_TOKEN_URL, "folder": str(au.root_dir()), "explorer": os.name == "nt"}
 
 
 def _folder(_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -331,15 +331,9 @@ def _connect(data: Dict[str, Any]) -> Dict[str, Any]:
 _login: Dict[str, Any] = {}
 
 
-def _ways() -> List[str]:
-    """How one can sign in, besides an access token."""
-    return [way for way, able in (("click", cloud.CLIENT_ID and cloud.LOGIN_SERVER), ("code", cloud.CLIENT_ID)) if able]
-
-
-def _start_login(data: Dict[str, Any]) -> Dict[str, Any]:
+def _start_login(_data: Dict[str, Any]) -> Dict[str, Any]:
     global _login
-    click = cloud.ClickLogin() if data.get("how") == "click" else None
-    asked = {} if click else cloud.start_browser_login()
+    asked = cloud.start_browser_login()
     mine = _login = {"id": uuid.uuid4().hex, "repo": "", "problem": "", "seen": time.monotonic()}
 
     def wait() -> None:
@@ -347,12 +341,12 @@ def _start_login(data: Dict[str, Any]) -> Dict[str, Any]:
             # The page asks all the time. When it stops, the window was closed.
             def closed() -> bool:
                 return _login is not mine or time.monotonic() - mine["seen"] > 60
-            mine["repo"] = cloud.connect(click.wait(closed) if click else cloud.wait_for_browser_login(asked, closed))
+            mine["repo"] = cloud.connect(cloud.wait_for_browser_login(asked, closed))
         except Exception as exc:
             mine["problem"] = str(exc) or type(exc).__name__
 
     threading.Thread(target=wait, daemon=True, name="cmdai-github-login").start()
-    return {"id": mine["id"], "code": str(asked.get("user_code") or ""), "page": click.url if click else f"{cloud.GIT_URL}/login/device"}
+    return {"id": mine["id"], "code": str(asked.get("user_code")), "page": f"{cloud.GIT_URL}/login/device"}
 
 
 def _check_login(data: Dict[str, Any]) -> Dict[str, Any]:

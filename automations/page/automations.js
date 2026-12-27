@@ -655,54 +655,46 @@ export function start(app) {
   const ABOUT_GITHUB = `<details><summary>What happens then</summary><p>CMDAI CODE creates one private repository on your account, cmdai-code-cloud, for all your automations. GitHub has no narrower permission for this, so the login could also reach your other repositories. CMDAI CODE does not use them, and the login is stored only on this computer.</p></details>`;
 
   /** Everyone signs in to their own account. Gives its name, or "" when nothing was connected. */
-  async function connectGithub({ ways, new_token }) {
-    // One click ends on the computer CMDAI CODE runs on, so it cannot start on a phone.
-    const here = ["127.0.0.1", "localhost"].includes(location.hostname);
-    const offered = [
-      ways.includes("click") && here && ["click", "Sign in with GitHub", "You only press Authorize on GitHub."],
-      ways.includes("code") && ["code", "Sign in with a code", "You paste a short code on GitHub."],
-    ].filter(Boolean);
-    let how = "token";
-    if (offered.length) {
-      how = await dialog("Connect your GitHub account", `
-        <div class="ag-card-group">${offered.map(([key, title, help]) => `<button type="button" class="au-row" data-way="${key}"><span><b>${title}</b><small>${help}</small></span>${ICON_NEXT}</button>`).join("")}</div>${offered[0][0] === "click" ? ABOUT_GITHUB.replace("</p>", " Sign in with GitHub passes the login through a small server of CMDAI CODE, which does not keep it.</p>") : ABOUT_GITHUB}`,
-        [{ key: "", label: "Cancel" }, { key: "token", label: "Use an access token" }],
-        (overlay, close) => {
-          overlay.querySelectorAll("[data-way]").forEach((b) => b.addEventListener("click", () => close(b.dataset.way)));
-          requestAnimationFrame(() => overlay.querySelector("[data-way]").focus());
-        });
-    }
-    const repo = !how ? "" : how === "token" ? await signInWithToken(new_token) : await signInOnGithub(how);
+  async function connectGithub(how) {
+    const repo = how.login ? await signInWithCode() : await signInWithToken(how.new_token);
     if (!repo) return "";
     toast(`Connected. Automations will use ${repo}.`, "ok");
     return repo.split("/")[0];
   }
 
-  /** The page of GitHub opens and this window waits for the answer. */
-  async function signInOnGithub(how) {
-    const { id, code, page } = await ask("login", { how });
-    const show = () => window.open(page, "_blank", "noopener");
+  /** The user types the short code on GitHub, and this window waits for the answer. */
+  async function signInWithCode() {
+    const { id, code, page } = await ask("login");
     let repo = "";
     let timer = 0;
-    if (!code) show();
-    await dialog(code ? "Enter this code on GitHub" : "Sign in with GitHub", `
-      ${code ? `<div class="au-code">${esc(code)}</div>` : "<p>GitHub opens in a new tab. Sign in to your account and press <b>Authorize</b>.</p>"}
-      <p class="au-wait" role="status">Waiting for GitHub...</p>`,
-      [{ key: "", label: "Cancel" }, { key: "open", label: code ? "Copy code and open GitHub" : "Open GitHub again", look: code ? "primary" : "" }],
+    await dialog("Connect your GitHub account", `
+      <ol class="au-steps">
+        <li><a href="${esc(page)}" target="_blank" rel="noopener">Open GitHub</a> and sign in to your account.</li>
+        <li>Paste the code there and press <b>Continue</b>.</li>
+        <li>Press <b>Authorize</b>. Everything that is needed is already selected.</li>
+      </ol>
+      <div class="np-field"><span>Your code</span><div class="au-code"><b>${esc(code)}</b><button type="button" class="ed-action-btn" data-copy>Copy</button></div></div>
+      <p class="au-wait" role="status">Waiting for GitHub...</p>${ABOUT_GITHUB}`,
+      [{ key: "", label: "Cancel" }, { key: "open", label: "Copy code and open GitHub", look: "primary" }],
       (overlay, close) => {
         const open = overlay.querySelector("[data-key=open]");
+        const copyButton = overlay.querySelector("[data-copy]");
+        const wait = overlay.querySelector(".au-wait");
+        const copy = () => navigator.clipboard.writeText(code).then(() => (copyButton.textContent = "Copied"));
+        copyButton.addEventListener("click", () => copy().catch(() => toast("Select the code and copy it yourself.", "error")));
         // Stays open: the answer comes from GitHub.
         open.addEventListener("click", (e) => {
           e.stopImmediatePropagation();
-          if (code) navigator.clipboard?.writeText(code).catch(() => {});
-          show();
+          copy().catch(() => {});
+          window.open(page, "_blank", "noopener");
         }, true);
         const check = async () => {
           if (!overlay.isConnected) return;
           try {
             repo = (await ask("login-check", { id })).repo;
           } catch (err) {
-            overlay.querySelector(".au-wait").textContent = err.message;
+            wait.textContent = err.message;
+            wait.classList.add("failed");
             open.disabled = true;
             return;
           }
@@ -710,6 +702,7 @@ export function start(app) {
           else timer = setTimeout(check, 1500);
         };
         timer = setTimeout(check, 1500);
+        requestAnimationFrame(() => open.focus());
       });
     clearTimeout(timer);
     return repo;

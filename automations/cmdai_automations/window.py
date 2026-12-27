@@ -1641,14 +1641,12 @@ class AutomationFormModal(_Page):
 
     def _choose_connection(self) -> None:
         ways = {}
-        notes = {"github-click": "Opens github.com. There you only press Authorize.",
-                 "github-browser": "Opens github.com. There you paste a short code.",
+        notes = {"github-browser": "Opens github.com. There you paste a short code.",
                  "github-token": "Your own account. The page to create its access token opens in the browser."}
-        if cloud.CLIENT_ID and cloud.LOGIN_SERVER:
-            ways["github-click"] = "Sign in with GitHub"
         if cloud.CLIENT_ID:
-            ways["github-browser"] = "Sign in with a code"
-        ways["github-token"] = "Sign in with an access token"
+            ways["github-browser"] = "Connect a GitHub account"
+        else:
+            ways["github-token"] = "Connect a GitHub account"
         for login, account in cloud.accounts().items():
             ways[f"off:{login}"] = f"Sign out of {login}"
             notes[f"off:{login}"] = f"Uses {account['repo']}. Its automations come back to this computer."
@@ -1666,12 +1664,6 @@ class AutomationFormModal(_Page):
                 webbrowser.open(cloud.NEW_TOKEN_URL)
                 self._ask(_TokenScreen("GitHub access token"), lambda token: token and self._in_background(
                     "Connecting…", lambda: cloud.connect(token), self._connected))
-            elif how == "github-click":
-                login = self._try(cloud.ClickLogin)
-                if login is not None:
-                    webbrowser.open(login.url)
-                    self._in_background("Press Authorize on the page of GitHub that opened…",
-                                        lambda: cloud.connect(login.wait(lambda: not self.is_attached)), self._connected)
             else:
                 self._in_background("Asking GitHub for a code…", cloud.start_browser_login, self._show_code)
 

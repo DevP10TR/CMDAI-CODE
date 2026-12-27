@@ -17,30 +17,24 @@ import io
 import json
 import os
 import re
-import secrets
 import subprocess
 import tarfile
 import tempfile
 import time
 import zipfile
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
-from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from . import automations as au
 from .sealed import seal
 
 API_URL = "https://api.github.com"
 GIT_URL = "https://github.com"
-# The app registered on GitHub for CMDAI CODE. The id is public by design. With it
-# people sign in by typing a short code. With the address of the server from
-# ``login-server/`` as well, one click is enough. An access token always works.
+# The app registered on GitHub for CMDAI CODE, with device flow on. The id is public
+# by design. Without it people sign in with an access token.
 _OWN_CLIENT_ID = ""
-_OWN_LOGIN_SERVER = ""
 CLIENT_ID = os.environ.get("CMDAI_GITHUB_CLIENT_ID", "").strip() or _OWN_CLIENT_ID
-LOGIN_SERVER = os.environ.get("CMDAI_GITHUB_LOGIN_SERVER", "").strip() or _OWN_LOGIN_SERVER
 SCOPES = "repo workflow"
 
 _REPO_NAME = "cmdai-code-cloud"
@@ -149,86 +143,12 @@ def wait_for_browser_login(data: Dict[str, Any], cancelled: Callable[[], bool] =
     raise CloudError("The login was not finished in time.")
 
 
-_DONE_PAGE = """<!doctype html><meta charset="utf-8"><title>CMDAI CODE</title>
-<body style="font:16px system-ui;background:#111114;color:#eee;display:grid;place-items:center;height:100vh;margin:0">
-<p>%s You can close this page and go back to CMDAI CODE.</p>"""
-
-
-class ClickLogin:
-    """Sign in with one click: GitHub sends the browser back to this computer.
-
-    ``url`` is the page to open. The answer is only taken with the ``state`` made
-    here, and the code in it is worth nothing without ``_verifier``.
-    """
-
-    def __init__(self) -> None:
-        if not (CLIENT_ID and LOGIN_SERVER):
-            raise CloudError("This way to sign in is not set up in this version of CMDAI CODE.")
-        self._state, self._verifier, self._answer = secrets.token_urlsafe(32), secrets.token_urlsafe(48), {}
-        login = self
-
-        class Page(BaseHTTPRequestHandler):
-            timeout = 5
-
-            def do_GET(self) -> None:
-                address = urlsplit(self.path)
-                asked = dict(parse_qsl(address.query))
-                if address.path != "/callback" or not secrets.compare_digest(asked.get("state", "").encode(), login._state.encode()):
-                    self.send_error(404)
-                    return
-                login._answer = asked
-                body = (_DONE_PAGE % ("Signed in." if asked.get("code") else "Nothing was connected.")).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *_: Any) -> None:
-                pass  # The address holds the code.
-
-        self._server = HTTPServer(("127.0.0.1", 0), Page)
-        self._server.timeout = 0.5
-        self._back = f"http://127.0.0.1:{self._server.server_port}/callback"
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(self._verifier.encode()).digest()).decode().rstrip("=")
-        self.url = f"{GIT_URL}/login/oauth/authorize?" + urlencode({
-            "client_id": CLIENT_ID, "redirect_uri": self._back, "scope": SCOPES, "state": self._state,
-            "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account"})
-
-    def wait(self, cancelled: Callable[[], bool] = lambda: False) -> Dict[str, Any]:
-        deadline = time.monotonic() + 600
-        try:
-            while not self._answer and time.monotonic() < deadline and not cancelled():
-                self._server.handle_request()
-        finally:
-            self._server.server_close()
-        if not self._answer:
-            raise CloudError("The login was not finished in time.")
-        if not self._answer.get("code"):
-            raise CloudError("You did not allow it on GitHub, so nothing was connected.")
-        return {**_ask_login_server({"code": self._answer["code"], "code_verifier": self._verifier, "redirect_uri": self._back}),
-                "by_server": True}
-
-
-def _ask_login_server(data: Dict[str, str]) -> Dict[str, Any]:
-    import requests
-
-    try:
-        answer = requests.post(LOGIN_SERVER, json=data, timeout=30).json()
-    except (requests.RequestException, ValueError) as exc:
-        raise CloudError("The login server of CMDAI CODE did not answer. Sign in with a code instead.") from exc
-    if not isinstance(answer, dict) or not answer.get("access_token"):
-        detail = answer.get("error_description") if isinstance(answer, dict) else ""
-        raise CloudError(str(detail or "GitHub refused the login."))
-    return answer
-
-
 def _login_text(answer: Dict[str, Any]) -> str:
     """A login as it is stored: only the token, or with what renews it when it expires."""
     if not answer.get("refresh_token"):
         return str(answer["access_token"])
     return json.dumps({"token": answer["access_token"], "refresh": answer["refresh_token"],
-                       "until": int(time.time() + int(answer.get("expires_in") or 28800)), "by_server": bool(answer.get("by_server"))})
+                       "until": int(time.time() + int(answer.get("expires_in") or 28800))})
 
 
 def _renewed(login: str) -> str:
@@ -246,18 +166,15 @@ def _renewed(login: str) -> str:
         known = stored()  # Another window may have renewed it: the old one works only once.
         if known["until"] - time.time() > 600:
             return str(known["token"])
-        if known["by_server"]:
-            answer = _ask_login_server({"refresh_token": known["refresh"]})
-        else:
-            import requests
-            try:
-                answer = requests.post(f"{GIT_URL}/login/oauth/access_token", headers={"Accept": "application/json"}, timeout=20, data={
-                    "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": known["refresh"]}).json()
-            except (requests.RequestException, ValueError) as exc:
-                raise CloudError(f"No connection to GitHub: {type(exc).__name__}") from exc
+        import requests
+        try:
+            answer = requests.post(f"{GIT_URL}/login/oauth/access_token", headers={"Accept": "application/json"}, timeout=20, data={
+                "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": known["refresh"]}).json()
+        except (requests.RequestException, ValueError) as exc:
+            raise CloudError(f"No connection to GitHub: {type(exc).__name__}") from exc
         if not answer.get("access_token"):
             raise CloudError("GitHub login has expired. Connect GitHub again in /automations.")
-        keyring.set_password(*_login_store(login), _login_text({**answer, "by_server": known["by_server"]}))
+        keyring.set_password(*_login_store(login), _login_text(answer))
         return str(answer["access_token"])
 
 
