@@ -1053,7 +1053,7 @@ def _spoken(text: str) -> str:
     from cmdai.agent.runner import _strip_xml_tool_calls_clean
 
     text = _strip_xml_tool_calls_clean(text)
-    return re.sub(r"<(tool:|tool_call|function_calls|invoke).*", "", text, flags=re.S)
+    text = re.sub(r"<(tool:|tool_call|function_calls|invoke).*", "", text, flags=re.S)
     return re.sub(r"\*\*|`|^#+ ", "", text, flags=re.M).strip()
 
 
@@ -1652,7 +1652,8 @@ class AutomationFormModal(_Page):
         rows.put(items, notes=notes)
         rows.display = self.query_one(f"{section}-title").display = bool(items)
         if had_focus and not items:
-            self.query_one("#when").focus()
+            waiting = self.query_one("#waiting")
+            (waiting if waiting.display else self.query_one("#when")).focus()
 
     def _draw_buttons(self, a: Optional[au.Automation]) -> None:
         def button(id: str, label: str, key: str = "") -> None:
@@ -1698,12 +1699,12 @@ class AutomationFormModal(_Page):
             text.append(f"\n{self.problem}", style=_ERROR)
         elif self.busy:
             text.append("\nCMDAI CODE is changing the settings…", style=_DIM)
+        elif self.note:
+            text.append(f"\n{self.note}", style=_TEXT)
         elif isinstance(focused, _Button):
             text.append(f"\n{_HELP.get(focused.key, '')}", style=_DIM)
         elif self.values["where"] == "github" and cloud.last_error() and a is not None:
             text.append(f"\nGitHub: {cloud.last_error()}", style=_ERROR)
-        elif self.note:
-            text.append(f"\n{self.note}", style=_DIM)
         elif a is not None and au.list_runs(a.id):
             last = au.list_runs(a.id)[0]
             text.append(f"\nLast run {au.format_when(last.started_at)}: {au.outcome_text(last)}", style=_DIM)
@@ -1717,7 +1718,7 @@ class AutomationFormModal(_Page):
     @on(OptionList.OptionHighlighted)
     def _moved(self, event: OptionList.OptionHighlighted) -> None:
         if event.option_list.has_focus:
-            self.problem = ""
+            self.problem = self.note = ""
 
     @on(TextArea.Changed, "#f-prompt")
     def _described(self) -> None:
@@ -1832,7 +1833,7 @@ class AutomationFormModal(_Page):
     # ------------------------------------------------------------- buttons
 
     def press(self, key: str) -> None:
-        self.problem = ""
+        self.problem = self.note = ""
         if key == "create":
             self._finish()
         elif key == "edit":

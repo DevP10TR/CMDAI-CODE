@@ -1212,6 +1212,8 @@ def outlook(automation: Automation, running: bool = False, background: bool = Fa
         return "It cannot start, because the project folder is gone"
     if automation.queued:
         return "Starts again right after the current run"
+    if not automation.next_run_at and running:
+        return "Working now"
     if not automation.next_run_at:
         return "Will not start by itself, because its date has passed" if automation.schedule.startswith("once ") \
             else "Starts only when you press Run now"
