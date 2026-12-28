@@ -3648,9 +3648,7 @@ function showApprovalBar(ev) {
         : `Approve ${action}`);
   let detailTxt = isAsk ? "" : String(det.diff_info || det.cmd || det.path || "").trim();
   if (detailTxt === "+0 lines" || detailTxt === "+0 / -0 lines") detailTxt = "";
-  const options = isAsk && Array.isArray(det.options) && det.options.length
-    ? det.options
-    : ["Allow", "Deny"];
+  const options = isAsk ? (Array.isArray(det.options) ? det.options : []) : ["Allow", "Deny"];
 
   const cleanup = () => {
     bar.classList.add("hidden");
@@ -3673,7 +3671,12 @@ function showApprovalBar(ev) {
   const onAprKey = (ke) => {
     if (bar.classList.contains("hidden")) return;
     if (document.activeElement?.id === "approval-custom-input") return;
-    if (ke.key === "Enter" || ke.key === "1") { ke.preventDefault(); sendDecision(options[0]); }
+    if (isAsk) {
+      const picked = ke.key === "Enter" ? options[0] : options[Number(ke.key) - 1];
+      if (ke.key === "Escape") { ke.preventDefault(); sendDecision(""); }
+      else if (picked) { ke.preventDefault(); sendDecision(picked); }
+    }
+    else if (ke.key === "Enter" || ke.key === "1") { ke.preventDefault(); sendDecision(options[0]); }
     else if (ke.key === "Escape" || ke.key === "2") { ke.preventDefault(); sendDecision(options[1] || "Deny"); }
   };
   document.addEventListener("keydown", onAprKey);
@@ -3692,7 +3695,7 @@ function showApprovalBar(ev) {
     </div>
     ${isAsk ? `
     <div style="display:flex;gap:6px;margin-top:8px;">
-      <input type="text" id="approval-custom-input" class="glass-input" style="flex:1;padding:5px 9px;font-size:12px;" placeholder="Or type a custom answer..." />
+      <input type="text" id="approval-custom-input" class="glass-input" style="flex:1;padding:5px 9px;font-size:12px;" placeholder="${options.length ? "Or type a custom answer..." : "Type your answer..."}" />
       <button type="button" id="approval-custom-send" class="ed-action-btn small primary">Reply</button>
     </div>` : ""}
   `;
@@ -4533,9 +4536,6 @@ async function runSlashCommand(rawInput) {
     }
     case "/mcp":
       openSettingsAtTab("mcp");
-      return true;
-    case "/system":
-      await openSystemPromptModal();
       return true;
     case "/custom":
       await openCustomCommandsModal();
@@ -8515,51 +8515,6 @@ async function runHfSearch() {
   }
 }
 
-async function openSystemPromptModal() {
-  document.getElementById("system-prompt-overlay")?.classList.remove("hidden");
-  const listEl = document.getElementById("system-prompts-list");
-  if (!listEl) return;
-  listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc">Loading system prompts...</span></div>`;
-  try {
-    const r = await fetch("/api/prompts");
-    const d = await r.json();
-    const prompts = Array.isArray(d.prompts) ? d.prompts : [];
-    const active = String(d.active || "Code Agent (Standard)");
-    listEl.innerHTML = prompts.map((p) => {
-      const isAct = p.name === active;
-      const isStd = p.name === "Code Agent (Standard)";
-      return `<div class="parity-list-row${isAct ? " active" : ""}">
-        <div style="min-width:0;flex:1;">
-          <div class="ag-row-title">${escapeHtml(p.name)} ${isAct ? '<span class="cap-tag">ACTIVE</span>' : ""}</div>
-          <div class="ag-row-desc">${escapeHtml(String(p.text || "").slice(0, 150))}</div>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <button type="button" class="ed-action-btn compact ${isAct ? "" : "primary"} btn-sp-select" data-sp-name="${escapeHtml(p.name)}">${isAct ? "Active" : "Use"}</button>
-          ${isStd ? "" : `<button type="button" class="ed-action-btn compact danger-soft btn-sp-del" data-sp-del="${escapeHtml(p.name)}">Delete</button>`}
-        </div>
-      </div>`;
-    }).join("");
-    listEl.querySelectorAll(".btn-sp-select").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const name = b.dataset.spName || "";
-        await fetch("/api/prompts/select", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
-        toast(`Active prompt: ${name}`);
-        openSystemPromptModal();
-      });
-    });
-    listEl.querySelectorAll(".btn-sp-del").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const name = b.dataset.spDel || "";
-        await fetch(`/api/prompts?name=${encodeURIComponent(name)}`, { method: "DELETE" });
-        toast(`Deleted prompt: ${name}`);
-        openSystemPromptModal();
-      });
-    });
-  } catch (err) {
-    listEl.innerHTML = `<div class="parity-list-row"><span class="ag-row-desc" style="color:var(--accent-red);">${escapeHtml(err.message)}</span></div>`;
-  }
-}
-
 async function openMemoryModal() {
   document.getElementById("memory-overlay")?.classList.remove("hidden");
   const pathLbl = document.getElementById("memory-path-label");
@@ -8810,20 +8765,6 @@ async function stopShareTunnels() {
   });
 
   // Parity Modals & Action Bindings
-  $("btn-close-system-prompt")?.addEventListener("click", () => $("system-prompt-overlay")?.classList.add("hidden"));
-  $("btn-sp-save")?.addEventListener("click", async () => {
-    const name = ($("sp-new-name")?.value || "").trim();
-    const text = ($("sp-new-text")?.value || "").trim();
-    if (!name || !text) return toast("Prompt name and text are required");
-    const r = await fetch("/api/prompts/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, text }) });
-    if (r.ok) {
-      if ($("sp-new-name")) $("sp-new-name").value = "";
-      if ($("sp-new-text")) $("sp-new-text").value = "";
-      toast(`Saved & activated prompt: ${name}`);
-      openSystemPromptModal();
-    }
-  });
-
   $("btn-close-memory")?.addEventListener("click", () => $("memory-overlay")?.classList.add("hidden"));
   const submitMemoryAdd = async () => {
     const inp = $("memory-add-input");

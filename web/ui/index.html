@@ -1406,13 +1406,6 @@
                 </div>
                 <button type="button" class="ed-action-btn compact" data-run-cmd="/memory">Open</button>
               </div>
-              <div class="ag-card-row">
-                <div>
-                  <div class="ag-row-title">System prompt</div>
-                  <div class="ag-row-desc">Choose a prompt or write your own</div>
-                </div>
-                <button type="button" class="ed-action-btn compact" data-run-cmd="/system">Open</button>
-              </div>
             </div>
 
             <div class="ag-section-label">Extensions</div>
@@ -1668,32 +1661,6 @@
     </div>
   </div>
 
-  <!-- SYSTEM PROMPT MANAGER MODAL (/system) -->
-  <div id="system-prompt-overlay" class="modal-overlay hidden">
-    <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
-      <div class="rules-modal-head">
-        <div>
-          <h2 class="ag-pane-title" style="margin:0;">System Prompts (/system)</h2>
-          <p class="ag-pane-sub" style="margin:4px 0 0;">Select active persona or create custom system instructions stored in config.json.</p>
-        </div>
-        <button id="btn-close-system-prompt" type="button" class="sb-icon-tiny" title="Close">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6l-12 12"/><path d="M6 6l12 12"/></svg>
-        </button>
-      </div>
-      <div class="parity-modal-body">
-        <div id="system-prompts-list" class="parity-list-stack"></div>
-        <div class="ag-section-label">Create or Update Custom Prompt</div>
-        <div class="parity-form-stack">
-          <input id="sp-new-name" type="text" class="glass-input" placeholder="Prompt name (e.g. Rust Systems Engineer)" />
-          <textarea id="sp-new-text" class="rules-editor-textarea" style="min-height:110px;" placeholder="Enter custom system prompt instructions..."></textarea>
-          <div style="display:flex;justify-content:flex-end;">
-            <button id="btn-sp-save" type="button" class="ed-action-btn primary small">Save &amp; Activate</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- PERSISTENT MEMORY MODAL (/memory) -->
   <div id="memory-overlay" class="modal-overlay hidden">
     <div class="parity-modal-dialog animate-pop" role="dialog" aria-modal="true">
@@ -1889,7 +1856,7 @@
 
   <script type="module" src="/editor.js?v=20261226l"></script>
   <script type="module" src="/map.js?v=20261122x"></script>
-  <script type="module" src="/app.js?v=20261227b"></script>
+  <script type="module" src="/app.js?v=20261228a"></script>
   <!-- Centered /loop Timer Modal (top-level so it opens outside Settings) -->
   <div id="loop-modal" class="modal-overlay" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.62);align-items:center;justify-content:center;">
     <div class="ag-card-group" style="width:400px;max-width:92vw;padding:18px;background:var(--bg-elevated,#161b22);border:1px solid rgba(255,255,255,0.12);border-radius:12px;">
