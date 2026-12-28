@@ -62,7 +62,6 @@ from ..modals.help import COMMANDS_DOC, HelpModal, InfoModal
 from ..modals.models import ModelSelectModal
 from ..modals.thinking import ThinkingModal
 from ..modals.params import ParamsModal
-from ..modals.prompts import SystemPromptModal
 from ..modals.sessions import SessionsModal
 from ..modals.settings import LoaderModal, SettingsModal
 from ..modals.stats import StatsModal
@@ -2197,6 +2196,10 @@ class UIMixin:
             else:
                 self._tok_monotonic_floor = (floor_key, base_total)
 
+            meter = (getattr(self, "_ctx_meters", None) or {}).get(getattr(self, "current_session_id", None))
+            if meter is not None and raw_msgs and (meter.measured or meter.overhead):
+                base_total = meter.total(raw_msgs)
+
             total_t = base_total + draft_t
 
             phase = str(getattr(self, "_orch_phase", "plan") or "plan")
@@ -2235,6 +2238,9 @@ class UIMixin:
     def _reset_context_meter_after_compaction(self) -> None:
         """Advance compaction epoch and force-refresh the bottom context usage meter."""
         self._context_compaction_epoch = int(getattr(self, "_context_compaction_epoch", 0) or 0) + 1
+        meter = (getattr(self, "_ctx_meters", None) or {}).get(getattr(self, "current_session_id", None))
+        if meter is not None:
+            meter.forget()
         self._tok_base_cache_key = None
         self._tok_monotonic_floor = None
         self._tok_dom_hist_tool_chars = 0

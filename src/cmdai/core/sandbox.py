@@ -15,7 +15,7 @@ import shutil
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from .path_utils import is_within, normalize_separators
+from .path_utils import from_bash_path, is_within, normalize_separators
 
 _FILE_TOOLS = {
     "read",
@@ -57,10 +57,16 @@ _PATH_ARG_KEYS = (
 )
 
 # Regexes for detecting out-of-workspace references inside shell commands
-_WIN_ABS_PATH_RE = re.compile(r'(?:^|[\s"\'=])([A-Za-z]:[\\/][^\s"\'`;|&<>]*)')
-_POSIX_ABS_PATH_RE = re.compile(r'(?:^|[\s"\'=])(/(?:[^\s"\'`;|&<>]+))')
+_LEAD = r'(?:^|[\s"\'=<>;|&(])'
+_WIN_ABS_PATH_RE = re.compile(_LEAD + r'([A-Za-z]:[\\/][^\s"\'`;|&<>]*)')
+_POSIX_ABS_PATH_RE = re.compile(_LEAD + r'(/(?:[^\s"\'`;|&<>]+))')
 _PARENT_TRAVERSAL_RE = re.compile(r'(?:^|[\s"\'=/\\])\.\.(?:[/\\]|$|\s|["\'])')
-_HOME_REF_RE = re.compile(r'(?:^|[\s"\'=])(~(?:[/\\][^\s"\'`;|&<>]*)?)')
+_HOME_REF_RE = re.compile(_LEAD + r'(~(?:[/\\][^\s"\'`;|&<>]*)?)')
+_ENV_DIR_RE = re.compile(
+    r'\$\{?(HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|PROGRAMFILES|SYSTEMROOT|WINDIR)\b\}?([^\s"\'`;|&<>]*)'
+)
+# Folders of Git Bash itself. Other "/words" on Windows are usually URLs or options.
+_BASH_ROOT_RE = re.compile(r'/(?:tmp|usr|etc|home|bin|dev|opt|var|proc|mingw64|cmd|lib)(?:/|$)')
 
 
 def _extract_tool_path(args: Dict[str, Any]) -> str:
@@ -74,7 +80,7 @@ def _extract_tool_path(args: Dict[str, Any]) -> str:
 
 
 def _resolve_against_workdir(raw_path: str, workdir: str) -> str:
-    clean = normalize_separators(raw_path)
+    clean = normalize_separators(from_bash_path(raw_path))
     expanded = os.path.expanduser(clean)
     if os.path.isabs(expanded):
         return os.path.abspath(expanded)
@@ -106,15 +112,22 @@ def is_command_out_of_workspace(cmd: str, workdir: str) -> Tuple[bool, str]:
         if not is_within(abs_work, cand):
             return True, f"command references path outside workspace ({m.group(1)})"
 
-    # 4. POSIX absolute paths (skip common /dev/null and /tmp on POSIX)
-    if os.name != "nt":
-        for m in _POSIX_ABS_PATH_RE.finditer(text):
-            raw = m.group(1)
-            if raw in ("/dev/null", "/dev/stdout", "/dev/stderr"):
-                continue
-            cand = os.path.abspath(raw)
-            if not is_within(abs_work, cand):
-                return True, f"command references path outside workspace ({raw})"
+    # 4. Folders named by a variable ($HOME, ${TEMP}/x)
+    for m in _ENV_DIR_RE.finditer(text):
+        base = os.path.expanduser("~") if m.group(1) == "HOME" else os.environ.get(m.group(1), "")
+        if base and not is_within(abs_work, os.path.abspath(base + m.group(2))):
+            return True, f"command references path outside workspace ({m.group(0)})"
+
+    # 5. POSIX absolute paths, which Git Bash also uses on Windows (/c/Users, /tmp)
+    for m in _POSIX_ABS_PATH_RE.finditer(text):
+        raw = m.group(1).rstrip(")")
+        if raw in ("/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"):
+            continue
+        cand = from_bash_path(raw)
+        if os.name == "nt" and cand == raw and not _BASH_ROOT_RE.match(raw):
+            continue
+        if not is_within(abs_work, os.path.abspath(cand)):
+            return True, f"command references path outside workspace ({raw})"
 
     return False, ""
 

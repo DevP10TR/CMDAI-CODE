@@ -64,7 +64,6 @@ from .modals.help import COMMANDS_DOC, HelpModal, InfoModal
 from .modals.models import ModelSelectModal
 from .modals.thinking import ThinkingModal
 from .modals.params import ParamsModal
-from .modals.prompts import SystemPromptModal
 from .modals.sessions import SessionsModal
 from .modals.settings import LoaderModal, SettingsModal
 from .modals.stats import StatsModal
@@ -587,6 +586,8 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
 
 
     def on_mount(self) -> None:
+        from ..core.environment import warm_up
+        warm_up()
         try:
             sys.stdout.write("\x1b]11;#000000\x07")
             sys.stdout.flush()
@@ -654,6 +655,16 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                 self.mcp_client.connect_autostart(getattr(self.settings, "base_dir", os.getcwd()))
         except Exception:
             pass
+
+        from ..core import shell
+        if not shell.find_bash():
+            from ..core.releases import read_pending_notice
+            if os.name == "nt" and read_pending_notice():
+                # Just updated from a version that did not bring Bash along.
+                threading.Thread(target=shell.install_bash, daemon=True, args=(
+                    lambda text: self.call_from_thread(self.notify, text, title="Bash", timeout=8.0),)).start()
+            else:
+                self.notify(shell.MISSING_BASH, title="Bash", severity="warning", timeout=20, markup=False)
 
         port = self.settings.config.get("server", {}).get("port", 8080)
         self.http_server = BackgroundHTTPServer(port=port, app_ref=self)

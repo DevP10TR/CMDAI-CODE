@@ -141,6 +141,13 @@ def test_side_chat_open_close_with_toggle_and_escape():
 
 
 def test_side_chat_double_esc_revert_and_voice_target():
+    async def _until(pilot, cond) -> None:
+        for _ in range(200):
+            if cond():
+                return
+            await pilot.pause(0.05)
+        raise AssertionError("condition not reached")
+
     async def _run() -> None:
         app = CMDAICodeTUI()
         async with app.run_test(size=(120, 35)) as pilot:
@@ -156,8 +163,7 @@ def test_side_chat_double_esc_revert_and_voice_target():
             side_inp = app.query_one("#side-prompt-input", AutoExpandingInput)
             side_inp.focus()
             await pilot.press("@")
-            await pilot.pause(0.15)
-            assert app.query_one("#side-cmd-hints").styles.display == "block"
+            await _until(pilot, lambda: app.query_one("#side-cmd-hints").styles.display == "block")
 
             # 2x Esc cancel logic
             pane._is_generating = True
@@ -171,10 +177,10 @@ def test_side_chat_double_esc_revert_and_voice_target():
             main_msgs_before = list(app.messages)
             with patch("cmdai.core.providers.stream_chat_completion", return_value=("Reply 1", "")):
                 pane.submit_prompt("Prompt 1")
-                await pilot.pause(0.15)
+                await _until(pilot, lambda: not pane._is_generating and len(pane._turn_cards) == 1)
             with patch("cmdai.core.providers.stream_chat_completion", return_value=("Reply 2", "")):
                 pane.submit_prompt("Prompt 2")
-                await pilot.pause(0.15)
+                await _until(pilot, lambda: not pane._is_generating and len(pane._turn_cards) == 2)
             assert len(pane._turn_cards) == 2
             reverted = pane.revert_to_turn(1)
             await pilot.pause()
@@ -222,8 +228,8 @@ def test_side_chat_readonly_tool_loop_blocks_writes_and_sees_main_context(tmp_pa
 
             assert len(seen_calls) == 2
             sys_msg = seen_calls[0][0]["content"]
-            assert "READ-ONLY SIDE CHAT" in sys_msg
-            assert "MAIN CHAT AWARENESS" in sys_msg
+            assert "MODE: SIDE CHAT" in sys_msg
+            assert "MAIN CHAT CONTEXT" in sys_msg
             assert "Working on main feature XYZ" in sys_msg
             assert "foo.py" in sys_msg
 

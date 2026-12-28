@@ -196,6 +196,7 @@ def build_diff_text_from_details(details: Dict[str, Any]) -> str:
 
 
 INTERNAL_NUDGE_PREFIXES = (
+    "[System:",
     "Kontynuuj na podstawie",
     "Nie zatrzymuj się na samej",
     "Wywołaj teraz subagenta",

@@ -12,7 +12,7 @@ from textual.widgets import Static
 
 from ...agent.render import strip_internal_markup
 from .helpers import SPINNER_INTERVAL, SPINNER_FRAMES
-from .streaming_markdown import SelectableMarkdownStatic, _normalize_status_emojis
+from .streaming_markdown import SelectableMarkdownStatic, _normalize_status_emojis, close_open_fence, stable_length
 
 
 class LoadingBlock(Vertical):
@@ -73,6 +73,57 @@ class LoadingBlock(Vertical):
         self.header_widget.update(t)
 
 
+class GrowingMarkdown(Vertical):
+    """Text that only grows: finished parts are drawn once and never again.
+
+    Every part looks the same from its first letter on, so nothing above the
+    end moves or changes its style while more text arrives.
+    """
+
+    PART_CHARS = 1200
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._source = ""
+        self._done = 0  # how much of the source is in finished parts
+        self._end: Optional[SelectableMarkdownStatic] = None
+
+    def on_mount(self) -> None:
+        if self._source:
+            self._draw()
+
+    def show_text(self, source: str) -> None:
+        if source == self._source and self._end is not None:
+            return
+        if not source.startswith(self._source[:self._done]):
+            self.remove_children()
+            self._done, self._end = 0, None
+        self._source = source
+        if self.is_mounted:
+            self._draw()
+
+    def _draw(self) -> None:
+        while True:
+            rest = self._source[self._done:]
+            cut = stable_length(rest, self.PART_CHARS)
+            if self._end is None:
+                self._end = SelectableMarkdownStatic("", classes="thinking-part")
+                self.mount(self._end)
+            text = strip_internal_markup(rest[:cut] if cut else rest, keep_thinking=False).strip("\n")
+            self._end.styles.margin = (0, 0, 1 if cut else 0, 0)
+            self._end.styles.display = "block" if text.strip() else "none"
+            text = _normalize_status_emojis(close_open_fence(text))
+            try:
+                self._end.set_markdown(text)
+            except Exception:
+                self._end.clear_markdown_source()
+                self._end.update(Text(text))
+            if not cut:
+                return
+            self._done += cut
+            self._end = None
+
+
 class ThinkingBlock(Vertical):
     """Thinking block with Swift-identical 2-phase animation, ⌬ / ✻ glyphs, and compact elapsed time."""
 
@@ -97,7 +148,8 @@ class ThinkingBlock(Vertical):
         self._timer = None
 
         self.header_widget = Static("", classes="thinking-header")
-        self.body_widget = SelectableMarkdownStatic("", classes="thinking-body")
+        self._last_body_render_ts: float = 0.0
+        self.body_widget = GrowingMarkdown(classes="thinking-body")
 
     def compose(self):
         yield self.header_widget
@@ -111,33 +163,22 @@ class ThinkingBlock(Vertical):
         else:
             self.update_header(live=False)
 
-    def _update_body(self, force_markdown: bool = False) -> None:
-        source = self.thinking_text
-        if not self.is_finished and not force_markdown and len(source) > 6000:
-            # While it streams only the end is watched; repainting everything on
-            # each update got slower with every token. Finishing shows it all.
-            source = "…\n" + source[-5000:].split("\n", 1)[-1]
-        clean = strip_internal_markup(source, keep_thinking=False).strip()
-        if not clean:
-            return
+    def _update_body(self) -> None:
         self._last_body_render_ts = time.time()
-        if not self.is_finished and not force_markdown and len(clean) > 1200:
-            self.body_widget.update(Text(clean, style="#8b949e"))
-            return
-        try:
-            self.body_widget.set_markdown(_normalize_status_emojis(clean))
-        except Exception:
-            self.body_widget.update(Text(clean, style="#8b949e"))
+        self.body_widget.show_text(self.thinking_text)
+
+    def paint_live(self) -> None:
+        """Let the open text grow; the timer keeps the header running."""
+        if self.is_expanded and time.time() - self._last_body_render_ts >= 0.1:
+            self._update_body()
 
     def append_chunk(self, chunk: str) -> None:
         if self.is_finished:
             return
         self.thinking_text += chunk
         self.elapsed = time.time() - self.start_time
-        self.update_header(live=True)
+        self.paint_live()
         now = time.time()
-        if self.is_expanded and (now - float(getattr(self, "_last_body_render_ts", 0.0) or 0.0) >= 0.25):
-            self._update_body()
         if now - float(getattr(self, "_last_tok_bar_ts", 0.0) or 0.0) >= 0.2:
             self._last_tok_bar_ts = now
             app = getattr(self, "app", None)
@@ -177,7 +218,7 @@ class ThinkingBlock(Vertical):
             # Expanding it later renders the full text.
             self.set_expanded(False)
         else:
-            self._update_body(force_markdown=True)
+            self._update_body()
 
     def update_header(self, live: bool = False) -> None:
         if not live and not self.thinking_text.strip() and self.elapsed <= 0.0:

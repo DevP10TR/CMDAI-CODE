@@ -49,7 +49,7 @@ def _clean_whisper_label(raw: str) -> str:
 
 
 _BROWSER_SUBAGENT_SYS = (
-    "You are an isolated autonomous Browser Subagent operating a headless browser.\n"
+    "You control a headless browser to carry out a task.\n"
     "On each step you receive the current URL, interactive elements `[1]..[N]`, "
     "console errors, your previous step log, and the current page screenshot.\n"
     "Respond ONLY with ONE raw JSON object (no markdown fences, no extra prose):\n"
@@ -60,9 +60,9 @@ _BROWSER_SUBAGENT_SYS = (
     '"summary": "complete final report (required when action is browser_stop)"}\n'
     "Rules:\n"
     "- Keep `thought` ultra-short (max 34 chars, e.g. 'Opening Models tab', 'Checking API Logs').\n"
-    "- You have NO step limit: thoroughly test every requested tab, button, and feature.\n"
-    "- When you have finished everything requested (or verified all views), call "
-    '`"action": "browser_stop"` with a detailed `"summary"` in the same language as the task.\n'
+    "- There is no step limit: cover everything the task asks for.\n"
+    "- Report what you really saw, including console errors and things that did not work.\n"
+    '- When done, use `"action": "browser_stop"` with a full `"summary"`.\n'
     "- Never repeat the exact same click if the page did not change."
 )
 

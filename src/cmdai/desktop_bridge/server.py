@@ -764,7 +764,6 @@ class GeneralSettingsReq(BaseModel):
     top_p: Optional[float] = None
     repetition_penalty: Optional[float] = None
     max_tokens: Optional[int] = None
-    max_steps: Optional[int] = None
     agent_enabled: Optional[bool] = None
     subagent_provider: Optional[str] = None
     subagent_model: Optional[str] = None
@@ -827,12 +826,11 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
     default_cli_path = str(set_cfg.get("cli_repo_path") or (resolved_root.parent / "CMDAI CODE")).replace("\\", "/")
     return {
         "mode": _normalize_mode(agent_cfg.get("mode")),
-        "reasoning_level": str(gen_cfg.get("reasoning_level") or "medium"),
-        "temperature": float(gen_cfg.get("temperature") if gen_cfg.get("temperature") is not None else 0.2),
+        "reasoning_level": normalize_level(gen_cfg.get("reasoning_level")) or "medium",
+        "temperature": gen_cfg.get("temperature"),  # None: the model's own default
         "top_p": float(gen_cfg.get("top_p") if gen_cfg.get("top_p") is not None else 0.95),
         "repetition_penalty": float(gen_cfg.get("repetition_penalty") if gen_cfg.get("repetition_penalty") is not None else 1.1),
         "max_tokens": int(gen_cfg.get("max_tokens") or 0),
-        "max_steps": int(agent_cfg.get("max_steps") or agent_cfg.get("max_iterations") or 25),
         "agent_enabled": bool(agent_cfg.get("enabled", True)),
         "subagent_provider": str(cfg.get("subagent_provider") or ""),
         "subagent_model": str(cfg.get("subagent_model") or ""),
@@ -1964,10 +1962,6 @@ def create_app(
         mgr = _load_merged_settings(wd, resolved_root)
         if req.mode is not None:
             mgr.config.setdefault("agent", {})["mode"] = req.mode
-        if req.max_steps is not None:
-            steps_val = max(1, min(100, int(req.max_steps)))
-            mgr.config.setdefault("agent", {})["max_steps"] = steps_val
-            mgr.config.setdefault("agent", {})["max_iterations"] = steps_val
         if req.subagent_provider is not None:
             mgr.config["subagent_provider"] = req.subagent_provider.strip()
         if req.subagent_model is not None:
@@ -1985,7 +1979,7 @@ def create_app(
         if req.reasoning_level is not None:
             mgr.config.setdefault("generation", {})["reasoning_level"] = req.reasoning_level
         if req.temperature is not None:
-            mgr.config.setdefault("generation", {})["temperature"] = max(0.0, min(2.0, float(req.temperature)))
+            mgr.set_temperature(max(0.0, min(2.0, float(req.temperature))))
         if req.top_p is not None:
             mgr.config.setdefault("generation", {})["top_p"] = max(0.1, min(1.0, float(req.top_p)))
         if req.repetition_penalty is not None:
@@ -2864,12 +2858,16 @@ def create_app(
                             if options and "options" not in merged_details:
                                 merged_details["options"] = list(options)
                             if "action" not in merged_details:
-                                merged_details["action"] = "ask" if options else "approve"
+                                merged_details["action"] = "ask" if options or details is None else "approve"
                             loop.call_soon_threadsafe(
                                 q.put_nowait,
                                 ("approval_request", {"id": req_id, "details": merged_details}),
                             )
-                            ev.wait(timeout=300)
+                            # A question waits for its answer; an approval that nobody gives is a refusal.
+                            deadline = None if merged_details["action"] == "ask" else time.monotonic() + 300
+                            while not ev.wait(timeout=0.5):
+                                if runtime_ref["obj"].abort_requested or (deadline and time.monotonic() > deadline):
+                                    break
                             state["pending_approvals"].pop(req_id, None)
                             return rec.get("decision")
 
@@ -2884,6 +2882,7 @@ def create_app(
                         )
                         runtime_ref["obj"] = runtime
                         runtime.shows_images = True
+                        runtime.session_id = session_id
                         if req.session_id:
                             try:
                                 existing_sess = SessionManager(project_dir=str(wd)).load_session(req.session_id)
@@ -2896,7 +2895,7 @@ def create_app(
                                 pass
                         ctx_prefix = ""
                         if (req.mode or "").strip().lower() == "plan":
-                            ctx_prefix += "[Active Mode: PLAN — read-only planning only; do NOT edit/write files or run commands]\n\n"
+                            ctx_prefix += "[Active Mode: PLAN — read-only: end with a plan, change nothing]\n\n"
                         if req.pinned_files:
                             ctx_prefix += "Pinned context files: " + ", ".join(f"@{p}" for p in req.pinned_files) + "\n\n"
                         def _on_thinking(th: str):
@@ -3559,8 +3558,6 @@ def create_app(
 
     # ---------------- FULL CLI PARITY ENDPOINTS ----------------
 
-    from cmdai.core.system_prompts import DEFAULT_SYSTEM_PROMPTS as _DEFAULT_SYSTEM_PROMPTS
-
     @app.post("/api/providers/{provider_id}/models/add")
     def api_add_custom_model(provider_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         model_id = str((payload or {}).get("model_id") or "").strip()
@@ -3571,68 +3568,6 @@ def create_app(
         mgr.add_custom_model(provider_id, model_id)
         _invalidate_providers_cache()
         return {"ok": True, "provider_id": provider_id, "model_id": model_id, "models_state": _build_providers_payload(mgr, force_refresh=True)}
-
-    @app.get("/api/prompts")
-    def api_prompts_list() -> Dict[str, Any]:
-        wd: Path = state["workdir"]
-        mgr = _load_merged_settings(wd, resolved_root)
-        stored = list(mgr.config.get("system_prompts") or [])
-        if not stored:
-            stored = [dict(p) for p in _DEFAULT_SYSTEM_PROMPTS]
-        active = str(mgr.config.get("active_system_prompt") or "Code Agent (Standard)")
-        if active == "default":
-            active = "Code Agent (Standard)"
-        return {"ok": True, "active": active, "prompts": stored}
-
-    @app.post("/api/prompts/select")
-    def api_prompts_select(payload: Dict[str, Any]) -> Dict[str, Any]:
-        name = str((payload or {}).get("name") or "").strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="Prompt name required")
-        wd: Path = state["workdir"]
-        mgr = _load_merged_settings(wd, resolved_root)
-        mgr.config["active_system_prompt"] = "default" if name == "Code Agent (Standard)" else name
-        mgr.save_config()
-        return {"ok": True, "active": name}
-
-    @app.post("/api/prompts/save")
-    def api_prompts_save(payload: Dict[str, Any]) -> Dict[str, Any]:
-        name = str((payload or {}).get("name") or "").strip()
-        text = str((payload or {}).get("text") or "").strip()
-        if not name or not text:
-            raise HTTPException(status_code=400, detail="Name and prompt text are required")
-        wd: Path = state["workdir"]
-        mgr = _load_merged_settings(wd, resolved_root)
-        prompts = list(mgr.config.get("system_prompts") or _DEFAULT_SYSTEM_PROMPTS)
-        updated = False
-        for item in prompts:
-            if isinstance(item, dict) and str(item.get("name") or "").strip() == name:
-                item["text"] = text
-                updated = True
-                break
-        if not updated:
-            prompts.append({"name": name, "text": text})
-        mgr.config["system_prompts"] = prompts
-        mgr.config["active_system_prompt"] = "default" if name == "Code Agent (Standard)" else name
-        mgr.save_config()
-        return {"ok": True, "active": name, "prompts": prompts}
-
-    @app.delete("/api/prompts")
-    def api_prompts_delete(name: str = Query(...)) -> Dict[str, Any]:
-        wd: Path = state["workdir"]
-        mgr = _load_merged_settings(wd, resolved_root)
-        prompts = [
-            p for p in (mgr.config.get("system_prompts") or _DEFAULT_SYSTEM_PROMPTS)
-            if isinstance(p, dict) and str(p.get("name") or "").strip() != name.strip()
-        ]
-        mgr.config["system_prompts"] = prompts or [dict(p) for p in _DEFAULT_SYSTEM_PROMPTS]
-        if str(mgr.config.get("active_system_prompt") or "").strip() == name.strip():
-            mgr.config["active_system_prompt"] = "default"
-        mgr.save_config()
-        act = str(mgr.config.get("active_system_prompt") or "Code Agent (Standard)").strip()
-        if act == "default":
-            act = "Code Agent (Standard)"
-        return {"ok": True, "prompts": mgr.config["system_prompts"], "active": act}
 
     @app.get("/api/memory")
     def api_memory_get() -> Dict[str, Any]:
@@ -3878,11 +3813,10 @@ def create_app(
         cfg = mgr.config or {}
         provider = str(cfg.get("default_provider") or "openrouter")
         model = str(cfg.get("default_model") or "")
-        from cmdai.core.system_prompts import with_active_prompt
-        sys_p = with_active_prompt(cfg, get_agent_system_prompt(
+        sys_p = get_agent_system_prompt(
             str(wd), mode=_normalize_mode((cfg.get("agent") or {}).get("mode")),
             native_tools=provider not in ("local_gguf", "localllmapi"),
-        ))
+        )
         rules_info = inspect_project_rules(wd)
         mem_txt = format_memory_for_prompt(str(wd)) or ""
 

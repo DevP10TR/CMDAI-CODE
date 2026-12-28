@@ -22,7 +22,7 @@ from .input_box import AutoExpandingInput
 _SIDE_BLOCKED_TOOLS = frozenset({
     "write", "edit", "multi_edit", "command", "bash", "shell", "terminal",
     "run_command", "todo", "subagent", "spawn_subagent", "task",
-    "question", "browser", "shots", "screenshot",
+    "question", "ask", "browser", "shots", "screenshot",
 })
 _SIDE_MAX_STEPS = 12
 _AT_MENTION_RE = re.compile(r"@([^\s@]+)")
@@ -913,8 +913,7 @@ class SideChatPane(Vertical):
             )
         except Exception:
             sys_prompt = (
-                "You are a concise, read-only Side Chat assistant. "
-                "Do NOT modify files or run shell commands."
+                "You answer questions in a read-only side chat. You cannot change files or run commands."
             )
 
         main_ctx = self._build_main_chat_context()

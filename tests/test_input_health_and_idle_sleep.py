@@ -81,7 +81,8 @@ def test_subprocess_calls_use_devnull_stdin():
     with patch("cmdai.agent.tasks.subprocess.Popen") as mock_popen, patch("builtins.open", MagicMock()):
         mock_popen.return_value = MagicMock(pid=1234)
         mgr.spawn("echo hi", ".")
-        _, kwargs = mock_popen.call_args
+        args, kwargs = mock_popen.call_args
+        os.unlink(args[0][-1])  # Bash would have deleted its script
         assert kwargs.get("stdin") is subprocess.DEVNULL
 
     with patch("cmdai.core.notifier.subprocess.run") as mock_run:

@@ -107,12 +107,13 @@ def run_ci_review(
         }
 
     prompt = (
-        "You are an automated CI code reviewer for a Pull Request.\n"
+        "You review a pull request in CI. Your answer is posted as one comment.\n"
         "Review the git diff below for:\n"
         "1. Bugs, edge cases, race conditions, or regressions\n"
         "2. Security / secret-handling issues\n"
         "3. Missing error handling or tests\n"
-        "Be concise, cite exact file paths and line numbers, and skip nitpicks.\n\n"
+        "Read the surrounding code when the diff alone is not enough. For each problem give the file, the line "
+        "and when it fails. Skip nitpicks; if you find nothing, say so.\n\n"
         f"```diff\n{diff_txt}\n```"
     )
     res = run_headless(

@@ -13,6 +13,7 @@ __all__ = [
     "canonical_tool_name",
     "decode_json_string_fragment",
     "extract_code_from_tool_args",
+    "is_real_code",
 ]
 
 
@@ -160,11 +161,19 @@ def _take_string_tail(raw: str, start: int) -> str:
     return "".join(out)
 
 
-def extract_code_from_tool_args(raw: str) -> Optional[str]:
+def is_real_code(text: str) -> bool:
+    """False for an empty text and for the note shown while nothing has arrived."""
+    head = str(text or "")[:40].strip().lower()
+    return bool(head) and not head.startswith(("(writing", "(streaming"))
+
+
+def extract_code_from_tool_args(raw: str, is_args: bool = False) -> Optional[str]:
     """Extract and decode a code body from native JSON tool arguments.
 
     Returns ``None`` when ``raw`` is not JSON or does not contain a code key
     yet, so callers can fall back to the raw arguments / a placeholder.
+    ``is_args`` says that ``raw`` is certainly the arguments of a call, so the
+    text may come before the path.
     """
     text = str(raw or "")
     stripped = text.lstrip()
@@ -173,7 +182,8 @@ def extract_code_from_tool_args(raw: str) -> Optional[str]:
     # Only treat this as tool arguments when it also carries a target.  A file
     # being written can itself be JSON with a "content" key; re-parsing that
     # would slice the file instead of showing it.
-    if not _path_re().search(text):
+    first = _key_re().match(stripped[1:].lstrip()) if is_args else None
+    if first is None and not _path_re().search(text):
         return None
     match = _key_re().search(text)
     if not match:

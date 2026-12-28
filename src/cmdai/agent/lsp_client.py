@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -290,15 +289,18 @@ class PersistentLSPClient:
             )
         return uri
 
-    def get_diagnostics(self, file_path: str, language_id: str, wait_sec: float = 1.2) -> List[Dict[str, Any]]:
+    def get_diagnostics(self, file_path: str, language_id: str, wait_sec: float = 1.2) -> Optional[List[Dict[str, Any]]]:
+        """What the server says about the file now, or None when it did not answer in time."""
         if not self.start():
-            return []
+            return None
         ev = threading.Event()
         uri = Path(os.path.abspath(file_path)).as_uri()
         self._diag_events[uri] = ev
         self._sync_file(file_path, language_id)
-        ev.wait(timeout=wait_sec)
+        answered = ev.wait(timeout=wait_sec)
         self._diag_events.pop(uri, None)
+        if not answered:
+            return None
         raw_diags = self._diagnostics.get(uri, [])
         sev_map = {1: "error", 2: "warning", 3: "info", 4: "hint"}
         out: List[Dict[str, Any]] = []
@@ -506,120 +508,6 @@ def shutdown_all_lsp_clients() -> None:
 
 
 atexit.register(shutdown_all_lsp_clients)
-
-
-def is_tool_available(name: str) -> bool:
-    return shutil.which(name) is not None
-
-
-def _ruff_severity(line: str) -> str:
-    """Severity of one `ruff --output-format=concise` line.
-
-    Only the text after `path:line:col:` counts: a path such as `E:\\x.py`
-    says nothing about the finding.
-    """
-    match = re.search(r":\d+:\d+:\s*(.*)$", line)
-    rest = match.group(1) if match else ""
-    return "error" if re.match(r"(E9\d\d|SyntaxError|invalid-syntax)\b", rest) else "warning"
-
-
-def run_file_diagnostics(file_path: str, workdir: Optional[str] = None) -> List[Dict[str, Any]]:
-    if not os.path.exists(file_path):
-        return []
-
-    ext = os.path.splitext(file_path)[1].lower()
-    cwd = workdir or os.path.dirname(os.path.abspath(file_path))
-    diagnostics: List[Dict[str, Any]] = []
-
-    try:
-        client, lang_id = get_lsp_client(file_path, cwd)
-        if client is not None and lang_id:
-            lsp_diags = client.get_diagnostics(file_path, lang_id)
-            if lsp_diags:
-                return lsp_diags
-    except Exception:
-        pass
-
-    if ext == ".py":
-        if is_tool_available("ruff"):
-            try:
-                res = subprocess.run(
-                    ["ruff", "check", "--output-format=concise", file_path],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                for line in res.stdout.splitlines():
-                    clean = line.strip()
-                    if clean and ":" in clean:
-                        diagnostics.append({"source": "ruff", "message": clean, "severity": _ruff_severity(clean)})
-            except Exception:
-                pass
-        elif is_tool_available("pyright"):
-            try:
-                res = subprocess.run(
-                    ["pyright", "--outputjson", file_path],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                import json
-                data = json.loads(res.stdout or "{}")
-                for d in data.get("generalDiagnostics", []):
-                    diagnostics.append({
-                        "source": "pyright",
-                        "message": f"Line {d.get('range', {}).get('start', {}).get('line', 0) + 1}: {d.get('message', '')}",
-                        "severity": d.get("severity", "error"),
-                    })
-            except Exception:
-                pass
-
-        if not diagnostics:
-            try:
-                import ast
-                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
-                ast.parse(content, filename=file_path)
-            except SyntaxError as e:
-                diagnostics.append({
-                    "source": "syntax",
-                    "message": f"SyntaxError line {e.lineno or 1}: {e.msg}",
-                    "severity": "error"
-                })
-            except Exception:
-                pass
-
-    elif ext in (".ts", ".tsx", ".js", ".jsx"):
-        if is_tool_available("tsc"):
-            try:
-                res = subprocess.run(
-                    ["tsc", "--noEmit", file_path],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                for line in res.stdout.splitlines():
-                    clean = line.strip()
-                    if "error TS" in clean:
-                        diagnostics.append({"source": "tsc", "message": clean, "severity": "error"})
-            except Exception:
-                pass
-
-    return diagnostics
-
-
-def format_diagnostics_summary(diagnostics: List[Dict[str, Any]]) -> str:
-    if not diagnostics:
-        return ""
-    lines = ["[LSP DIAGNOSTICS DETECTED]"]
-    for d in diagnostics[:5]:
-        lines.append(f"• [{d.get('source', 'lsp')}] {d.get('message', '')}")
-    if len(diagnostics) > 5:
-        lines.append(f"... and {len(diagnostics) - 5} more diagnostic warnings.")
-    return "\n".join(lines)
 
 
 _IGNORED_DIRS = {

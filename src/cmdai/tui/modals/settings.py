@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from rich.text import Text
@@ -1740,8 +1741,8 @@ class SettingsModal(ModalScreen[bool]):
 
         thinking = Text.assemble(("⌬  Thinking", grey), ("  1.2s", dim))
         if folded:
-            first = [Text("⌬  Read 2 files", style=grey)]
-            second = [Text("⌬  Edited 1 file, ran 1 command", style=grey)]
+            first = [Text("⌬  2 steps", style=grey)]
+            second = [Text("⌬  2 steps · 1 file changed", style=grey)]
         else:
             first = [thinking, tool("Read", "src/auth.py"), tool("Read", "src/session.py")]
             second = [tool("Edit", "src/auth.py"), tool("Command", "pytest -q")]

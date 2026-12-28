@@ -19,7 +19,7 @@ from ...agent.render import (
     strip_internal_markup,
 )
 from ...core.capabilities import clean_model_name
-from ...core.live_code import canonical_tool_name as _canonical_tool_name
+from ...core.live_code import canonical_tool_name as _canonical_tool_name, is_real_code
 
 from .helpers import get_lexer_for_path, is_api_error_message, SPINNER_INTERVAL
 
@@ -391,6 +391,7 @@ class AssistantTurnCard(FreezableTurn, Vertical):
         live_text: str = "",
         call_idx: Optional[Any] = None,
         gen_epoch: Optional[int] = None,
+        lines: int = 0,
     ) -> None:
         if not getattr(self, "is_generating", True):
             return
@@ -457,6 +458,8 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                     )
                     if matches:
                         self._count_live_tokens(existing_b, live_text)
+                        if known_idx is None or call_idx is None or known_idx == call_idx:
+                            existing_b.set_live_code(live_text, lines)
                         if target and (not ex_raw or (len(target) > len(ex_raw) and not target.rstrip().endswith(("…", "...")))):
                             existing_b.target = target
                             try:
@@ -475,6 +478,7 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                     getattr(existing_b, "tool_running", False)
                     and getattr(existing_b, "_stream_call_idx", None) == call_idx
                 ):
+                    existing_b.set_live_code(live_text, lines)
                     if target and target != getattr(existing_b, "target", ""):
                         existing_b.target = target
                         try:
@@ -484,7 +488,11 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                     return
 
         low_name = tool_name.lower()
-        if low_name not in ("subagent", "spawn_subagent", "task") and (target or low_name not in ("read", "edit", "write")):
+        # A write that sends its text before its path has no name to show yet.
+        nameless_write = low_name == "write" and self._steps_folded_now() and is_real_code(live_text)
+        if low_name not in ("subagent", "spawn_subagent", "task") and (
+            target or low_name not in ("read", "edit", "write") or nameless_write
+        ):
             # The row takes its final place right away and only fills in. A
             # separate live row vanished and came back with every call. Write
             # keeps one while its code streams, unless steps are folded.
@@ -496,6 +504,7 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                 self.add_tool(tool_name, target, allow_concurrent=True, announced=True)
                 if self.tool_blocks:
                     self._count_live_tokens(self.tool_blocks[-1], live_text)
+                    self.tool_blocks[-1].set_live_code(live_text, lines)
                 if low_name in ("write", "edit") and live_text:
                     self._store_live_code(tool_name, target, live_text)
                 return
@@ -773,12 +782,7 @@ class AssistantTurnCard(FreezableTurn, Vertical):
         if self.thinking_block:
             self.thinking_block.thinking_text = full_text
             self.thinking_block.elapsed = time.time() - self.thinking_block.start_time
-            self.thinking_block.update_header(live=not self.thinking_block.is_finished)
-            if self.thinking_block.is_expanded:
-                now_t = time.time()
-                last_b = float(getattr(self.thinking_block, "_last_body_render_ts", 0.0) or 0.0)
-                if now_t - last_b >= 0.06:
-                    self.thinking_block._update_body()
+            self.thinking_block.paint_live()
 
     def finish_thinking(self) -> None:
         self._thinking_closed_for_turn = True
@@ -967,6 +971,20 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                         if gen_start is not None and getattr(last_b, "start_time", None):
                             last_b.start_time = min(last_b.start_time, gen_start)
                         return last_b
+
+        if target and not announced and not is_subagent_tool:
+            # The stream may have named this call differently, by its first
+            # argument. Calls run in order, so the oldest waiting row is this one.
+            for waiting_b in all_blocks:
+                if (
+                    getattr(waiting_b, "announced", False)
+                    and getattr(waiting_b, "tool_running", False)
+                    and (getattr(waiting_b, "tool_name", "") or "").lower() == tool_name.lower()
+                    and self._norm_tool_target(getattr(waiting_b, "target", "")) != self._norm_tool_target(target)
+                ):
+                    waiting_b.target = target
+                    waiting_b.update_header()
+                    return self.add_tool(tool_name, target, started_at=started_at, allow_concurrent=allow_concurrent)
 
         # Clean up any dummy placeholder blocks of the same tool (e.g. premature or duplicate)
         for b in list(self.flow_container.query(ToolBlock) or self.tool_blocks):
@@ -2239,7 +2257,23 @@ class ToolBlock(Vertical):
             return False
         return True
 
-    def update_live_code(self, code: str) -> None:
+    def set_live_code(self, code: str, total_lines: int = 0) -> None:
+        """Take the code of a call that is still being written and show it if visible."""
+        if (self.tool_name or "").lower() not in ("write", "edit") or not is_real_code(code):
+            return
+        self.live_lines = max(self.live_lines, int(total_lines) or code.count("\n") + 1)
+        self._live_code = (code, int(total_lines))
+        if time.time() - self._live_code_at >= 0.1:
+            self.flush_live_code()
+
+    def flush_live_code(self) -> None:
+        if not self._live_code or not self.tool_running or not self.is_expanded or self.has_class(FOLDED_CLASS):
+            return
+        (code, total), self._live_code = self._live_code, None
+        self._live_code_at = time.time()
+        self.update_live_code(code, total)
+
+    def update_live_code(self, code: str, total_lines: int = 0) -> None:
         """Update the live code preview while a write/edit call is streaming.
 
         Only the tail is rendered: highlighting the whole 100 KB buffer on every
@@ -2248,10 +2282,16 @@ class ToolBlock(Vertical):
         """
         if not code:
             return
+        if not is_real_code(code):
+            total_lines = 0
+        else:
+            self.live_lines = max(self.live_lines, total_lines or str(code).count("\n") + 1)
         lines = str(code).splitlines()
+        if total_lines > len(lines) and lines[0] == "…":
+            lines = lines[1:]  # only the end of the text came; keep its real line numbers
         txt = Text(no_wrap=True)
-        first = max(0, len(lines) - 400)
-        for idx, line in enumerate(lines[first:], first + 1):
+        lines = lines[-400:]
+        for idx, line in enumerate(lines, max(0, (total_lines or str(code).count("\n") + 1) - len(lines)) + 1):
             num_str = f"  {idx:>4}    "
             clean_l = str(line).replace("\t", "    ")
             txt.append(num_str, style="#484f58")
@@ -2308,6 +2348,9 @@ class ToolBlock(Vertical):
         self.result_data: Optional[Dict[str, Any]] = None
         self.details_text: str = ""
         self._token_chars: int = len(str(target or ""))
+        self.live_lines: int = 0
+        self._live_code: Optional[Tuple[str, int]] = None
+        self._live_code_at: float = 0.0
         self.h_offset: int = 0
         self._original_details: Optional[Text] = None
         self._is_mouse_hovered: bool = False
@@ -3707,6 +3750,7 @@ class ToolBlock(Vertical):
         self.is_expanded = expanded
         if expanded:
             self._refresh_live_command_output()
+            self.flush_live_code()
         if expanded and getattr(self, "_lazy_code_payload", None):
             self._hydrate_lazy_code()
         if not expanded:

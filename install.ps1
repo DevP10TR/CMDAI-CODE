@@ -208,6 +208,13 @@ if (Test-Path $voiceFile) {
     if ($LASTEXITCODE -ne 0) { $voiceNote = "Voice dictation is not available on this system. Everything else works." }
 }
 
+Render-Progress -Percent 80
+
+# 3b. Bash for the agent's commands (skipped when Git Bash is already there)
+$bashNote = $null
+& $venvPython (Join-Path $installDir "cmdai.py") --install-bash | Out-Null
+if ($LASTEXITCODE -ne 0) { $bashNote = "Bash was not installed, so the agent cannot run commands yet. Run: cmdai code --install-bash" }
+
 Render-Progress -Percent 88
 
 # 4. Create directories & default config
@@ -268,6 +275,7 @@ if (-not $onPath) {
 # 6. Done. Nothing starts by itself.
 Write-Host ""
 Write-Host "  CMDAI CODE is installed in $installDir"
+if ($bashNote) { Write-Host "  $bashNote" -ForegroundColor Yellow }
 if ($voiceNote) { Write-Host "  $voiceNote" -ForegroundColor Yellow }
 if ($onPath) {
     Write-Host "  Open a new terminal in your project and run: cmdai code"

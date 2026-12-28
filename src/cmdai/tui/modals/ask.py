@@ -123,7 +123,7 @@ class AskModal(ModalScreen[Any]):
         elif question:
             self.questions = [{
                 "question": question,
-                "options": options or ["Yes, approve and continue", "No, revert changes", "Inspect diff again"],
+                "options": options if options is not None else ["Yes, approve and continue", "No, revert changes", "Inspect diff again"],
             }]
         else:
             self.questions = [{
@@ -144,7 +144,8 @@ class AskModal(ModalScreen[Any]):
     def _load_current_question_data(self) -> None:
         curr = self.questions[self.current_idx]
         self.current_question_text = curr.get("question", "")
-        base_opts = curr.get("options") or ["Yes, approve and continue", "No, revert changes", "Inspect diff again"]
+        # An empty list is an open question: only a typed answer fits it.
+        base_opts = curr["options"] if isinstance(curr.get("options"), list) else ["Yes, approve and continue", "No, revert changes", "Inspect diff again"]
         self.current_options = [
             o for o in base_opts
             if not o.lower().startswith("type custom") and not o.lower().startswith("write custom")
@@ -254,13 +255,15 @@ class AskModal(ModalScreen[Any]):
             ol = self.query_one("#ask-options", OptionList)
             ol.highlighted = 0
             ol.focus()
+            if not self.current_options:
+                self._activate_custom_input()
         self.call_later(self._align_to_input)
 
     def _render_summary_content(self) -> Text:
         t = Text()
         for idx, q in enumerate(self.questions):
             q_text = q.get("question", "")
-            ans = self.answers.get(idx, q.get("options", ["Approved"])[0])
+            ans = self.answers.get(idx, (q.get("options") or [""])[0])
             t.append(f"  {idx + 1}. {q_text}\n", style="bold #e6edf3")
             t.append(f"     ↳ {ans}\n\n", style="bold #7ee787")
         return t
@@ -344,7 +347,7 @@ class AskModal(ModalScreen[Any]):
             return
         result_list = []
         for idx, q in enumerate(self.questions):
-            ans = self.answers.get(idx, q.get("options", ["Approved"])[0])
+            ans = self.answers.get(idx, (q.get("options") or [""])[0])
             result_list.append({"question": q.get("question", ""), "answer": ans})
 
         if len(self.questions) == 1:
@@ -417,7 +420,7 @@ class AskModal(ModalScreen[Any]):
         self._pick_index(4)
 
     def action_cancel(self) -> None:
-        if self.is_custom_mode:
+        if self.is_custom_mode and self.current_options:
             self.is_custom_mode = False
             self.query_one("#ask-custom-box", Vertical).styles.display = "none"
             ol = self.query_one("#ask-options", OptionList)

@@ -14,7 +14,10 @@ from .capabilities import (
     THINKING_OFF,
     budget_for,
     clamp_effort,
+    claude_thinks_adaptively,
     effort_budget_field,
+    is_local_provider,
+    sent_budget,
     get_model_capability,
     normalize_level,
     note_reasoning_observed,
@@ -861,6 +864,7 @@ class _InlineThinkingParser:
         self._buf: str = ""
         self._active_close: Optional[str] = None
         self._has_emitted_thought: bool = False
+        self.tags: Tuple[str, str] = _THINK_TAG_PAIRS[0]
 
     @staticmethod
     def _trailing_prefix_len(text: str, candidates: Tuple[str, ...]) -> int:
@@ -912,6 +916,7 @@ class _InlineThinkingParser:
                         content_parts.append(self._buf[:best_idx])
                     self._buf = self._buf[best_idx + len(best_pair[0]):]
                     self._active_close = best_pair[1]
+                    self.tags = best_pair
                     self._has_emitted_thought = False
                     continue
 
@@ -982,6 +987,64 @@ def _parse_retry_after_seconds(resp: Any, default_wait: float) -> float:
     return min(8.0, float(default_wait))
 
 
+# A provider or a router may silently forget a connection that was idle longer.
+_MAX_IDLE_SECONDS = 90.0
+_HTTP_LOCK = threading.Lock()
+_HTTP: Dict[str, Any] = {"session": None, "used": 0.0}
+
+
+def _http_session(renew: bool = False) -> Tuple[Any, bool]:
+    """The shared session and whether it was used before.
+
+    Connecting anew for every step of the agent cost about 0.4 s each time.
+    """
+    import http.cookiejar
+    import socket
+
+    with _HTTP_LOCK:
+        now = time.monotonic()
+        old = _HTTP["session"]
+        if old is None or renew or now - _HTTP["used"] > _MAX_IDLE_SECONDS:
+            if old is not None:
+                old.close()  # only idle connections; running streams keep theirs
+            session = requests.Session()
+            session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            options = [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+            for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+                if hasattr(socket, name):
+                    options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
+            for prefix in ("https://", "http://"):
+                adapter = requests.adapters.HTTPAdapter()
+                adapter.init_poolmanager(10, 10, socket_options=options)
+                session.mount(prefix, adapter)
+            _HTTP["session"], old = session, None
+        _HTTP["used"] = now
+        return _HTTP["session"], old is not None
+
+
+def _finish_stream(resp: Any, lines: Any) -> None:
+    """Read what follows the last event, so the connection can serve the next request.
+
+    Done in the background: a server that keeps the stream open delays nobody.
+    """
+    def _drain() -> None:
+        limit = threading.Timer(2.0, resp.close)
+        limit.daemon = True
+        limit.start()
+        try:
+            for _ in lines:
+                pass
+        except Exception:
+            pass
+        finally:
+            limit.cancel()
+            resp.close()
+            with _HTTP_LOCK:
+                _HTTP["used"] = time.monotonic()
+
+    threading.Thread(target=_drain, daemon=True, name="cmdai-stream-drain").start()
+
+
 def _post_stream_with_retry(
     url: str,
     headers: Dict[str, str],
@@ -997,12 +1060,21 @@ def _post_stream_with_retry(
 
     retryable_excs = (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
     last_resp = None
-    for attempt in range(max_retries + 1):
+    renew = False
+    attempt = -1
+    while attempt < max_retries:
+        attempt += 1
         if is_aborted and is_aborted():
             return None
         try:
-            resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=timeout)
-        except retryable_excs:
+            session, reused = _http_session(renew)
+            resp = session.post(url, headers=headers, json=payload, stream=True, timeout=timeout)
+        except retryable_excs as exc:
+            if reused and not renew and not isinstance(exc, requests.exceptions.Timeout):
+                # The kept connection was closed by the other side: connect again at once.
+                renew = True
+                attempt -= 1
+                continue
             if attempt >= max_retries:
                 raise
             wait_s = min(8.0, float(backoff_base) * (2 ** attempt))
@@ -1106,9 +1178,119 @@ def _add_anthropic_context_editing(payload: Dict[str, Any], headers: Dict[str, s
     headers["anthropic-beta"] = "context-management-2025-06-27"
 
 
+def wire_effort(provider_id: str, base_url: str, level: str, levels: List[str]) -> str:
+    """The effort name to send.
+
+    The usual API tops out at `high`, and sending `xhigh` or `max` through is a
+    400. Claude and OpenCode models that list these levels accept them.
+    """
+    if (provider_id == "anthropic" or is_opencode_route(provider_id, base_url)) and level in levels:
+        return level
+    if provider_id == "anthropic" and level == "minimal":
+        return "low"
+    return clamp_effort(level)
+
+
+def level_note(provider_id: str, level: str, cap: Any) -> str:
+    """What the level pickers print next to a level: what really goes out for it."""
+    budget = sent_budget(provider_id, level, cap)
+    if budget:
+        return f"{budget:,} tokens"
+    if cap.param_style in ("reasoning_effort", "budget_tokens"):
+        return f"effort: {wire_effort(provider_id, '', level, cap.levels)}"
+    return ""
+
+
+def wire_note(provider_id: str, cap: Any) -> str:
+    """One line on what the model receives for a level."""
+    context = getattr(cap, "context_limit", 0) or 0
+    if is_local_provider(provider_id) and context > 0:
+        return f"reasoning tokens capped at {budget_for(provider_id, 'max', context):,} (model context: {context:,})"
+    if sent_budget(provider_id, "low", cap):
+        return "sends a token budget"
+    if cap.param_style in ("reasoning_effort", "budget_tokens"):
+        return "sends only the level's name; the provider decides how many tokens it means"
+    if cap.param_style == "chat_template_kwargs":
+        return "this model only switches thinking on; the level changes nothing"
+    return "this model reasons on its own; no level is sent"
+
+
+def _temperature(params: Dict[str, Any]) -> Dict[str, Any]:
+    """The temperature only when one was chosen; otherwise the model uses its own default."""
+    value = params.get("temperature")
+    return {} if value is None else {"temperature": value}
+
+
+# Where a model streams its reasoning. It goes back in the same field.
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text", "thinking")
+# (address, model) pairs that refused reasoning in the history, so they get none.
+_REASONING_REJECTED: set = set()
+
+
+def _keep_reasoning(kept: Dict[str, Any], delta: Dict[str, Any]) -> None:
+    """Collect the reasoning of one streamed piece the way the server sent it."""
+    for name in _REASONING_FIELDS:
+        if isinstance(delta.get(name), str) and delta[name]:
+            kept.setdefault("field", name)
+            kept["text"] = kept.get("text", "") + delta[name]
+            break
+    parts = delta.get("reasoning_details")
+    for part in parts if isinstance(parts, list) else []:
+        if not isinstance(part, dict):
+            continue
+        details = kept.setdefault("details", [])
+        last = details[-1] if details else {}
+        same = last.get("type") == part.get("type") and last.get("index") == part.get("index")
+        if same and not any(k in part for k in ("data", "encrypted")):
+            for key, value in part.items():
+                if key in ("text", "summary") and isinstance(value, str):
+                    last[key] = str(last.get(key) or "") + value
+                elif value is not None:
+                    last[key] = value
+        else:
+            details.append(dict(part))
+
+
+def _reasoning_record(
+    kept: Dict[str, Any], inline: str, tags: Tuple[str, str], provider_id: str, model_id: str) -> Optional[Dict[str, Any]]:
+    """What to store next to a tool call, or None when the model showed no reasoning."""
+    details = kept.get("details") or []
+    text = kept.get("text") or "".join(str(d.get("text") or d.get("summary") or "") for d in details)
+    record = {"provider": provider_id, "model": model_id, "field": kept.get("field") or "", "text": text}
+    if not text and inline:
+        record.update(field="content", text=inline, tags=list(tags))
+    # Plain text is already kept once. Signed or encrypted parts have to go back unchanged.
+    if details and (not kept.get("field") or any(k in d for d in details for k in ("signature", "data", "encrypted"))):
+        record["details"] = details
+    return record if record["text"] or record.get("details") else None
+
+
+def _put_reasoning(message: Dict[str, Any], kept: Dict[str, Any], provider_id: str, model_id: str) -> None:
+    """Give reasoning back in the field it came in; another model gets only the text."""
+    text = str(kept.get("text") or "")
+    if kept.get("model") != model_id or kept.get("provider", provider_id) != provider_id:
+        if text:
+            message["reasoning_content"] = text
+        return
+    name = kept.get("field", "reasoning_content")
+    if name == "content":
+        if isinstance(message.get("content"), str):
+            opening, closing = kept.get("tags") or _THINK_TAG_PAIRS[0]
+            message["content"] = f"{opening}\n{text}\n{closing}\n\n{message['content']}"
+    elif name and text:
+        message[name] = text
+    if kept.get("details"):
+        # Kimi refuses the index it streams with its own two kinds of parts.
+        message["reasoning_details"] = [
+            {k: v for k, v in d.items() if k != "index" or d.get("type") not in ("summary", "encrypted")}
+            for d in kept["details"]
+        ]
+
+
 def _prepare_openai_messages(
     messages: List[Dict[str, Any]],
     use_native_tools: bool = True,
+    reasoning_for: Optional[Tuple[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Sanitize conversation history for OpenAI-compatible /chat/completions endpoints.
 
@@ -1116,6 +1298,9 @@ def _prepare_openai_messages(
     `role: "tool"` pairs while gracefully degrading orphan/incomplete tool calls
     (e.g. cross-provider Orchestrator handoffs or legacy sessions) into plain text /
     `role: "user"` messages so cloud APIs never fail with HTTP 400.
+
+    `reasoning_for`: (provider, model) that gets the earlier reasoning back.
+    Without it a model works the same things out again after every tool call.
     """
     raw_list = [dict(m) if isinstance(m, dict) else {"role": "user", "content": str(m)} for m in (messages or [])]
     out: List[Dict[str, Any]] = []
@@ -1166,8 +1351,11 @@ def _prepare_openai_messages(
                 cm: Dict[str, Any] = {
                     "role": "assistant",
                     "content": content if isinstance(content, list) else str(content),
-                    "tool_calls": raw_tcs,
+                    "tool_calls": [{k: v for k, v in tc.items() if k != "reasoning"} for tc in raw_tcs],
                 }
+                kept = raw_tcs[0].get("reasoning")
+                if reasoning_for and isinstance(kept, dict):
+                    _put_reasoning(cm, kept, *reasoning_for)
                 if "name" in m:
                     cm["name"] = m["name"]
                 out.append(cm)
@@ -1219,6 +1407,38 @@ def _prepare_openai_messages(
         i += 1
 
     return out
+
+
+# Tools that only look, so they may start before the model has finished its answer.
+EARLY_TOOLS = frozenset({"read", "ls", "glob", "search", "code_search", "git_status", "git_diff"})
+
+
+def _start_early_tools(
+    on_tool_call: Optional[Callable[[str, Dict[str, Any]], None]],
+    started: set,
+    calls: Dict[int, Dict[str, str]],
+) -> None:
+    """Report each look-only call as soon as its arguments are complete.
+
+    Stops at the first other call: what comes after a write must see the write.
+    """
+    if on_tool_call is None:
+        return
+    for idx in sorted(calls):
+        name, raw = calls[idx]["name"], calls[idx]["arguments"].strip()
+        if name not in EARLY_TOOLS:
+            return
+        if idx in started or not raw.endswith("}"):
+            continue
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            continue
+        started.add(idx)
+        try:
+            on_tool_call(name, args)
+        except Exception:
+            pass
 
 
 def _emit_native_tool_progress(
@@ -1565,7 +1785,8 @@ def _build_anthropic_payload(
         anth_messages.insert(0, {"role": "user", "content": [{"type": "text", "text": "Continue."}]})
 
     mt = int(params.get("max_tokens") or 0)
-    max_tokens = mt if mt > 0 else 8192
+    # Claude that decides itself how long to think spends that from the same limit.
+    max_tokens = mt if mt > 0 else 64000 if claude_thinks_adaptively(cap) else 8192
     # Cache the conversation too, not only the system prompt: the next step
     # re-sends all of it.
     last_block = anth_messages[-1]["content"][-1]
@@ -1601,14 +1822,19 @@ def _build_anthropic_payload(
 
     level = normalize_level(reasoning_level)
     if cap.thinking and level and level != THINKING_OFF:
-        budget = budget_for("anthropic", level, cap.context_limit)
-        if mt > 0:
-            budget = min(budget, max(1024, int(mt * 0.8)))
-        if payload["max_tokens"] <= budget:
-            payload["max_tokens"] = int(budget) + 4096
-        payload["thinking"] = {"type": "enabled", "budget_tokens": int(budget)}
+        if cap.param_style == "reasoning_effort":
+            payload["output_config"] = {"effort": wire_effort("anthropic", "", level, cap.levels)}
+        budget = sent_budget("anthropic", level, cap)
+        if budget:
+            if mt > 0:
+                budget = min(budget, max(1024, int(mt * 0.8)))
+            if payload["max_tokens"] <= budget:
+                payload["max_tokens"] = int(budget) + 4096
+            payload["thinking"] = {"type": "enabled", "budget_tokens": int(budget)}
+        else:
+            payload["thinking"] = {"type": "adaptive", "display": "summarized"}
     else:
-        payload["temperature"] = params.get("temperature", 0.3)
+        payload.update(_temperature(params))
 
     return payload
 
@@ -1628,6 +1854,7 @@ def _stream_anthropic_messages(
     tools: Optional[List[Dict[str, Any]]] = None,
     on_native_tool: Optional[Callable[[str, str], None]] = None,
     on_notice: Optional[Callable[[str], None]] = None,
+    on_tool_call: Optional[Callable[[str, Dict[str, Any]], None]] = None,
 ) -> Tuple[str, str]:
     """Stream one turn against Anthropic's native /v1/messages endpoint."""
     full_text: List[str] = []
@@ -1635,6 +1862,7 @@ def _stream_anthropic_messages(
     think_parser = _InlineThinkingParser()
     accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
     native_emit_state: Dict[int, Tuple[float, int]] = {}
+    early_started: set = set()
     captured_usage: Dict[str, Any] = {}
     observed_reasoning = [False]
 
@@ -1706,12 +1934,15 @@ def _stream_anthropic_messages(
             if resp is None:
                 return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
 
-        if resp.status_code in (400, 422) and any(k in payload for k in ("thinking", "tools")):
+        if resp.status_code in (400, 422) and any(k in payload for k in ("thinking", "output_config", "tools")):
             err_l = (resp.text or "").lower()
             changed = False
             if "thinking" in payload and ("thinking" in err_l or "budget" in err_l):
                 payload.pop("thinking", None)
-                payload["temperature"] = params.get("temperature", 0.3)
+                payload.update(_temperature(params))
+                changed = True
+            if "output_config" in payload and ("effort" in err_l or "output_config" in err_l):
+                payload.pop("output_config", None)
                 changed = True
             if "tools" in payload and "tool" in err_l:
                 payload.pop("tools", None)
@@ -1755,12 +1986,14 @@ def _stream_anthropic_messages(
                 on_token(err_msg)
             return StreamResult(err_msg, "", captured_usage)
 
+        stream_done = False
         text_complete_drain = False
         anthropic_final_usage_seen = False
         drain_lines = 0
         abort_watch = _watch_stream_abort(resp, is_aborted)
         try:
-            for line in resp.iter_lines(chunk_size=1):
+            lines = resp.iter_lines(chunk_size=1)
+            for line in lines:
                 if is_aborted and is_aborted():
                     break
                 if not line:
@@ -1800,6 +2033,7 @@ def _stream_anthropic_messages(
                         if text_complete_drain and anthropic_final_usage_seen:
                             break
                     elif ev_type == "message_stop":
+                        stream_done = True
                         break
                     elif text_complete_drain:
                         drain_lines += 1
@@ -1856,6 +2090,7 @@ def _stream_anthropic_messages(
                                     on_native_tool, native_emit_state, idx,
                                     str(entry.get("name") or ""), str(entry.get("arguments") or ""),
                                 )
+                                _start_early_tools(on_tool_call, early_started, accumulated_tool_calls)
 
                     if text_complete_drain:
                         drain_lines += 1
@@ -1867,7 +2102,9 @@ def _stream_anthropic_messages(
             if abort_watch is not None:
                 abort_watch.set()
             try:
-                if hasattr(resp, "close"):
+                if stream_done:
+                    _finish_stream(resp, lines)
+                elif hasattr(resp, "close"):
                     resp.close()
             except Exception:
                 pass
@@ -1918,6 +2155,7 @@ def stream_chat_completion(
     tools: Optional[List[Dict[str, Any]]] = None,
     on_native_tool: Optional[Callable[[str, str], None]] = None,
     on_notice: Optional[Callable[[str], None]] = None,
+    on_tool_call: Optional[Callable[[str, Dict[str, Any]], None]] = None,
 ) -> Tuple[str, str]:
     """One turn against one provider.
 
@@ -1980,6 +2218,7 @@ def stream_chat_completion(
             tools=tools,
             on_native_tool=on_native_tool,
             on_notice=on_notice,
+            on_tool_call=on_tool_call,
         )
 
     full_text = []
@@ -1987,6 +2226,7 @@ def stream_chat_completion(
     think_parser = _InlineThinkingParser()
     accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
     native_emit_state: Dict[int, Tuple[float, int]] = {}
+    early_started: set = set()
     # Detection by doing, not by guessing from the name. A model that streams
     # a reasoning channel has just proved it reasons, which is the one fact no
     # heuristic can supply - and it repairs a cached "no reasoning" verdict.
@@ -2030,12 +2270,15 @@ def stream_chat_completion(
     use_native_tools = bool(tools and provider_id not in ("local_gguf", "localllmapi"))
     if tools and not use_native_tools:
         messages = _with_text_tools(messages, tools)
-    clean_messages = _prepare_openai_messages(messages, use_native_tools=use_native_tools)
+    returns_reasoning = (url, model_id) not in _REASONING_REJECTED
+    clean_messages = _prepare_openai_messages(
+        messages, use_native_tools=use_native_tools,
+        reasoning_for=(provider_id, model_id) if returns_reasoning else None)
 
     payload: Dict[str, Any] = {
         "model": model_id,
         "messages": clean_messages,
-        "temperature": params.get("temperature", 0.3),
+        **_temperature(params),
         "stream": True,
     }
     if use_native_tools:
@@ -2051,43 +2294,31 @@ def stream_chat_completion(
 
     level = normalize_level(reasoning_level)
     if cap.thinking and level and level != THINKING_OFF:
-        # A local model answers to its own window; everything else to the fixed
-        # ladder. Both come through one call so no call site can pick the wrong
-        # scale for the provider it happens to be serving.
-        budget = budget_for(provider_id, level, cap.context_limit)
-
-        # The budget the user picked is only ever larger than the output we
-        # asked for if we let it be. `max` is 128k, and a 4k response cannot
-        # spend 128k of thinking - the provider rejects the pair rather than
-        # silently truncating, so the request has to fit.
-        if mt and int(mt) > 0:
+        budget = sent_budget(provider_id, level, cap)
+        # Thinking has to fit in the output that was asked for.
+        if budget and mt and int(mt) > 0:
             budget = min(budget, max(1024, int(int(mt) * 0.8)))
 
-        if cap.param_style == "reasoning_effort":
-            # `extra` and `max` are our vocabulary, not the API's: it tops out at
-            # `high`, and sending them through is a 400.
-            payload["reasoning_effort"] = clamp_effort(level)
-            # The name alone would throw the number away. Where the provider has
-            # a field for a budget, send it, so the level means what the bar says
-            # it means. Everywhere else it stays ours, and the UI admits it.
+        if cap.param_style == "reasoning_effort" or (cap.param_style == "budget_tokens" and not budget):
+            effort = wire_effort(provider_id, base_url, level, cap.levels)
+            payload["reasoning_effort"] = effort
             field = effort_budget_field(provider_id)
-            if field == "__nested_reasoning__":
-                payload["reasoning"] = {"effort": clamp_effort(level),
-                                        "max_tokens": budget}
-            elif field:
+            if provider_id == "openrouter":
+                payload["reasoning"] = {"effort": effort}
+            elif field and budget:
                 payload[field] = budget
         elif cap.param_style == "budget_tokens":
-            # A numeric ladder, so the top rungs are real here.
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
         elif cap.param_style == "chat_template_kwargs":
             payload["chat_template_kwargs"] = {
-                "enable_thinking": True,
-                "thinking_budget": budget,
+                "enable_thinking": True, **({"thinking_budget": budget} if budget else {}),
             }
         # `param_style == "stream_only"` falls through on purpose: the model
         # reasons on its own and there is no parameter to configure.
 
     captured_usage: Dict[str, Any] = {}
+    kept_reasoning: Dict[str, Any] = {}
+    inline_reasoning: List[str] = []
     try:
         from .resource_limits import record_live_context_limit
 
@@ -2146,6 +2377,25 @@ def stream_chat_completion(
             is_backend_crash = resp.status_code == 500 and (
                 raw_err_low == "internal server error" or "failed to load model" in raw_err_low
             )
+        if resp.status_code in (400, 422) and not is_ctx_err and returns_reasoning:
+            # Perhaps this server refuses reasoning in the history. Ask once more
+            # without it and keep everything else, tools and effort included.
+            plain = _prepare_openai_messages(
+                _strip_image_parts(messages) if _has_image_parts(messages) and not _has_image_parts(payload["messages"])
+                else messages, use_native_tools=use_native_tools)
+            if any(k in m for m in payload["messages"] for k in (*_REASONING_FIELDS, "reasoning_details")) or any(
+                a.get("content") != b.get("content") for a, b in zip(payload["messages"], plain) if a["role"] == "assistant"
+            ):
+                payload["messages"] = plain
+                resp = _post_stream_with_retry(url, headers, payload, req_timeout, is_aborted=is_aborted)
+                if resp is None:
+                    return StreamResult("".join(full_text), "".join(full_thinking), captured_usage)
+                _capture_ctx_headers(resp)
+                if resp.status_code == 200:
+                    _REASONING_REJECTED.add((url, model_id))
+                err_body_initial = (resp.text or "") if resp.status_code != 200 else ""
+                raw_err_low = err_body_initial.strip().lower()
+                is_ctx_err = resp.status_code == 400 and "context_length_exceeded" in err_body_initial
         if not is_ctx_err and not is_backend_crash and (
             resp.status_code in (400, 422) or (provider_id == "localllmapi" and resp.status_code == 500)
         ) and any(
@@ -2201,11 +2451,13 @@ def stream_chat_completion(
                 on_token(err_msg)
             return err_msg, ""
 
+        stream_done = False
         text_complete_drain = False
         drain_lines = 0
         abort_watch = _watch_stream_abort(resp, is_aborted)
         try:
-            for line in resp.iter_lines(chunk_size=1):
+            lines = resp.iter_lines(chunk_size=1)
+            for line in lines:
                 if is_aborted and is_aborted():
                     break
                 if not line:
@@ -2218,6 +2470,7 @@ def stream_chat_completion(
                     continue
                 data_str = line_str[6:].strip()
                 if data_str == "[DONE]":
+                    stream_done = True
                     break
 
                 try:
@@ -2289,6 +2542,7 @@ def stream_chat_completion(
                                 for part in details
                                 if isinstance(part, dict)
                             )
+                    _keep_reasoning(kept_reasoning, delta)
                     if reasoning_delta:
                         _mark_reasoning_observed()
                         full_thinking.append(reasoning_delta)
@@ -2317,6 +2571,7 @@ def stream_chat_completion(
                                 on_native_tool, native_emit_state, tc_idx,
                                 str(entry.get("name") or ""), str(entry.get("arguments") or ""),
                             )
+                        _start_early_tools(on_tool_call, early_started, accumulated_tool_calls)
 
                     content_delta = delta.get("content", "") or delta.get("text", "") or ""
                     if not content_delta:
@@ -2324,6 +2579,7 @@ def stream_chat_completion(
 
                     c_parts, t_parts = think_parser.feed(content_delta)
                     for tp in t_parts:
+                        inline_reasoning.append(tp)
                         _mark_reasoning_observed()
                         full_thinking.append(tp)
                         if on_thinking:
@@ -2343,13 +2599,16 @@ def stream_chat_completion(
             if abort_watch is not None:
                 abort_watch.set()
             try:
-                if hasattr(resp, "close"):
+                if stream_done:
+                    _finish_stream(resp, lines)
+                elif hasattr(resp, "close"):
                     resp.close()
             except Exception:
                 pass
 
         c_tail, t_tail = think_parser.flush()
         for tp in t_tail:
+            inline_reasoning.append(tp)
             _mark_reasoning_observed()
             full_thinking.append(tp)
             if on_thinking:
@@ -2360,6 +2619,10 @@ def stream_chat_completion(
                 on_token(cp)
 
         _finalize_accumulated_tool_calls(accumulated_tool_calls, full_text, captured_usage, on_token=on_token)
+        if captured_usage.get("native_tool_calls"):
+            record = _reasoning_record(kept_reasoning, "".join(inline_reasoning), think_parser.tags, provider_id, model_id)
+            if record:
+                captured_usage["native_tool_calls"][0]["reasoning"] = record
         _finalize_stream_usage(captured_usage, messages, full_text, full_thinking)
 
         if on_usage:
