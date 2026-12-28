@@ -68,7 +68,7 @@ MISSED = {
 _READ_TOOLS = ["read", "ls", "glob", "search", "code_search", "git_status", "git_diff", "bugs", "web", "todo"]
 _EDIT_TOOLS = _READ_TOOLS + ["write", "edit", "multi_edit"]
 # Nobody is there to answer, and nested schedules or agents would outlive the run.
-_NEVER_TOOLS = ["schedule", "subagent", "memory", "enter_plan_mode", "exit_plan_mode"]
+_NEVER_TOOLS = ["schedule", "mcp", "subagent", "memory", "enter_plan_mode", "exit_plan_mode"]
 
 _PRIVATE_DIRS = {".cmdaicode", ".cmdai", ".cmdai_code_project"}
 # Made by tools while they work, so never a change to review.
