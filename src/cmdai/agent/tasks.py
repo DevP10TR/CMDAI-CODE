@@ -6,17 +6,29 @@ import tempfile
 import threading
 from typing import Dict, Any, Optional, List, Callable, Tuple
 
+from ..core import shell
+from ..core.path_utils import from_bash_path
+
 
 def _decode_log_bytes(data: bytes) -> str:
     """Decode subprocess log bytes safely across UTF-8 and Windows codepages."""
     if not data:
         return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # Bash writes UTF-8 and some Windows programs their own codepage, so each line decides for itself.
+    return "".join(_decode_line(line) for line in data.splitlines(keepends=True))
+
+
+def _decode_line(line: bytes) -> str:
     for enc in ("utf-8", "cp1250", "cp852"):
         try:
-            return data.decode(enc)
+            return line.decode(enc)
         except UnicodeDecodeError:
             continue
-    return data.decode("utf-8", errors="replace")
+    return line.decode("utf-8", errors="replace")
 
 
 def _extract_redirected_log_path(cmd: str, cwd: str = "") -> Optional[str]:
@@ -28,14 +40,14 @@ def _extract_redirected_log_path(cmd: str, cwd: str = "") -> Optional[str]:
     for sub_cmd in re.split(r"&&|;", cmd):
         m_cd = re.match(r"^\s*cd(?:\s+/d)?\s+([^\r\n]+)$", sub_cmd.strip(), flags=re.IGNORECASE)
         if m_cd:
-            target_dir = m_cd.group(1).strip().strip('"\'')
+            target_dir = from_bash_path(m_cd.group(1).strip().strip('"\''))
             cand = target_dir if os.path.isabs(target_dir) else os.path.normpath(os.path.join(base_dir, target_dir))
             if os.path.isdir(cand):
                 base_dir = cand
     # Match `> path`, `>> path`, `1> path` (avoiding `2>&1` and `>&1`)
     matches = re.findall(r"(?:^|[\s&])(?:1)?>>?\s*(?!&)([^\s;&|\"'>]+|\"[^\"]+\")", cmd)
     for raw_target in reversed(matches):
-        t = raw_target.strip().strip('"\'')
+        t = from_bash_path(raw_target.strip().strip('"\''))
         if not t or t.lower() in ("nul", "/dev/null"):
             continue
         p = t if os.path.isabs(t) else os.path.normpath(os.path.join(base_dir, t))
@@ -78,11 +90,7 @@ class BackgroundTask:
     def kill(self) -> bool:
         try:
             if self.is_running():
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
+                shell.kill_tree(self.proc)
                 return True
         except Exception:
             pass
@@ -213,29 +221,25 @@ class BackgroundTaskManager:
         return "", ""
 
     def spawn(self, cmd: str, cwd: str, session_id: str = "") -> Dict[str, Any]:
+        if not shell.find_bash():
+            return {"success": False, "cmd": cmd, "error": shell.MISSING_BASH}
         self._counter += 1
         task_id = f"task_{self._counter}"
         temp_dir = tempfile.gettempdir()
         log_path = os.path.join(temp_dir, f"cmdai_bg_{task_id}.log")
         log_file = open(log_path, "wb")
 
-        creation_flags = 0
-        if os.name == "nt":
-            creation_flags = 0x08000000  # CREATE_NO_WINDOW
-
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["NO_COLOR"] = "1"
 
-        proc = subprocess.Popen(
+        proc = shell.popen(
             cmd,
-            shell=True,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
-            creationflags=creation_flags,
         )
         bg_task = BackgroundTask(task_id, cmd, proc, log_path, session_id=session_id, cwd=cwd)
         self.tasks[task_id] = bg_task

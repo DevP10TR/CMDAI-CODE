@@ -27,6 +27,20 @@ from textual.widgets import Static, TextArea
 
 from ...agent.runner import AgentRunner
 from ...agent.tools import AgentContext
+from ...core.nudges import (
+    ANSWER_CUT_OFF,
+    EMPTY_AFTER_THINKING,
+    EMPTY_AFTER_TOOLS,
+    FINAL_ANSWER,
+    ONLY_ANNOUNCED,
+    PLANNER_HANDOFF,
+    RECORD_PLAN,
+    REPEATED_CALL,
+    REPEATED_CALL_STOP,
+    START_SUBAGENT,
+    TOOL_CALL_CUT_OFF,
+    TOOL_FAILED,
+)
 from ...core.branding import (
     CMDAI_PARTS as _CMDAI_PARTS,
     CODE_PARTS as _CODE_PARTS,
@@ -41,6 +55,7 @@ from ...core.capabilities import (
     get_model_capability,
     normalize_level,
 )
+from ...core.context_meter import ContextMeter
 from ...core.engine import SimpleGGUFLoader
 from ...core.providers import PROVIDERS_CATALOG, stream_chat_completion
 from ...core.resource_limits import (
@@ -90,7 +105,6 @@ from ..modals.help import COMMANDS_DOC, HelpModal, InfoModal
 from ..modals.models import ModelSelectModal
 from ..modals.thinking import ThinkingModal
 from ..modals.params import ParamsModal
-from ..modals.prompts import SystemPromptModal
 from ..modals.sessions import SessionsModal
 from ..modals.settings import LoaderModal, SettingsModal
 from ..modals.stats import StatsModal
@@ -385,10 +399,15 @@ class WorkerMixin:
             self._compacting = False
 
 
-    def _attach_pending_images(self, payload_messages: List[Dict[str, Any]]) -> None:
+    def _take_pending_images(self) -> Optional[Dict[str, Any]]:
+        """Images from the last tools, as a new message for the end of the chat.
+
+        They used to go into the user's first message. That changed the start of
+        the conversation, so the server had to read all of it again.
+        """
         pending = list(getattr(self.agent_ctx, "pending_images", []) or [])
         if not pending:
-            return
+            return None
         try:
             vcap = self._capability()
         except Exception:
@@ -412,20 +431,10 @@ class WorkerMixin:
             if not uri:
                 continue
             q = entry.get("question", "")
-            if q:
-                parts.append({"type": "text", "text": f"[image question] {q}"})
+            parts.append({"type": "text", "text": f"[image question] {q}".strip()})
             parts.append({"type": "image_url", "image_url": {"url": uri}})
         self.agent_ctx.pending_images.clear()
-        if not parts:
-            return
-        for m in reversed(payload_messages):
-            if m.get("role") == "user":
-                content = m.get("content", "")
-                if isinstance(content, str):
-                    m["content"] = [{"type": "text", "text": content}, *parts]
-                elif isinstance(content, list):
-                    m["content"] = [*content, *parts]
-                break
+        return {"role": "user", "content": parts, "internal": True} if parts else None
 
 
     @staticmethod
@@ -758,6 +767,7 @@ class WorkerMixin:
                         m(*args, **kwargs)
                     except Exception:
                         pass
+                self._update_bottom_token_bar()
 
             scroll_fn = (
                 (lambda: self._scroll_chat_to_end_if_enabled() if self.current_session_id == worker_session_id else None)
@@ -864,6 +874,7 @@ class WorkerMixin:
             self.agent_ctx.workdir = worker_workdir
             self.agent_ctx.current_cwd = worker_workdir
             self.agent_ctx.session_id = worker_session_id
+            self.agent_ctx.is_aborted = is_worker_aborted
             self.agent_ctx.mode = "plan" if (orch_active and orch_phase == "plan") else worker_agent_mode
             if saved_todos:
                 self.agent_ctx.todo_list = saved_todos
@@ -873,6 +884,12 @@ class WorkerMixin:
         gen_params = dict(self.settings.config.get("generation", {}) or {})
         gen_params["workdir"] = worker_workdir
         gen_params["session_id"] = worker_session_id
+
+        meters = getattr(self, "_ctx_meters", None)
+        if not isinstance(meters, dict):
+            meters = self._ctx_meters = {}
+        meter = meters.setdefault(worker_session_id, ContextMeter())
+        native_progress_seen = [False]
 
         def _on_tool_start(tool_name: str, target: str) -> None:
             worker_stats["tools_run"] = worker_stats.get("tools_run", 0) + 1
@@ -931,6 +948,8 @@ class WorkerMixin:
                 return
             _close_live_thinking()
             args = str(raw_args or "")
+            native_progress_seen[0] = True
+            meter.set_live(("call", call_idx), len(args))
 
             target = ""
             # Require the closing quote so a half-streamed path (e.g. "E:\\...\\computer")
@@ -958,7 +977,7 @@ class WorkerMixin:
             body = ""
             from ...core.live_code import extract_code_from_tool_args
 
-            extracted = extract_code_from_tool_args(args)
+            extracted = extract_code_from_tool_args(args, is_args=name.lower() in ("write", "edit", "multi_edit"))
             if extracted is not None:
                 body = extracted
             if not body:
@@ -975,6 +994,7 @@ class WorkerMixin:
                 capped,
                 call_idx=call_idx,
                 gen_epoch=tool_gen_epoch[0],
+                lines=body.count("\n") + 1,
                 coalesce_key=f"tool_gen:{worker_session_id}:{call_idx}",
             )
 
@@ -1111,19 +1131,36 @@ class WorkerMixin:
         completed_subagent_roles: Dict[str, str] = {}
         tool_call_counts: Dict[str, int] = {}
         history_cleared_upto = [0]
+        last_request: List[Dict[str, Any]] = []
+        # Read once: the instructions must not change in the middle of a turn, or the provider's cache is lost.
+        from ...agent.runner import has_open_steps
+        checklist_open = has_open_steps(getattr(self, "agent_ctx", None))
 
-        def _forget_calls(names: frozenset) -> None:
-            """Let these tools run again with the same arguments."""
-            for sig in [s for s in tool_call_counts if s.split(":", 1)[0].lower() in names]:
+        def _may_compact() -> bool:
+            """Any number of times in long work, but not step after step when it no longer helps."""
+            since = turn - last_compact_step[0]
+            return since > (0 if compactions_this_turn[0] < 8 else 2)
+
+        def _forget_calls(names: Optional[frozenset] = None) -> None:
+            """Let these tools, or all but file changes, run again with the same arguments."""
+            def _forgets(tool: str) -> bool:
+                return tool not in ("write", "edit", "multi_edit") if names is None else tool in names
+            for sig in [s for s in tool_call_counts if _forgets(s.split(":", 1)[0].lower())]:
                 tool_call_counts.pop(sig, None)
 
         stop_after_subagent_repeat = [False]
         empty_after_tools_nudged = [False]
-        consecutive_intent_nudges = [0]
+        consecutive_nudges = [0]  # messages sent to a model that stopped too early, since its last tool call
         stop_hook_nudged = [False]
+        from ...core.auto_tests import AutoTests
+        auto_tests = AutoTests(
+            worker_workdir, self.settings.config, is_worker_aborted,
+            on_start=lambda cmd: _on_tool_start("command", cmd),
+            on_finish=lambda cmd, res: _on_tool_finish("command", cmd, res),
+            may_run=lambda cmd: self.agent_runner is not None and self.agent_runner.may_run_command(cmd),
+        )
         orch_plan_nudged = [False]
         coder_consecutive_errors = [0]
-        max_agent_turns = 15 if worker_provider == "local_gguf" else 25
         # Plan mode is read-only for the whole turn: the Planner presents the
         # plan and the Coder is never started, even via exit_plan_mode.
         plan_only = bool(orch_active and worker_agent_mode == "plan")
@@ -1215,8 +1252,6 @@ class WorkerMixin:
             and not plan_delivered[0]
         ):
             turn += 1
-            if turn > max_agent_turns:
-                break
             _reset_tool_gen_state()
             api_key = self.settings.get_api_key(worker_provider)
             if self.agent_runner:
@@ -1247,6 +1282,8 @@ class WorkerMixin:
             # answer again on every token.
             marker_tail = [""]
             streamed_chars = [0]
+            thinking_chars = [0]
+            native_progress_seen[0] = False
             last_token_render = [0.0]
             step_tool_completed = [False]
             plan_forbidden_aborted = [False]
@@ -1285,6 +1322,11 @@ class WorkerMixin:
 
                 if is_stream_tool_or_turn_complete(recent):
                     step_tool_completed[0] = True
+                if native_progress_seen[0] and chunk.lstrip().startswith("<tool:"):
+                    # The finished calls again, as text. Their rows are already
+                    # there, and drawing them from here made a second one.
+                    return
+                meter.set_live("text", streamed_chars[0])
 
                 now = time.time()
                 # About 30 fps, a little slower for very long answers. The full
@@ -1547,6 +1589,8 @@ class WorkerMixin:
                 if not live_state.get("thinking_started_at"):
                     live_state["thinking_started_at"] = now_t
                 step_thinking.append(chunk)
+                thinking_chars[0] += len(chunk)
+                meter.set_live("thinking", thinking_chars[0])
                 if live_state.get("thinking_finished") or step_chunks:
                     return
                 now = time.time()
@@ -1574,11 +1618,11 @@ class WorkerMixin:
             tools_vision = has_vision and not has_attached_images
             agent_on = self.settings.config.get("agent", {}).get("enabled", True)
             native_provider = worker_provider not in ("local_gguf", "localllmapi")
-            sys_content = self._build_base_system_prompt(
-                vision=tools_vision, list_tools=not agent_on and not native_provider
+            sys_content = "" if agent_on else self._build_base_system_prompt(
+                vision=tools_vision, list_tools=not native_provider
             )
             if agent_on:
-                from ...agent.runner import get_agent_system_prompt
+                from ...agent.runner import get_agent_system_prompt, mcp_server_names
                 try:
                     from ...core.rules import extract_candidate_paths
                     _extra = list(getattr(self, "pinned_files", {}) or {}) + list(getattr(self, "_last_modified_files", []) or [])
@@ -1599,6 +1643,7 @@ class WorkerMixin:
                 sys_content += get_agent_system_prompt(
                     worker_workdir, prompt_mode, vision=tools_vision, active_paths=_active_paths,
                     native_tools=native_provider, session_key=str(worker_session_id),
+                    mcp_servers=mcp_server_names(getattr(self.agent_runner, "mcp", None)), checklist=checklist_open,
                 )
             ss_cache = getattr(self, "_session_start_hook_cache", None)
             if not isinstance(ss_cache, dict):
@@ -1615,12 +1660,8 @@ class WorkerMixin:
                 sys_content += f"\n\n[SESSION START HOOK CONTEXT]\n{ss_ctx}"
             if has_attached_images:
                 sys_content += (
-                    "\n\nIMAGE INPUT INSTRUCTION:\n"
-                    "The user's attached image(s) ([image 1], [image 2], etc.) are ALREADY embedded directly "
-                    "in this conversation for you to see visually. Inspect the attached image(s) directly and "
-                    "answer the user's question in plain text. NEVER call <tool:vision> for [image 1] or attached "
-                    "images, do NOT claim you cannot see images, and do NOT call codebase/filesystem tools "
-                    "unless the user explicitly asks about files or code."
+                    "\n\nATTACHED IMAGES: the user's images are already in this conversation and you can see them. "
+                    "Answer from them directly; the vision tool is not needed for them."
                 )
 
             if getattr(self, "pinned_files", None):
@@ -1751,6 +1792,7 @@ class WorkerMixin:
                     tail_msg,
                 ]
                 last_real_prompt_tokens[0] = 0
+                meter.forget()
                 last_real_prompt_msg_count[0] = 0
                 _forget_calls(_REPEATABLE_READS)
                 from ...agent.runner import refresh_session_repo_map
@@ -1766,6 +1808,9 @@ class WorkerMixin:
                     self.call_from_thread(self._scroll_chat_to_end_if_enabled)
                 return True
 
+            shots = self._take_pending_images()
+            if shots is not None:
+                _add_message(shots)
             self._last_system_content = sys_content
             from ...core.history_trim import trim_for_request
             request_messages, cleared_upto = trim_for_request(
@@ -1776,6 +1821,8 @@ class WorkerMixin:
                 # The last measured size predates the clearing, and the model may
                 # need to read a cleared file again.
                 last_real_prompt_tokens[0] = 0
+                sent = last_request + worker_messages[len(last_request):meter.count]
+                meter.shrink(sent, request_messages[:len(sent)])
                 _forget_calls(_REPEATABLE_READS)
 
             est_toks = estimate_token_count([{"role": "system", "content": sys_content}] + request_messages)
@@ -1794,8 +1841,7 @@ class WorkerMixin:
             except Exception:
                 _thresh_ratio = None
             if (
-                compactions_this_turn[0] < 8
-                and last_compact_step[0] != turn
+                _may_compact()
                 and should_summarize(effective_toks, ctx_limit, threshold_ratio=_thresh_ratio)
                 and len(worker_messages) > 2
             ):
@@ -1804,6 +1850,7 @@ class WorkerMixin:
                     worker_messages, worker_provider, self.settings.config
                 )
 
+            last_request = request_messages
             payload_messages = [{"role": "system", "content": sys_content}]
             from ...core.images import build_multimodal_content
             img_max_dim = 0  # No arbitrary downscale; only the model/provider may limit it.
@@ -1829,27 +1876,25 @@ class WorkerMixin:
                     payload_messages.append(mm_msg)
                 else:
                     payload_messages.append(wm)
-            self._attach_pending_images(payload_messages)
             if orch_active and orch_phase == "plan":
                 if plan_only:
                     payload_messages.append({
                         "role": "system",
                         "content": (
-                            "[ORCHESTRATOR — PLANNER PHASE, PLAN MODE (READ ONLY)] write, edit, multi_edit, and command are DISABLED.\n"
-                            "- Execution is disabled in Plan mode: do NOT hand off to the Coder and do not start implementing.\n"
-                            "- Use only read-only tools as needed, then present ONE concrete plan to the user: files, symbols, changes, "
-                            "verification steps, and 'Re-plan if:'.\n"
-                            "- End your reply with the plan text. The user will switch to Code/Auto mode to execute it."
+                            "[PLANNER, PLAN MODE] You can only read; writing, editing and commands are not available.\n"
+                            "- Look at what you need, then give the user one concrete plan: files, symbols, changes, how to verify, "
+                            "and what would make the plan wrong.\n"
+                            "- End with the plan. It is carried out later, when the user switches to Code or Auto mode."
                         ),
                     })
                 else:
                     payload_messages.append({
                         "role": "system",
                         "content": (
-                            "[ORCHESTRATOR — PLANNER PHASE (READ ONLY)] write, edit, multi_edit, and command are DISABLED.\n"
-                            "- For a pure question or explanation that needs no edits, answer directly WITHOUT calling exit_plan_mode.\n"
-                            "- For a trivial single-line tweak, call exit_plan_mode immediately with a short plan.\n"
-                            "- Otherwise explore read-only, write a concrete plan (files, symbols, changes, verification, 'Re-plan if:'), "
+                            "[PLANNER] You can only read; the Coder model makes the changes from your plan.\n"
+                            "- If nothing has to change, just answer the user; no hand-off.\n"
+                            "- Otherwise look at what you need, write a concrete plan (files, symbols, changes, how to verify, "
+                            "what would make the plan wrong) as short as the task allows, "
                             "and call exit_plan_mode(plan=\"...\") (or <tool:exit_plan_mode plan=\"...\" />) to hand off to the Coder model."
                         ),
                     })
@@ -1857,15 +1902,15 @@ class WorkerMixin:
                 payload_messages.append({
                     "role": "system",
                     "content": (
-                        "[ORCHESTRATOR — CODER PHASE] Carry out the <plan> handed off by the Planner in order and verify as specified.\n"
-                        "- Do NOT re-plan small deviations yourself; fix missing imports or paths and proceed.\n"
+                        "[CODER] Carry out the Planner's <plan> in order.\n"
+                        "- Settle small differences, such as a missing import or another path, yourself and go on.\n"
                         + (
                             "- Call enter_plan_mode(reason=\"...\", summary=\"...\") "
                             "(or <tool:enter_plan_mode reason=\"...\">summary</tool:enter_plan_mode>) "
-                            "ONLY if a verification fails twice, a plan assumption is false, "
-                            "or an unmade architectural choice is required."
+                            "when a check fails twice, the plan turns out to be wrong, "
+                            "or a design decision is missing."
                             if _handoff_allowed()
-                            else "- Handoff limit reached; complete execution or report exact blockers directly."
+                            else "- You cannot hand the work back any more: finish it, or tell the user exactly what blocks you."
                         )
                     ),
                 })
@@ -1873,9 +1918,7 @@ class WorkerMixin:
                 payload_messages.append({
                     "role": "system",
                     "content": (
-                        "[PLAN MODE — READ ONLY] write, edit, and command are DISABLED in Plan mode. "
-                        "Do NOT call them. Use only read/ls/glob/search/code_search/git_status/git_diff/web/todo, "
-                        "and output your plan to the user."
+                        "[PLAN MODE] You can only read, search the web and keep the checklist. End with the plan for the user."
                     ),
                 })
 
@@ -1884,6 +1927,8 @@ class WorkerMixin:
 
             step_stream_start = time.time()
             live_state["step_started_at"] = step_stream_start
+            overhead = estimate_token_count([{"role": "system", "content": sys_content}])
+            meter.start_step(overhead)
             try:
                 if worker_provider == "local_gguf":
                     resp, think = self.gguf_loader.stream_chat(
@@ -1909,6 +1954,8 @@ class WorkerMixin:
                         if worker_provider not in ("local_gguf", "localllmapi")
                         else None
                     )
+                    if native_tools:
+                        meter.start_step(overhead + len(json.dumps(native_tools, ensure_ascii=False)) // 4)
                     resp, think = stream_chat_completion(
                         provider_id=worker_provider,
                         model_id=worker_model_id,
@@ -1926,6 +1973,7 @@ class WorkerMixin:
                         on_native_tool=_on_native_tool_progress,
                         on_notice=_on_vision_notice,
                         on_usage=_on_step_usage,
+                        on_tool_call=self.agent_runner.early_tools(),
                     )
                     from ...core.providers import is_retryable_api_error_text, parse_fallback_model
                     fb = parse_fallback_model(
@@ -1975,6 +2023,12 @@ class WorkerMixin:
                     had_api_err = True
                 break
             step_stream_end = time.time()
+            measured = not step_usage.get("estimated")
+            meter.finish_step(
+                int(step_usage.get("prompt_tokens") or 0) if measured else 0,
+                int(step_usage.get("completion_tokens") or 0) if measured else 0,
+                len(worker_messages) + 1,
+            )
 
             if first_token_time[0] > 0 and (len(step_chunks) + len(step_thinking)) > 1:
                 end_t = last_token_time[0] if last_token_time[0] > first_token_time[0] else step_stream_end
@@ -2013,8 +2067,7 @@ class WorkerMixin:
                     _add_message({
                         "role": "user",
                         "content": (
-                            "[ORCHESTRATOR — PLANNER PHASE (READ ONLY)] 'write', 'edit', 'multi_edit', and 'command' are disabled in Planner phase. "
-                            "Finish your read-only plan and call exit_plan_mode(plan=\"...\") to hand off execution to the Coder model."
+                            PLANNER_HANDOFF
                         ),
                         "internal": True,
                     })
@@ -2022,9 +2075,9 @@ class WorkerMixin:
                     _add_message({
                         "role": "user",
                         "content": (
-                            "PLAN MODE ACTIVE: 'write', 'edit', and 'command' are disabled in Plan mode — "
-                            "do NOT call them. Record your checklist with <tool:todo action=\"set\" ... /> "
-                            "(if not already set) and present the plan to the user without modifying files."
+                            "PLAN MODE ACTIVE: writing, editing and commands are not available. "
+                            "Record the checklist with <tool:todo action=\"set\" ... /> if it is not set yet "
+                            "and present the plan to the user."
                         ),
                     })
                 _prepare_next_turn()
@@ -2046,7 +2099,7 @@ class WorkerMixin:
                         "exceed context window",
                     )
                 )
-                if is_overflow_err and last_compact_step[0] != turn and compactions_this_turn[0] < 8:
+                if is_overflow_err and _may_compact():
                     _clear_live_step_state()
                     _call_card("finish_thinking")
                     _call_card("clear_generating_tool")
@@ -2147,7 +2200,7 @@ class WorkerMixin:
                 continue
 
             if not step_text.strip():
-                if step_think_text and step_think_text.strip() and turn <= 4 and not is_worker_aborted():
+                if step_think_text and step_think_text.strip() and consecutive_nudges[0] < 3 and not is_worker_aborted():
                     # Check if the model emitted a tool tag inside reasoning/thinking
                     think_segments = self.agent_runner.parse_chronological_segments(step_think_text) if self.agent_runner else []
                     think_tools = [data for kind, data in think_segments if kind == "tool"]
@@ -2161,6 +2214,7 @@ class WorkerMixin:
                             )
                         )
                     if not step_text.strip():
+                        consecutive_nudges[0] += 1
                         _add_message({
                             "role": "assistant",
                             "content": f"<think>\n{step_think_text.strip()}\n</think>",
@@ -2168,10 +2222,7 @@ class WorkerMixin:
                         _add_message({
                             "role": "user",
                             "content": (
-                                "Zakończyłeś fazę myślenia (thinking), ale nie wygenerowałeś odpowiedzi ani wywołania narzędzia. "
-                                "Przejdź od razu do działania i wyemituj odpowiedni tag narzędzia "
-                                "(np. <tool:subagent name=\"...\" system=\"...\">...</tool:subagent>, <tool:ls ... />, <tool:read ... />) "
-                                "lub udziel pełnej odpowiedzi."
+                                EMPTY_AFTER_THINKING
                             ),
                         })
                         _prepare_next_turn()
@@ -2191,8 +2242,7 @@ class WorkerMixin:
                             _add_message({
                                 "role": "user",
                                 "content": (
-                                    "You are in Orchestrator PLANNER phase. Write the implementation plan and call "
-                                    "exit_plan_mode(plan=\"...\") now to hand off execution to the Coder model."
+                                    PLANNER_HANDOFF
                                 ),
                                 "internal": True,
                             })
@@ -2200,16 +2250,16 @@ class WorkerMixin:
                             _add_message({
                                 "role": "user",
                                 "content": (
-                                    "Narzędzia zostały już wykonane. Napisz teraz pełną, szczegółową odpowiedź dla użytkownika "
-                                    "na podstawie powyższych wyników narzędzi (bez wywoływania kolejnych tagów <tool:...>, chyba że chcesz odczytać istniejący plik z listy ls)."
+                                    EMPTY_AFTER_TOOLS
                                 ),
                             })
                         _prepare_next_turn()
                         continue
                     break
 
-            if any(kw in step_text.lower() for kw in ["exceed context window", "context_length_exceeded", "maximum context length", "too many tokens"]):
+            if any(kw in step_text.lower() for kw in ["exceed context window", "context_length_exceeded", "maximum context length", "too many tokens"]) and _may_compact():
                 compactions_this_turn[0] += 1
+                last_compact_step[0] = turn
                 state = self._summary_state()
                 init_msg = worker_messages[0] if worker_messages else {"role": "user", "content": ""}
                 last_msg = worker_messages[-1] if len(worker_messages) > 1 else {"role": "user", "content": ""}
@@ -2251,10 +2301,11 @@ class WorkerMixin:
 
                 if last_tool_failed[0]:
                     last_tool_failed[0] = False
-                    if turn < 8 and not is_worker_aborted():
+                    if consecutive_nudges[0] < 3 and not is_worker_aborted():
+                        consecutive_nudges[0] += 1
                         _add_message({
                             "role": "user",
-                            "content": "Poprzednie wywołanie narzędzia zakończyło się błędem. Popraw parametry narzędzia i kontynuuj zadanie aż do pełnego ukończenia.",
+                            "content": TOOL_FAILED,
                         })
                         _prepare_next_turn()
                         continue
@@ -2287,6 +2338,7 @@ class WorkerMixin:
                 last_user_prompt = ""
                 _nudge_prefixes = (
                     "<tool_response",
+                    "[system",
                     "twoje poprzednie wywołanie",
                     "w trybie plan musisz",
                     "wywołaj teraz subagenta",
@@ -2294,7 +2346,7 @@ class WorkerMixin:
                     "kontynuuj na podstawie wykonanych",
                 )
                 for m in reversed(worker_messages):
-                    if m.get("role") == "user":
+                    if m.get("role") == "user" and not isinstance(m.get("content"), list):
                         cand_u = str(m.get("content", "")).strip()
                         cand_low = cand_u.lower()
                         if cand_u and not any(cand_low.startswith(p) for p in _nudge_prefixes):
@@ -2348,8 +2400,7 @@ class WorkerMixin:
                         _add_message({
                             "role": "user",
                             "content": (
-                                "You are in the Orchestrator PLANNER phase. Do NOT stop at a plain-text message or plan. "
-                                "Call exit_plan_mode(plan=\"...\") now with the concrete step-by-step plan so the Coder model can implement it."
+                                PLANNER_HANDOFF
                             ),
                             "internal": True,
                             "autonomous_nudge": True,
@@ -2365,45 +2416,29 @@ class WorkerMixin:
                     (
                         ends_abruptly
                         or stopped_after_server_tool
-                        or ((had_unclosed_tool_tag or stopped_empty_after_thinking) and turn <= 4)
-                        or (intent_only and turn <= 12 and consecutive_intent_nudges[0] < 3)
+                        or had_unclosed_tool_tag
+                        or stopped_empty_after_thinking
+                        or intent_only
                         or is_short_action_prompt
                         or needs_plan_recording
                     )
-                    and turn < 15
+                    and consecutive_nudges[0] < 3
                     and not self.abort_requested
                 ):
-                    if intent_only:
-                        consecutive_intent_nudges[0] += 1
+                    consecutive_nudges[0] += 1
                     if had_unclosed_tool_tag or stopped_empty_after_thinking:
                         if step_text.strip() and not clean_step.strip():
                             _add_message({"role": "assistant", "content": step_text.strip()})
-                        nudge_content = (
-                            "Twoje poprzednie wywołanie narzędzia zostało urwane lub nie zostało domknięte tagiem zamykającym. "
-                            "Wyemituj teraz kompletny, domknięty tag narzędzia (np. <tool:subagent name=\"...\" system=\"...\">zadanie</tool:subagent>, "
-                            "<tool:ls ... />, <tool:read ... />) i kontynuuj realizację zadania."
-                        )
+                        nudge_content = TOOL_CALL_CUT_OFF
                     elif needs_plan_recording:
-                        nudge_content = (
-                            "W trybie PLAN musisz zarejestrować plan za pomocą <tool:todo action=\"set\" todos=\"krok 1|krok 2|...\" /> "
-                            "oraz przedstawić zwięzłe podsumowanie. Wywołaj narzędzie <tool:todo> teraz."
-                        )
+                        nudge_content = RECORD_PLAN
                     elif intent_only or is_short_action_prompt:
                         if "subagent" in last_user_prompt:
-                            nudge_content = (
-                                "Wywołaj teraz subagenta za pomocą dokładnego tagu XML:\n"
-                                "<tool:subagent name=\"Code Reviewer\" system=\"Inspect the project files using ls and read, and write a detailed evaluation report.\">Oceń aplikację w obecnym katalogu</tool:subagent>"
-                            )
+                            nudge_content = START_SUBAGENT
                         else:
-                            nudge_content = (
-                                "Nie zatrzymuj się na samej zapowiedzi ani opisie intencji. Przejdź natychmiast do działania "
-                                "i wywołaj odpowiednie narzędzie (<tool:subagent>, <tool:todo>, <tool:read>, <tool:ls>, <tool:write>, <tool:command> itp.)."
-                            )
+                            nudge_content = ONLY_ANNOUNCED
                     else:
-                        nudge_content = (
-                            "Kontynuuj na podstawie wykonanych narzędzi i przedstaw pełną odpowiedź/plan "
-                            "(nie zatrzymuj się na samym wstępie ani nie przerywaj po sprawdzeniu plików)."
-                        )
+                        nudge_content = ANSWER_CUT_OFF
                     _add_message({
                         "role": "user",
                         "content": nudge_content,
@@ -2437,9 +2472,15 @@ class WorkerMixin:
                     except Exception:
                         pass
 
+                feedback = auto_tests.finish()
+                if feedback:
+                    _add_message({"role": "user", "content": feedback, "internal": True})
+                    _prepare_next_turn()
+                    continue
                 break
             else:
-                consecutive_intent_nudges[0] = 0
+                auto_tests.before_tools([data for kind, data in segments if kind == "tool"])
+                consecutive_nudges[0] = 0
                 live_state["live_tool_gen"] = None
                 _call_card("announce_generating_tool")
                 step_native_tcs = list(step_usage.get("native_tool_calls") or [])
@@ -3511,18 +3552,9 @@ class WorkerMixin:
                                     idx += 1
                                     break
                                 if tool_call_counts[call_sig] == 3:
-                                    tool_feedback = (
-                                        f'<tool_response name="{tool_name}">'
-                                        f'STOP: Krok ({tool_name}) z tymi samymi parametrami został już powtórzony wielokrotnie. '
-                                        f'NIE wywołuj więcej żadnych narzędzi (<tool:...>). Przejdź natychmiast do napisania pełnej odpowiedzi tekstowej dla użytkownika na podstawie dotychczas zebranych informacji.'
-                                        f'</tool_response>'
-                                    )
+                                    tool_feedback = f'<tool_response name="{tool_name}">{REPEATED_CALL_STOP}</tool_response>'
                                 else:
-                                    tool_feedback = (
-                                        f'<tool_response name="{tool_name}">'
-                                        f'Ten sam krok ({tool_name}) został już wykonany. Nie powtarzaj go — wybierz inny istniejący plik z listy ls lub przejdź od razu do pełnej odpowiedzi końcowej.'
-                                        f'</tool_response>'
-                                    )
+                                    tool_feedback = f'<tool_response name="{tool_name}">{REPEATED_CALL}</tool_response>'
                                 _add_tool_result_msg(tool_name, tool_feedback)
                                 idx += 1
                                 continue
@@ -3540,7 +3572,7 @@ class WorkerMixin:
                                 # The same test command after an edit is a new check, not
                                 # a repeated step.
                                 if tool_name.lower() in ("write", "edit", "multi_edit") and not last_tool_failed[0]:
-                                    _forget_calls(_REPEATABLE_READS | _REPEATABLE_COMMANDS)
+                                    _forget_calls()
                                 elif tool_name.lower() in _REPEATABLE_COMMANDS:
                                     _forget_calls(_REPEATABLE_READS)
                                 tool_feedback = self.agent_runner.format_tool_result_for_llm(tool_name, res)
@@ -3557,14 +3589,11 @@ class WorkerMixin:
                                 for _m in reversed(worker_messages):
                                     if _m.get("role") == "user":
                                         _cu = str(_m.get("content", "")).strip().lower()
-                                        if _cu and not _cu.startswith("<tool_response"):
+                                        if _cu and not _cu.startswith(("<tool_response", "[system")):
                                             _last_u = _cu
                                             break
                                 if "subagent" in _last_u:
-                                    tool_feedback += (
-                                        "\n\nUżytkownik poprosił o wywołanie subagenta. Wywołaj teraz subagenta dokładnym tagiem XML:\n"
-                                        '<tool:subagent name="Code Reviewer" system="Inspect the project files using ls and read, and write a detailed evaluation report.">Oceń aplikację w obecnym katalogu</tool:subagent>'
-                                    )
+                                    tool_feedback += f"\n\n{START_SUBAGENT}"
                             _add_tool_result_msg(tool_name, tool_feedback)
                             if orch_active and orch_phase == "exec":
                                 if last_tool_failed[0]:
@@ -3612,11 +3641,7 @@ class WorkerMixin:
             try:
                 _prepare_next_turn()
                 synth_chunks: List[str] = []
-                synth_prompt = (
-                    "Na podstawie powyższych wyników wykonanych narzędzi napisz teraz bezpośrednią, wyczerpującą "
-                    "odpowiedź końcową dla użytkownika. NIE używaj żadnych tagów XML ani narzędzi (<tool:...>) — "
-                    "zwróć wyłącznie czysty tekst odpowiedzi (w formacie Markdown)."
-                )
+                synth_prompt = FINAL_ANSWER
                 synth_messages = [{"role": "system", "content": self.system_prompt}] + list(request_messages) + [
                     {"role": "user", "content": synth_prompt}
                 ]
@@ -3706,6 +3731,10 @@ class WorkerMixin:
                     })
             except Exception:
                 pass
+
+        if auto_tests.summary:
+            _call_card("append_text_block", auto_tests.summary)
+            _rec_assistant(auto_tests.summary)
 
         elapsed = time.time() - start_time
         tok_s = (total_completion_tokens / total_gen_time) if total_gen_time > 0 else 0.0

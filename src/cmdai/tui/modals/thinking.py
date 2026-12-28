@@ -23,14 +23,11 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from ...core.capabilities import (
-    BUDGET_MAP,
-    budget_for,
     cycle_order,
-    effort_budget_field,
     get_model_capability,
-    is_local_provider,
     normalize_level,
 )
+from ...core.providers import level_note, wire_note
 
 
 class ThinkingSearchInput(Input):
@@ -102,52 +99,9 @@ class ThinkingModal(ModalScreen[Optional[str]]):
                     yield Static(self._wire_note())
                     yield Static("[#8b949e]Ctrl+T[/] [#6e7681]Next level[/]", id="modal-footer-right")
 
-    def _budget_for(self, level: str) -> int:
-        """The number that will actually be sent for this level.
-
-        Not `BUDGET_MAP[level]`. A local model thinks out of its own window, so
-        its budgets are a share of the context it reported - and printing the
-        fixed ladder next to those is how you get a picker that says 131,072
-        beside a level that goes out as 24,576.
-
-        Same function the request path uses, so the two cannot disagree.
-        """
-        context = self.cap.context_limit if self.cap else 0
-        return budget_for(self.provider_id, level, context)
-
     def _wire_note(self) -> str:
-        """What this model actually receives, in one line.
-
-        A number next to `max` is only worth printing if the number goes
-        somewhere. Anthropic takes a budget, so the ladder is real there. A
-        model that only accepts an effort *name* gets `high` for `high`, `extra`
-        and `max` alike, and saying so is more use than three rows of figures
-        that never leave the process.
-        """
-        if not self.levels:
-            return ""
-        style = self.cap.param_style if self.cap else ""
-
-        # A local model's figures are a share of its own window, and that is a
-        # different question from which field they land in. Saying so is the
-        # difference between "12,288 tokens" and a number you cannot account for.
-        context = self.cap.context_limit if self.cap else 0
-        if is_local_provider(self.provider_id) and context > 0:
-            max_b = self._budget_for("max")
-            return f"[dim]reasoning tokens capped at {max_b:,} (model context: {context:,})[/]"
-
-        if style == "budget_tokens":
-            return "[dim]sends: thinking.budget_tokens - standard Anthropic Claude ladder[/]"
-        if style == "chat_template_kwargs":
-            return "[dim]sends: thinking_budget - standard reasoning ladder[/]"
-        if style == "reasoning_effort":
-            field = effort_budget_field(self.provider_id)
-            if field == "__nested_reasoning__":
-                return "[dim]sends: reasoning.effort + reasoning.max_tokens[/]"
-            if field:
-                return f"[dim]sends: reasoning_effort + {field}[/]"
-            return ('[dim]sends: reasoning_effort (OpenAI format: low / medium / high)[/]')
-        return "[dim]this model reasons on its own; no level is sent[/]"
+        """What this model actually receives, in one line."""
+        return f"[dim]{wire_note(self.provider_id, self.cap)}[/]" if self.levels else ""
 
     def on_mount(self) -> None:
         if self.levels:
@@ -161,13 +115,11 @@ class ThinkingModal(ModalScreen[Optional[str]]):
             return ""
 
     def rebuild(self) -> None:
-        from ...core.capabilities import REASONING_EFFORT_MAP
         term = self._search_term()
         ol = self.query_one("#modal-list", OptionList)
         prev = ol.highlighted
         ol.clear_options()
         self.filtered_items.clear()
-        style = self.cap.param_style if self.cap else ""
 
         for name in self.levels:
             if term and term not in name:
@@ -178,14 +130,9 @@ class ThinkingModal(ModalScreen[Optional[str]]):
                 text.append(name, style="bold #58a6ff")
             else:
                 text.append(name, style="white")
-            budget = self._budget_for(name)
-            if style == "reasoning_effort":
-                effort = REASONING_EFFORT_MAP.get(name, name)
-                text.append(f"   effort: {effort}", style="dim #6e7681")
-                if budget:
-                    text.append(f" ({budget:,} tokens)", style="dim #484f58")
-            elif budget:
-                text.append(f"   {budget:,} tokens", style="dim #6e7681")
+            note = level_note(self.provider_id, name, self.cap)
+            if note:
+                text.append(f"   {note}", style="dim #6e7681")
             if name == self.current_level:
                 text.append("   current", style="dim #58a6ff")
             ol.add_option(Option(text, id=f"lvl_{name}"))

@@ -4,7 +4,9 @@ import os
 import re
 import subprocess
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..core.history_trim import is_cleared_text
 from ..core.path_utils import normalize_separators
@@ -17,7 +19,9 @@ from ..mcp.client import (
     block_texts,
     image_blocks,
 )
+from .file_check import describe as describe_file_check
 from .render import render_command_output, render_edit_diff_opencode, render_tool_header
+from .tool_specs import unwrap_text
 from .tools import (
     AgentContext,
     tool_command,
@@ -355,6 +359,10 @@ class AgentRunner:
     ):
         self.ctx = ctx
         self.workdir = getattr(ctx, "workdir", ".")
+        ctx.may_run_silently = self._may_run_silently
+        self._early: Dict[str, Future] = {}
+        self._early_pool: Optional[ThreadPoolExecutor] = None
+        self._early_thread = threading.local()
         self.on_tool_start = on_tool_start
         self.on_tool_finish = on_tool_finish
         self.on_todo_updated = on_todo_updated
@@ -862,6 +870,10 @@ class AgentRunner:
                         i += 1
             return attrs
 
+        def _body_text(t_name: str, raw: Optional[str]) -> str:
+            # Spaces at the edges are indentation when the text goes into a file.
+            return unwrap_text(raw or "") if t_name in ("write", "edit") else (raw or "").strip()
+
         def _normalize_attrs(t_name: str, a_dict: Dict[str, str], b_text: str = "") -> None:
             for p_alias in ("targetfile", "target_file", "filepath", "file_path", "filename", "file_name", "absolutepath", "absolute_path", "dest", "destination", "file", "target"):
                 if p_alias in a_dict and "path" not in a_dict:
@@ -908,7 +920,7 @@ class AgentRunner:
             if t_name == "write":
                 c_m = re.search(r'<(?:content|code|codecontent)>([\s\S]*?)</(?:content|code|codecontent)>', b_text, re.IGNORECASE)
                 if c_m and "content" not in a_dict:
-                    a_dict["content"] = c_m.group(1).strip()
+                    a_dict["content"] = unwrap_text(c_m.group(1))
                 elif "content" not in a_dict and b_text:
                     a_dict["content"] = b_text
                 if "content" in a_dict:
@@ -922,6 +934,9 @@ class AgentRunner:
                     a_dict["new"] = _strip_code_fence(new_m.group(1), a_dict.get("path", ""))
                 elif not old_m and "new" not in a_dict and b_text:
                     a_dict["new"] = _strip_code_fence(b_text, a_dict.get("path", ""))
+            elif t_name in ("multi_edit", "multiedit"):
+                if b_text and "edits" not in a_dict:
+                    a_dict["edits"] = _strip_code_fence(b_text, "")
             elif t_name in ("command", "shell", "bash", "terminal", "sh", "cmd", "run_command", "exec", "powershell", "pwsh", "execute_command", "run_shell_command", "shell_command"):
                 if b_text and "cmd" not in a_dict:
                     a_dict["cmd"] = _strip_code_fence(b_text, "")
@@ -1002,7 +1017,7 @@ class AgentRunner:
                 continue
             tool_name = _NORM_NAMES.get(match.group(1).lower(), match.group(1).lower())
             attrs_str = match.group(2) or ""
-            body = (match.group(3) or "").strip()
+            body = _body_text(tool_name, match.group(3))
             attrs = _parse_attrs(attrs_str)
             _normalize_attrs(tool_name, attrs, body)
             raw_matches.append((match.start(), match.end(), tool_name, attrs))
@@ -1036,7 +1051,7 @@ class AgentRunner:
                 attrs.update(_parse_attrs(rest_tag))
             for pm in dsml_param_pattern.finditer(inner_body):
                 pk = pm.group(1).strip().lower()
-                pv = pm.group(2).strip()
+                pv = unwrap_text(pm.group(2)) if pk in ("old", "new", "content") else pm.group(2).strip()
                 if pk.startswith("tool:"):
                     continue
                 attrs[pk] = pv
@@ -1052,7 +1067,7 @@ class AgentRunner:
                 continue
             tool_name = _NORM_NAMES.get(match.group(1).lower(), match.group(1).lower())
             attrs_str = (match.group(2) or "").rstrip("/").strip()
-            body = match.group(3).strip()
+            body = _body_text(tool_name, match.group(3))
             attrs = _parse_attrs(attrs_str)
             _normalize_attrs(tool_name, attrs, body)
             if tool_name.startswith(TOOL_NAME_PREFIX) and body:
@@ -1096,7 +1111,7 @@ class AgentRunner:
         for match in tool_call_block.finditer(text):
             tool_name = _NORM_NAMES.get(match.group(1).lower(), match.group(1).lower())
             attrs_str = match.group(2) or ""
-            body = (match.group(3) or "").strip()
+            body = _body_text(tool_name, match.group(3))
             attrs = _parse_attrs(attrs_str)
             _normalize_attrs(tool_name, attrs, body)
             raw_matches.append((match.start(), match.end(), tool_name, attrs))
@@ -1205,7 +1220,10 @@ class AgentRunner:
                 attrs.get("content") or attrs.get("code") or attrs.get("codecontent")
                 or attrs.get("goal") or attrs.get("task") or ""
             ).strip()
-            cur_sig = (tool_name, cur_path, cur_content[:100])
+            if tool_name != "write":
+                # Two edits of one file, or two searches, differ only in their other arguments.
+                cur_content = json.dumps(attrs, sort_keys=True, default=str)
+            cur_sig = (tool_name, cur_path, cur_content[:100] if tool_name == "write" else cur_content)
             if tool_name != "subagent" and last_tool_sig and cur_sig == last_tool_sig:
                 pos = end
                 continue
@@ -1354,6 +1372,79 @@ class AgentRunner:
             return _resolve_decision("ask")
 
         return "allow"
+
+    def early_tools(self, allowed: Optional[Callable[[str, Dict[str, Any]], bool]] = None) -> Callable[[str, Dict[str, Any]], None]:
+        """A callback that starts look-only tools while the model is still writing.
+
+        Call it once per request: results of an earlier step are dropped, since
+        files may have changed. `allowed` lets the caller refuse a call.
+        """
+        self._early.clear()
+
+        def start(name: str, args: Dict[str, Any]) -> None:
+            key = self._early_key(name, args)
+            if key in self._early or (allowed is not None and not allowed(name, args)):
+                return
+            if self.check_tool_permission(name, args, getattr(self.ctx, "mode", "auto")) != "allow":
+                return
+            if self._early_pool is None:
+                self._early_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cmdai-early-tool")
+            self._early[key] = self._early_pool.submit(run, name, args)
+
+        def run(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+            self._early_thread.active = True
+            return self.execute_tool(name, args, ask=False, notify=False)
+
+        return start
+
+    @staticmethod
+    def _early_key(name: str, args: Dict[str, Any]) -> str:
+        return f"{name}:{json.dumps({k: str(v) for k, v in args.items()}, sort_keys=True)}"
+
+    def _early_or(self, name: str, args: Dict[str, Any], ctx: Any, run: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+        """The result of a tool that was started early, else run it now."""
+        if self._early and ctx is self.ctx and not getattr(self._early_thread, "active", False):
+            future = self._early.pop(self._early_key(name, args), None)
+            if future is not None:
+                try:
+                    res = future.result()
+                    if res.get("success"):
+                        return res
+                except Exception:
+                    pass
+        return run()
+
+    def _may_run_silently(self, cmd: str) -> bool:
+        """Whether the user's rules allow `cmd` without a question."""
+        mode = getattr(self.ctx, "mode", "auto")
+        return (self.check_tool_permission("command", {"cmd": cmd}, mode) == "allow"
+                and self.may_run_command(cmd, ask=False))
+
+    def may_run_command(self, cmd: str, ask: bool = True) -> bool:
+        """Whether the app itself may run `cmd` under the rules that bind the command tool."""
+        args = {"cmd": cmd}
+        try:
+            from ..core.settings import get_settings
+            if "command" in {str(t).strip().lower() for t in (get_settings().config.get("disabled_tools") or [])}:
+                return False
+        except Exception:
+            pass
+        decision = self.check_tool_permission("command", args, getattr(self.ctx, "mode", "auto"))
+        if decision == "deny":
+            return False
+        from ..core.custom_extensions import run_pre_tool_hooks
+        if run_pre_tool_hooks(getattr(self.ctx, "workdir", self.workdir), "command", args).get("blocked"):
+            return False
+        if decision == "ask" and ask and self.ask_handler:
+            question = f"Allow the app to run the project's tests ({cmd})?"
+            details = {"action": "command", "target": cmd, "path": cmd, "cmd": cmd, "old": "", "new": "",
+                       "content": "", "diff_info": f"command: {cmd}", "file_count": 1}
+            try:
+                answer = self.ask_handler(question, ["Yes, proceed", "No, skip"], details)
+            except TypeError:
+                answer = self.ask_handler(question, ["Yes, proceed", "No, skip"])
+            return answer in ("Yes, proceed", "allow", "yes")
+        return True
 
     def execute_tool(self, tool_name: str, args: Dict[str, str], ctx: Any = None,
                    ask: bool = True, notify: bool = True) -> Dict[str, Any]:
@@ -1550,7 +1641,7 @@ class AgentRunner:
                     return err_res
                 if notify and self.on_tool_start:
                     self.on_tool_start("read", path)
-                res = tool_read(ctx, path, lines)
+                res = self._early_or(name, args, ctx, lambda: tool_read(ctx, path, lines))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("read", path, res)
                 return res
@@ -1741,7 +1832,7 @@ class AgentRunner:
                 path = args.get("path") or args.get("dir") or "."
                 if notify and self.on_tool_start:
                     self.on_tool_start("ls", path)
-                res = tool_ls(ctx, path)
+                res = self._early_or(name, args, ctx, lambda: tool_ls(ctx, path))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("ls", path, res)
                 return res
@@ -1751,7 +1842,7 @@ class AgentRunner:
                 dir_path = args.get("dir", ".")
                 if notify and self.on_tool_start:
                     self.on_tool_start("glob", pattern)
-                res = tool_glob(ctx, pattern, dir_path)
+                res = self._early_or(name, args, ctx, lambda: tool_glob(ctx, pattern, dir_path))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("glob", pattern, res)
                 return res
@@ -1774,7 +1865,7 @@ class AgentRunner:
                     return err_res
                 if notify and self.on_tool_start:
                     self.on_tool_start("search", query)
-                res = tool_search(ctx, query, path, literal=literal)
+                res = self._early_or(name, args, ctx, lambda: tool_search(ctx, query, path, literal=literal))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("search", query, res)
                 return res
@@ -1804,6 +1895,7 @@ class AgentRunner:
                         cmd,
                         background=is_bg,
                         detach_check=lambda: self.detach_requested,
+                        is_aborted=getattr(ctx, "is_aborted", None),
                     )
                 finally:
                     self.detach_requested = False
@@ -1945,31 +2037,23 @@ class AgentRunner:
 
             elif name == "ask":
                 question = args.get("question") or args.get("prompt") or args.get("note") or "Agent confirmation requested"
-                options_str = args.get("options", "")
-                if options_str:
-                    if "|" in options_str:
-                        options = [o.strip() for o in options_str.split("|") if o.strip()]
-                    elif "," in options_str:
-                        options = [o.strip() for o in options_str.split(",") if o.strip()]
-                    else:
-                        options = [options_str.strip()]
-                else:
-                    options = ["Yes", "No", "Always", "Cancel"]
+                raw_options = args.get("options") or ""
+                if isinstance(raw_options, str):
+                    raw_options = re.split(r"[|\n]", raw_options)
+                options = [str(o).strip() for o in raw_options if str(o).strip()]
 
                 if notify and self.on_tool_start:
                     self.on_tool_start("ask", question)
 
-                answer = ""
-                if str(mode or "auto").lower().strip() == "auto":
-                    # Auto mode never waits for the user.
-                    answer = ("AUTO MODE: the user is not asked. Choose the most sensible "
-                              "option yourself, state the assumption briefly and continue.")
-                elif self.ask_handler:
-                    answer = self.ask_handler(question, options)
+                if self.ask_handler:
+                    answer = str(self.ask_handler(question, options) or "").strip()
+                    res = {
+                        "success": True, "question": question,
+                        "answer": answer or "The user closed the question without answering.",
+                    }
                 else:
-                    answer = "Interactive confirmation modal unavailable"
-
-                res = {"success": True, "question": question, "answer": answer}
+                    res = {"success": False, "question": question,
+                           "error": "Nobody can answer questions here. Decide yourself."}
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("ask", question, res)
                 return res
@@ -1986,7 +2070,7 @@ class AgentRunner:
                 query = args.get("query", "")
                 if notify and self.on_tool_start:
                     self.on_tool_start("code_search", query)
-                res = tool_code_search(ctx, query)
+                res = self._early_or(name, args, ctx, lambda: tool_code_search(ctx, query))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("code_search", query, res)
                 return res
@@ -1994,7 +2078,7 @@ class AgentRunner:
             elif name == "git_status":
                 if notify and self.on_tool_start:
                     self.on_tool_start("git_status", "")
-                res = tool_git_status(ctx)
+                res = self._early_or(name, args, ctx, lambda: tool_git_status(ctx))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("git_status", "", res)
                 return res
@@ -2005,7 +2089,7 @@ class AgentRunner:
                 target_label = f"{'--staged ' if staged else ''}{path}".strip() or ("staged" if staged else "working tree")
                 if notify and self.on_tool_start:
                     self.on_tool_start("git_diff", target_label)
-                res = tool_git_diff(ctx, path=path, staged=staged)
+                res = self._early_or(name, args, ctx, lambda: tool_git_diff(ctx, path=path, staged=staged))
                 if notify and self.on_tool_finish:
                     self.on_tool_finish("git_diff", target_label, res)
                 return res
@@ -2323,6 +2407,10 @@ class AgentRunner:
             sub_ctx = AgentContext(workdir=sub_w)
             sub_ctx.mode = mode
             sub_ctx.is_subagent = True
+            lead_aborted = getattr(self.ctx, "is_aborted", None)
+            sub_ctx.is_aborted = lambda: bool(
+                getattr(task, "abort_requested", False) or (lead_aborted is not None and lead_aborted())
+            )
 
             def _exec(name: str, args: Dict[str, str]) -> Dict[str, Any]:
                 n = (name or "").lower().strip()
@@ -2669,9 +2757,6 @@ class AgentRunner:
                 return f'<tool_response name="{name}">ERROR: missing {missing}</tool_response>'
             if name == "edit" and "target content not found" in str(err).lower():
                 return f'<tool_response name="{name}">ERROR: <old> snippet not found. Call <tool:read path="{res.get("path", "")}" /> to check exact lines, then retry <tool:edit>.</tool_response>'
-            if res.get("verification") == "FAILED":
-                v_err = res.get("verification_error", "") or res.get("error", "")
-                return f'<tool_response name="{name}">ERROR: syntax error: {v_err}. Fix this syntax error in your next tool call.</tool_response>'
             return f'<tool_response name="{name}">ERROR: {err}</tool_response>'
 
         lines = [f'<tool_response name="{name}">']
@@ -2691,12 +2776,9 @@ class AgentRunner:
             lines.append(f"Successfully modified: {res.get('path')}")
             if "lines" in res:
                 lines.append(f"Total lines written: {res['lines']}")
-            if res.get("verification") == "OK":
-                lines.append("Self-check syntax verification: PASSED (0 errors).")
-            if res.get("diagnostics"):
-                lines.append(f"\n{res['diagnostics']}\nACTION REQUIRED: Review and fix the diagnostic issues above using <tool:edit> before concluding.")
-            if res.get("test_status"):
-                lines.append(f"\n{res['test_status']}")
+            checked = describe_file_check(res.get("file_check"))
+            if checked:
+                lines.append(checked)
         elif name in _COMMAND_NAMES:
             if res.get("background"):
                 lines.append(
@@ -2861,8 +2943,8 @@ class AgentRunner:
                     if not any(str(a.get("summary", "") or "").strip() for a in agents):
                         lines.append("None of them wrote a report. Their work is not in your context: "
                                      "do not assume what they found, check the files yourself.")
-                    lines.append("Present the subagent findings clearly to the user in your own words now. "
-                                 "Do NOT spawn the same subagent again and do NOT call any more tools unless a file edit is needed.")
+                    lines.append("The user does not see these reports: pass on what matters in your own words. "
+                                 "The subagents have finished; do not start them again for the same task.")
         elif name == "mcp":
             if res.get("error"):
                 lines.append(f"Error: {res.get('error')}")
@@ -2904,13 +2986,9 @@ class AgentRunner:
         return f"{lines[0]}\n{body}\n</tool_response>\n{TOOL_RESULT_HINT}"
 
 
-# The checklist rule is the same in both writing modes, so it is written once.
-# It is what turns a plan into work: without it a plan made in PLAN mode sits in
-# the context and the agent starts the next task from scratch.
 _CHECKLIST_RULE = (
-    "- If a checklist exists (from PLAN mode), it is your work order: execute it step "
-    "by step, mark each finished step with <tool:todo action=\"done\" index=\"N\" /> (the first step is 0), "
-    "and do not end the turn while steps remain.\n"
+    "\n- Work through the checklist step by step and mark each finished step with "
+    "<tool:todo action=\"done\" index=\"N\" />; the first step is 0."
 )
 
 # The tool list used to be the same in every mode, which told a model in PLAN
@@ -2929,17 +3007,6 @@ _SIDE_TOOLS_BLOCK = (
     "7. Web Search: <tool:web query=\"docs or query or https://url\" />\n"
 )
 
-_SIDE_DIRECTIVES_BLOCK = (
-    "\nSIDE CHAT DIRECTIVES:\n"
-    "- You are the read-only Side Chat assistant running alongside the main chat.\n"
-    "- MAIN CHAT AWARENESS: Whenever a \"MAIN CHAT CONTEXT\" block appears below, you DO have read-only access to the main chat's recent messages, modified files, and any live in-progress assistant response. Use it directly when the user asks about \"the main chat\", \"on the left\", or \"what the agent is doing\" — never claim you cannot see the main chat.\n"
-    "- Answer questions directly, explain code, analyze bugs, and draft plans when asked.\n"
-    "- INTERLEAVED EXPLANATIONS & ACTIONS: say briefly in one sentence what you are checking before each tool call so the user can follow your steps.\n"
-    "- Use read-only tools (<tool:read>, <tool:ls>, <tool:glob>, <tool:search>, <tool:code_search>, <tool:git_status>, <tool:git_diff>, <tool:web>) whenever you need real project facts.\n"
-    "- NEVER edit, write, or delete files, and NEVER run shell commands.\n"
-    "- Keep responses clear, concise, and helpful.\n"
-)
-
 _PLAN_TOOLS_BLOCK = (
     "AVAILABLE TOOLS IN THIS MODE (use these):\n"
     "1. Read File: <tool:read path=\"relative/path.ext\" lines=\"1-100\" />\n"
@@ -2953,34 +3020,13 @@ _PLAN_TOOLS_BLOCK = (
     "that is how you record the plan. 'set' replaces the checklist, 'add' appends one "
     "step, 'done' marks a finished step.\n"
     "\n"
-    "NOT AVAILABLE IN PLAN MODE: Write File, Edit File and Run Command. Calling them does "
-    "not work - the app answers with an error and the step is wasted. Never call "
-    "<tool:write>, <tool:edit> or <tool:command> in this mode.\n"
+    "Writing, editing and running commands are not available in this mode.\n"
 )
 
-# Every response re-sends the whole conversation, so two reads in one response
-# cost half as much as two reads in two responses.
-_BATCHING_RULES = (
-    "- BATCH INDEPENDENT CALLS: when you need several files, listings or searches, request all of them in ONE response. Wait for a result only when the next call depends on it.\n"
-    "- READ ONLY WHAT YOU NEED: find the place with search first, then read that range with `lines`. Do not re-read content you already have.\n"
-    "- COMMENT AS YOU GO: before each new group of tool calls write one short sentence to the user, in their language, saying what you just found or what you will do next, then make the calls in the same response. Comment on the group, not on every single call.\n"
-)
-
-_PLAN_DIRECTIVES_BLOCK = (
-    "\nEXECUTION DIRECTIVES:\n"
-    "- CRITICAL (ANTI-STALLING): You are an autonomous agent, NOT a chatbot. Never output only a statement of intent without immediately invoking the required tool in the same response.\n"
-    + _BATCHING_RULES +
-    "- Summarize what you found and present the plan. Never output literal bracket placeholders.\n"
-    "- ONE CHECKLIST CALL: record the plan with a single <tool:todo action=\"set\" ... /> "
-    "call, after the investigation and before your summary.\n"
-    "- STOP AFTER THE PLAN: no tool call after the checklist, and no second checklist.\n"
-)
-
-
-def _full_tools_block(vision: bool, allow_ask: bool = False) -> str:
+def _full_tools_block(vision: bool) -> str:
     """The complete text-tag tool list, for the modes where nothing is blocked."""
     return (
-        "AVAILABLE TOOLS:\n"
+        "AVAILABLE TOOLS (write the tag in the same response in which you decide to use it):\n"
         "- Write File: <tool:write path=\"relative/path.ext\">file content here</tool:write>\n"
         "- Read File: <tool:read path=\"relative/path.ext\" lines=\"1-100\" />\n"
         "- Edit File: <tool:edit path=\"file.ext\" old=\"exact old snippet\">new replacement snippet</tool:edit> (or <tool:multi_edit path=\"file.ext\">[{\"old\":\"...\",\"new\":\"...\"}]</tool:multi_edit> for multiple edits)\n"
@@ -2993,13 +3039,11 @@ def _full_tools_block(vision: bool, allow_ask: bool = False) -> str:
         "- Syntax Bug Check: <tool:bugs />\n"
         "- Plan/Todo Tracker: <tool:todo action=\"add\" note=\"step description\" /> - "
         "'set' replaces the checklist, 'add' appends one step, 'done' marks a finished step.\n"
-        f"{_MCP_TOOL_LINE}"
         "- Spawn Subagent: <tool:subagent name=\"Role\" system=\"instructions for the subagent\">the task it must do</tool:subagent> (background=\"true\" runs it in background)\n"
         "- Persistent Memory: <tool:memory action=\"add|list|remove|clear\" scope=\"project|global\" content=\"concise fact\" /> (saves cross-session facts/preferences)\n"
         "- Git Status / Diff (read-only): <tool:git_status /> and <tool:git_diff path=\"optional_file\" staged=\"false\" />\n"
         "- Screenshot (1 image): <tool:screenshot target=\"https://...\" /> (URL, local HTML, or OS window like 'VS Code'/'screen')\n"
         "- Shots (subagent that captures several views): <tool:shots url=\"https://...\" task=\"which pages/views/states to visit and capture\" />\n"
-        + (_ASK_TOOL_LINE if allow_ask else "")
         + (
             "- Vision: <tool:vision image_path=\"path.png\" question=\"what to check\" /> (attaches the image to your next request)\n"
             if vision else ""
@@ -3007,31 +3051,24 @@ def _full_tools_block(vision: bool, allow_ask: bool = False) -> str:
     )
 
 
-_MCP_TOOL_LINE = (
-    "- MCP Servers: <tool:mcp /> lists the configured servers. "
-    "<tool:mcp open server=\"NAME\" /> returns that server's tools, their arguments "
-    "and exact call names. Call those as "
-    "<tool:mcp__NAME__TOOL>{\"arg\": \"value\"}</tool:mcp__NAME__TOOL> with a JSON "
-    "object between the tags. Open a server first; never guess a name.\n"
-)
-_ASK_TOOL_LINE = (
-    "- Ask User: <tool:ask question=\"Question to user\" options=\"Option 1|Option 2\" /> "
-    "(only for a decision you cannot make yourself)\n"
-)
+_ASK_TOOL_LINE = "- Ask User: <tool:ask question=\"Question to user\" options=\"Option 1|Option 2\" />\n"
 
 
-def _native_tools_block(allow_ask: bool = False) -> str:
-    """Tool section for providers that already receive the JSON schemas.
-
-    Repeating the schemas here as text doubled their cost in every request.
-    Only the tools that have no schema are described.
-    """
+def _mcp_line(servers: Sequence[str]) -> str:
     return (
-        "TOOLS: call the provided functions directly. These extra tools have no function "
-        "schema; write the tag as plain text in your reply:\n"
-        f"{_MCP_TOOL_LINE}"
-        + (_ASK_TOOL_LINE if allow_ask else "")
+        f"\n- MCP servers ({', '.join(servers)}): `<tool:mcp open server=\"NAME\" />`, written as plain text, "
+        "returns the tools of a server and how to call them."
     )
+
+
+def mcp_server_names(client: Any) -> List[str]:
+    """Servers the model may open. One that is switched off is not worth mentioning."""
+    servers = getattr(client, "servers", None)
+    return sorted(n for n, s in list(servers.items()) if getattr(s, "enabled", True)) if isinstance(servers, dict) else []
+
+
+def has_open_steps(ctx: Any) -> bool:
+    return any(not (isinstance(s, dict) and s.get("done")) for s in getattr(ctx, "todo_list", None) or [])
 
 
 _TAG_WITH_ATTRS_RE = re.compile(r"<tool:(\w+)((?:\s+[\w:-]+=\"[^\"]*\")*)\s*/?>")
@@ -3074,15 +3111,13 @@ def _drop_disabled_tools(block: str) -> str:
     return "".join(kept)
 
 
-_FULL_DIRECTIVES_BLOCK = (
-    "\nEXECUTION DIRECTIVES:\n"
-    "- CRITICAL (ANTI-STALLING): You are an autonomous execution engine, NOT a conversational chatbot. Never announce what you plan to do without making the corresponding tool call in the same response.\n"
-    + _BATCHING_RULES +
-    "- Finish with a short summary of the outcome. Never output literal bracket placeholders.\n"
-    "- SUBAGENTS: when the user asks for a subagent (e.g. 'wywołaj subagenta') or a review/analysis is worth delegating, call `subagent` right away. `name` is the short role shown in the UI, `system` its instructions (what it must and must not do), and the task is the only text the user sees. Several at once: make several calls. A subagent has its own context, cannot ask the user anything and cannot spawn subagents. Its final report comes back to you: present the findings in your own words.\n"
-    "- BACKGROUND: use background=\"true\" for a command or subagent only when the user explicitly asks for it.\n"
-    "- SCREENSHOTS: `screenshot` for 1 capture, `shots` for several views (both open URLs and local HTML; never use `browser` for screenshots).\n"
-    "- Be fast, direct, and proactive, and verify your work with <tool:bugs /> or a command before you finish.\n"
+# Only what the model cannot know by itself. How to work is its own decision:
+# orders to comment, check and re-check made it write a third more than needed.
+_WORKING_BLOCK = (
+    "\n\n### WORKING HERE\n"
+    "- Independent tool calls go in one response; they run at the same time.\n"
+    "- Match the structure, naming and style of the surrounding code. Add no comments to code unless the user asks for them.\n"
+    "- Changes you did not make may be the user's work: look before you delete or overwrite them."
 )
 
 
@@ -3183,12 +3218,8 @@ def refresh_session_repo_map(session_key: str) -> None:
         _REPO_MAPS.pop(key, None)
 
 
-_WINDOWS_SHELL_RULE = (
-    "\n- SHELL: the command tool runs each command in Windows cmd.exe, not bash or PowerShell. "
-    "Chain with `&&` or `&` (`;` does not separate commands), there are no heredocs (`<<EOF`), "
-    "and environment variables are `%NAME%`. To run a multi-line script, write it to a file "
-    "with the write tool and execute that file."
-)
+_ASK_RULE = " Use `ask` when a decision belongs to the user."
+_PLAN_ASK_RULE = "- Use `ask` when the plan depends on a decision that belongs to the user.\n"
 
 
 def get_agent_system_prompt(
@@ -3198,100 +3229,72 @@ def get_agent_system_prompt(
     active_paths: Optional[List[str]] = None,
     native_tools: bool = False,
     session_key: str = "",
+    can_ask: bool = True,
+    mcp_servers: Sequence[str] = (),
+    checklist: bool = False,
 ) -> str:
     """Build the agent instructions.
 
     native_tools: the request also carries JSON schemas, so the text-tag tool
         list is left out.
-    session_key: keep one repository map for this session. The map is part of
-        the cached prompt prefix; rebuilding it after every edit cost time and
-        invalidated the provider's cache for the whole conversation.
+    session_key: keep one repository map and one environment text for this
+        session. They are part of the cached prompt prefix; rebuilding them
+        after every edit cost time and invalidated the provider's cache.
+    can_ask: somebody is there to answer the `ask` tool.
+    mcp_servers: names of the servers the model can open.
+    checklist: a plan with unfinished steps exists.
     """
-    import os
+    from ..core.environment import environment_block
+
     abs_work = os.path.abspath(workdir)
     mode_clean = (mode or "auto").strip().lower()
+    working = ""
 
     if mode_clean == "side":
         mode_section = (
-            "CURRENT MODE: READ-ONLY SIDE CHAT\n"
-            "- You are a fast, read-only Side Chat assistant sharing workspace awareness with the main chat.\n"
-            "- Inspect the workspace with read-only tools when needed, answer questions directly, or draft plans without modifying any files."
+            "### MODE: SIDE CHAT\n"
+            "- You talk with the user next to the main chat, where another agent does the work. "
+            "You can read the project, but not change files or run commands.\n"
+            "- \"MAIN CHAT CONTEXT\" below, when present, shows what that agent is doing now. "
+            "\"The agent\" and \"on the left\" mean that chat."
         )
         tools_block = _SIDE_TOOLS_BLOCK
-        directives_block = _SIDE_DIRECTIVES_BLOCK
     elif mode_clean == "plan":
         mode_section = (
-            "CURRENT EXECUTION MODE: PLAN\n"
-            "- You are the agent in PLAN mode. This turn produces a plan, not code.\n"
-            "- Work in this order and do not skip a stage: 1) investigate the workspace with "
-            "the read-only tools, 2) decide the plan, 3) record the plan, 4) report the plan.\n"
-            "- Record the plan as your checklist, in exactly one call: "
-            "<tool:todo action=\"set\" todos=\"step one|step two|step three\" />. "
-            "4-8 steps, and every step names the file it touches.\n"
-            "- Then report the plan: Goal / Files to create / Files to change / Steps / How "
-            "to verify, at most 15 lines.\n"
-            "- Do NOT paste code, do NOT describe the finished app in prose, and do NOT write "
-            "out a file-by-file blueprint of the app you would build. A plan is a list of "
-            "steps, nothing else.\n"
-            "- Do NOT create dummy, placeholder, or arbitrary files (such as index.html, "
-            "index.py, index.js) - you cannot create files in this mode.\n"
-            "- Stop after the plan. No other tool call in this turn.\n"
-            "- That checklist is your work order: later, in code mode, you execute it step "
-            "by step. So every step must be executable as written - \"create "
-            "notes/app.py with the note list\", not \"implement the feature\"."
+            "### MODE: PLAN\n"
+            "- You can read the project, but not change files or run commands. The result of this turn is a plan.\n"
+            + (_PLAN_ASK_RULE if can_ask else "") +
+            "- Record it with one call: <tool:todo action=\"set\" todos=\"step one|step two\" />. "
+            "The steps are carried out later in another mode, so each names the file and the change.\n"
+            "- Then tell the user the goal, the files, the steps and how to check the result."
         )
         tools_block = _PLAN_TOOLS_BLOCK
-        directives_block = _PLAN_DIRECTIVES_BLOCK
-    elif mode_clean == "code":
-        mode_section = (
-            "CURRENT EXECUTION MODE: CODE\n"
-            "- In CODE mode, you are an expert implementation engineer. Your goal is to write clean, complete production code, perform edits, run tests, and fix bugs based on the user's instructions and previous plans.\n"
-            "- DO NOT create arbitrary, unrequested dummy or placeholder files (such as index.html, index.py, index.js) unless the user explicitly requested that specific file or technology stack.\n"
-            "- Focus directly on implementing the exact project files required for the task.\n"
-            + _CHECKLIST_RULE
-        )
-        tools_block = _full_tools_block(vision, allow_ask=True)
-        directives_block = _FULL_DIRECTIVES_BLOCK
     else:
         mode_section = (
-            "CURRENT EXECUTION MODE: AUTO\n"
-            "- In AUTO mode, you autonomously inspect, plan, write code, run tests, and verify results end-to-end.\n"
-            "- NEVER ask the user for confirmation or a choice and do not call the ask tool. Pick the most sensible option, state the assumption briefly, and continue.\n"
-            "- DO NOT invent arbitrary dummy files (e.g. index.html) unless required by the task or user.\n"
-            + _CHECKLIST_RULE
-        )
+            "### MODE: CODE\n- The user may be asked to approve a command."
+            if mode_clean == "code" else
+            "### MODE: AUTO\n- Your tools run without approval."
+        ) + (_ASK_RULE if can_ask else "") + (_CHECKLIST_RULE if checklist else "")
         tools_block = _full_tools_block(vision)
-        directives_block = _FULL_DIRECTIVES_BLOCK
+        working = _WORKING_BLOCK
 
     if native_tools:
-        if mode_clean == "side":
-            tools_block = "TOOLS: call the provided read-only functions directly.\n"
-        elif mode_clean == "plan":
-            tools_block = (
-                "TOOLS: call the provided read-only functions directly. Writing, editing and "
-                "running commands are not available in this mode; never call them.\n"
-            )
-        else:
-            tools_block = _native_tools_block(allow_ask=mode_clean == "code")
+        tools_block = ""
         mode_section = _native_wording(mode_section)
-        directives_block = _native_wording(directives_block)
-    tools_block = _drop_disabled_tools(tools_block)
-    if os.name == "nt" and mode_clean not in ("side", "plan"):
-        mode_section += _WINDOWS_SHELL_RULE
+    else:
+        if can_ask and mode_clean != "side":
+            tools_block += _ASK_TOOL_LINE
+        tools_block = _drop_disabled_tools(tools_block)
+        if mode_clean != "side" and _browser_on():
+            tools_block += (
+                "- Browser: <tool:browser url=\"https://... or src/index.html\" task=\"everything to open, click and check\" /> "
+                "(a subagent does the task and returns one report; a local file needs no server)\n"
+            )
+        tools_block = f"\n\n{tools_block.strip()}"
+    if mcp_servers and mode_clean != "side":
+        mode_section += _mcp_line(mcp_servers)
 
     project_rules = load_project_instructions(workdir, active_paths=active_paths)
-    if mode_clean == "plan" and not native_tools:
-        # The plan tool list is read-only; the browser is read-only too and is
-        # the only way to inspect a running web app without editing anything.
-        try:
-            from ..core.settings import get_settings
-            if mode_clean != "side" and bool((get_settings().config.get("browser") or {}).get("enabled", False)):
-                tools_block += (
-                    "\n- Browser (read-only): <tool:browser url=\"https://... or src/index.html\" "
-                    "task=\"what to open and inspect\" />\n"
-                )
-        except Exception:
-            pass
     repo_map_section = ""
     try:
         rmap = _session_repo_map(abs_work, session_key)
@@ -3299,35 +3302,23 @@ def get_agent_system_prompt(
             repo_map_section = f"\n\n### REPOSITORY AST MAP (STATIC OVERVIEW)\n```text\n{rmap}\n```"
     except Exception:
         repo_map_section = ""
-    browser_section = ""
-    try:
-        from ..core.settings import get_settings
-        if mode_clean != "side" and bool((get_settings().config.get("browser") or {}).get("enabled", False)):
-            browser_section = (
-                "\n\n### AUTONOMOUS BROWSER SUBAGENT (ENABLED — SEPARATE CONTEXT)\n"
-                "- Whenever the user asks you to open, preview, test, click through, or visually inspect a web page/app (for screenshots use `screenshot` or `shots`, NOT `browser`), make ONE SINGLE call:\n"
-                "  `<tool:browser url=\"src/index.html\" task=\"Detailed goal of everything to click, test, and inspect\" />`\n"
-                "- **Static frontend apps (index.html / src/index.html with NO backend/server):** NEVER say you cannot run the app because there is no server code! "
-                "Just pass the local file path directly (e.g. `url=\"src/index.html\"` or `url=\"index.html\"`) — `browser` automatically starts a built-in local HTTP server on a random free port (or on `port=\"1010\"` / `url=\"http://127.0.0.1:1010\"` if the user requested a specific port).\n"
-                "- **Mobile view:** ONLY pass `device=\"mobile\"` (390×844 smartphone with touch) when the user asks for mobile/phone view; omit `device` completely for normal PC/desktop view.\n"
-                "- This launches an isolated Browser Subagent with its own context and unlimited steps (it stops via `browser_stop` when done). "
-                "All live thinking appears next to the virtual cursor, keeping the main chat completely clean.\n"
-                "- Do NOT narrate individual clicks in the main chat — invoke `<tool:browser ... />` ONCE and present the final report.\n"
-            )
-            if native_tools:
-                browser_section = (
-                    "\n\nBROWSER: to open, preview, test or click through a page or app, make ONE `browser` call "
-                    "with the full task, then present its report. A local HTML file needs no server: pass its path as `url`.\n"
-                )
-    except Exception:
-        browser_section = ""
 
     return (
-        f"\n\n### AUTONOMOUS CODE AGENT ({mode_clean.upper()} MODE) IN WORKSPACE: `{abs_work}`\n"
-        f"{mode_section}\n\n"
+        f"{INTRO}\n\n{environment_block(abs_work, session_key)}"
+        f"\n\n{mode_section}"
         f"{tools_block}"
-        f"{browser_section}"
-        f"{directives_block}"
+        f"{working}"
         f"{project_rules}"
         f"{repo_map_section}"
     )
+
+
+INTRO = "You are CMDAI CODE, a coding agent working in the user's project."
+
+
+def _browser_on() -> bool:
+    try:
+        from ..core.settings import get_settings
+        return bool((get_settings().config.get("browser") or {}).get("enabled", False))
+    except Exception:
+        return False

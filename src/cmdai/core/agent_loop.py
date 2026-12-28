@@ -100,6 +100,7 @@ def call_model_step(
     on_thinking: Optional[Callable[[str], None]] = None,
     is_aborted: Optional[Callable[[], bool]] = None,
     completion_fn: Optional[Callable[[str, str, List[Dict[str, Any]]], Tuple[str, str]]] = None,
+    on_tool_call: Optional[Callable[[str, Dict[str, Any]], None]] = None,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """Invoke a single model turn via completion_fn, local_gguf, or HTTP stream_chat_completion."""
     params = dict(gen_params or {})
@@ -142,6 +143,7 @@ def call_model_step(
         is_aborted=is_aborted,
         on_usage=step_usage.update,
         tools=native_tools if provider_id not in ("local_gguf", "localllmapi") else None,
+        on_tool_call=on_tool_call,
     )
     return str(resp or ""), str(think or ""), step_usage
 

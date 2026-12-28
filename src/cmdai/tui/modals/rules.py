@@ -18,7 +18,7 @@ from ...agent.runner import _estimate_rule_tokens, inspect_project_rules
 
 
 class RulesModal(ModalScreen[Optional[str]]):
-    """Single-screen AGENTS.md editor modal matching SystemPromptEditScreen (`/system`)."""
+    """Single-screen AGENTS.md editor modal."""
 
     BINDINGS = [
         Binding("escape", "dismiss_modal", "Close", priority=True),

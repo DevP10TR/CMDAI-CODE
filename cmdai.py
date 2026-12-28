@@ -381,8 +381,13 @@ def main():
     parser.add_argument("--continue", dest="continue_session", action="store_true", help="Continue the latest session")
     parser.add_argument("--output-format", default="text", choices=["text", "json"], help="Headless output format")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
+    parser.add_argument("--install-bash", action="store_true", help="Download Bash for the command tool (Windows)")
     parser.add_argument("-h", "--help", action="store_true", help="Show help message")
     args, unknown = parser.parse_known_args()
+
+    if args.install_bash:
+        from cmdai.core.shell import install_bash
+        sys.exit(0 if install_bash() else 1)
 
     if args.install_launcher:
         install_global_launcher(silent=False)

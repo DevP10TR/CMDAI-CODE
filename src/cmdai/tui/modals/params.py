@@ -40,9 +40,11 @@ class ParamEditScreen(ModalScreen[Optional[Dict[str, Any]]]):
                 yield Static(f"[bold white]Set {self._key}[/]", id="modal-title")
                 yield Static("[dim]esc[/]", id="modal-esc")
 
-            yield Input(value=str(self._current), id="param-value", select_on_focus=False)
+            yield Input(value="" if self._current is None else str(self._current), id="param-value", select_on_focus=False)
             if self._key == "max_tokens":
                 yield Static("[dim]0 = unlimited / default model maximum[/dim]")
+            if self._key == "temperature":
+                yield Static("[dim]empty = the model's own default[/dim]")
             yield Static(
                 f"[#6e7681]Range {self._lo:g} – {self._hi:g}[/]",
                 id="param-range-hint",
@@ -60,6 +62,9 @@ class ParamEditScreen(ModalScreen[Optional[Dict[str, Any]]]):
 
     def action_save_value(self) -> None:
         raw = self.query_one("#param-value", Input).value.strip()
+        if self._key == "temperature" and not raw:
+            self.dismiss({"key": self._key, "value": None})
+            return
         try:
             val = self._cast(raw)
         except ValueError:
@@ -112,10 +117,12 @@ class ParamsModal(ModalScreen[None]):
 
         for idx, spec in enumerate(GEN_PARAM_SPECS):
             key = spec[0]
-            default_val = 0.3 if key == "temperature" else (0.95 if key == "top_p" else (0 if key == "max_tokens" else 1.1))
+            default_val = None if key == "temperature" else (0.95 if key == "top_p" else (0 if key == "max_tokens" else 1.1))
             val = self.gen.get(key, default_val)
             if key == "max_tokens" and val == 0:
                 display = "[dim]0 (unlimited)[/]"
+            elif val is None:
+                display = "[dim]model default[/]"
             elif isinstance(val, float):
                 display = f"[b white]{val:.2f}[/]"
             else:
@@ -161,7 +168,7 @@ class ParamsModal(ModalScreen[None]):
             spec = GEN_PARAM_SPECS[idx]
             key, _alias, cast, lo, hi = spec
             self._edit_idx = idx
-            current_val = self.gen.get(key, 0.3 if key == "temperature" else (0.95 if key == "top_p" else (0 if key == "max_tokens" else 1.1)))
+            current_val = self.gen.get(key, None if key == "temperature" else (0.95 if key == "top_p" else (0 if key == "max_tokens" else 1.1)))
             self.app.push_screen(ParamEditScreen(key, current_val, lo, hi, cast), self._on_param_edited)
         else:
             cap = get_model_capability(self.current_model, self.current_provider)
@@ -184,7 +191,10 @@ class ParamsModal(ModalScreen[None]):
         if result:
             key = result["key"]
             val = result["value"]
-            self.gen[key] = val
+            if key == "temperature":
+                self.settings.set_temperature(val)
+            else:
+                self.gen[key] = val
             self.settings.config["generation"] = self.gen
             self.settings.save_config()
             self._refresh_options()

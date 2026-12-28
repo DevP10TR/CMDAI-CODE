@@ -105,7 +105,6 @@ from ..modals.help import COMMANDS_DOC, HelpModal, InfoModal
 from ..modals.models import ModelSelectModal
 from ..modals.thinking import ThinkingModal
 from ..modals.params import ParamsModal
-from ..modals.prompts import SystemPromptModal
 from ..modals.sessions import SessionsModal
 from ..modals.settings import LoaderModal, SettingsModal
 from ..modals.stats import StatsModal

@@ -67,9 +67,9 @@ def test_rows_fold_when_the_turn_ends_and_open_on_click():
         async with app.run_test(size=(100, 60)) as pilot:
             card = await _turn(app, pilot)
             first, second = groups(app)
-            assert "Read 1 file, ran 2 commands" in first.label().plain
+            assert "3 steps" in first.label().plain and "changed" not in first.label().plain
             assert "1 failed" in first.label().plain
-            assert "Edited 1 file  +2 -1" in second.label().plain
+            assert "1 step · 1 file changed  +2 -1" in second.label().plain
             assert shown(card) == []
             await pilot.click(first)
             assert shown(card) == ["a.py", "pytest", "bad"]
@@ -87,7 +87,7 @@ def test_rows_stay_folded_while_working_and_ctrl_o_toggles_all():
             card.add_tool("command", "sleep")
             await pilot.pause()
             assert shown(card) == []
-            assert "Edited 1 file  ·  Running sleep" in groups(app)[-1].label().plain
+            assert "2 steps · Running sleep  +2 -1" in groups(app)[-1].label().plain
             card.append_thinking("next")
             await pilot.pause()
             assert not any(b.is_expanded and b.display for b in app.query(ThinkingBlock)), "thinking stays closed"
@@ -112,6 +112,35 @@ def test_subagents_are_never_folded():
             card.finish(1.0)
             await pilot.pause()
             assert shown(card) == [sub.target]
+    run(go)
+
+
+def test_a_background_command_stays_inside_the_closed_line():
+    async def go():
+        app = ChatApp()
+        async with app.run_test(size=(100, 60)) as pilot:
+            card = AssistantTurnCard("m", has_thinking=True)
+            await app.query_one("#chat-scroll").mount(card)
+            step(card, "read", "a.py")
+            server = card.add_tool("command", "npm start")
+            server.mark_backgrounded("no-such-task")
+            await pilot.pause(0.6)
+            (line,) = groups(app)
+            assert shown(card) == []
+            assert line.label().plain.endswith("2 steps · Thinking · 1 in background")
+            step(card, "command", "pytest")
+            card.append_token("Done.")
+            card.finish(1.0)
+            await pilot.pause()
+            assert shown(card) == [] and line.label().plain == "⌬  3 steps · 1 in background"
+            await pilot.click(line)
+            assert "npm start" in shown(card)
+            await pilot.click(line)
+            server.is_backgrounded = False
+            server.finish({"success": True, "output": "bye"})
+            await pilot.pause(1.4)
+            assert "background" not in str(line.render()) and "3 steps" in str(line.render())
+            assert line._watch is None and shown(card) == []
     run(go)
 
 
@@ -142,10 +171,13 @@ def test_listing_a_folder_is_not_reading_a_file():
         async with app.run_test(size=(100, 60)) as pilot:
             card = AssistantTurnCard("m")
             await app.query_one("#chat-scroll").mount(card)
-            step(card, "ls", ".")
+            card.add_tool("ls", "src")
+            await pilot.pause()
+            assert "1 step · Listing src" in groups(app)[0].label().plain
+            card.finish_tool({"success": True}, tool_name="ls", target="src")
             card.finish(1.0)
             await pilot.pause()
-            assert groups(app)[0].label().plain.startswith("⌬  Listed 1 folder")
+            assert groups(app)[0].label().plain == "⌬  1 step"
     run(go)
 
 
@@ -193,7 +225,7 @@ def test_line_names_the_last_step_until_the_reply_starts():
             await pilot.pause(0.6)
             card.finish_tool({"success": True, "content": "ok"}, tool_name="read", target="a.py")
             await pilot.pause(0.6)
-            assert "Read 1 file  ·  Reading a.py" in groups(app)[0].label().plain
+            assert "1 step · Reading a.py" in groups(app)[0].label().plain
             card.append_token("Found it.")
             await pilot.pause(0.6)
             assert "Reading" not in groups(app)[0].label().plain
@@ -230,7 +262,7 @@ def test_folded_turn_is_one_line_per_part_with_even_spacing():
             rows = _screen_lines(app)
             text = "\n".join(rows)
             assert "Thinking" not in text and "Todo" not in text
-            assert "⌬  Updated the plan, read 1 file" in text
+            assert "⌬  2 steps" in text
             assert "\n\n\n" not in text, "one empty line between parts, never two"
             await pilot.click(groups(app)[0])
             assert any(b.display and not b.has_class("-folded") for b in app.query(ThinkingBlock))

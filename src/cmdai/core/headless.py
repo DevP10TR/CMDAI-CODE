@@ -10,16 +10,18 @@ import re
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..agent.runner import AgentRunner, _strip_xml_tool_calls_clean, get_agent_system_prompt
 from ..agent.tool_specs import get_native_tool_schemas
 from ..agent.tools import AgentContext
+from ..mcp.client import TOOL_NAME_PREFIX, MCPClient
+from .auto_tests import AutoTests
 from .agent_loop import append_tool_turn_messages, call_model_step, execute_tool_batch
 from .resource_limits import estimate_token_count
 from .sessions import SessionManager, clean_title_from_prompt
 from .settings import get_settings
-from .system_prompts import with_active_prompt
 
 
 def combine_prompt_and_stdin(prompt: str, stdin_text: str) -> str:
@@ -120,6 +122,23 @@ def _turn_signature(tool_results: List[Tuple[str, Dict[str, Any], Any]]) -> str:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
+def _is_mcp_tool(name: str) -> bool:
+    return name == "mcp" or name.startswith(TOOL_NAME_PREFIX)
+
+
+def _connect_mcp(client: MCPClient, app_root: str) -> List[str]:
+    """Connect the autostart servers, wait for them, and return what went wrong."""
+    problems = client.configure(app_root)
+    if client.load_error:
+        problems.append(client.load_error)
+    servers = [s for s in client.servers.values() if s.enabled and s.autostart]
+    if servers:
+        with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
+            list(pool.map(lambda s: s.connect(), servers))
+    problems.extend(f"{s.name}: {s.error or 'could not connect'}" for s in servers if s.status != "connected")
+    return problems
+
+
 _MODEL_ERRORS = ("Connection error:", "⚠ API Error", "Provider error:", "Error: Python 'requests'")
 
 
@@ -192,14 +211,24 @@ def run_headless(
                     if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system")
                 ]
 
-    sys_prompt = with_active_prompt(settings.config, get_agent_system_prompt(
+    allowed_set = {t.strip().lower() for t in (allowed_tools or []) if str(t).strip()}
+    disallowed_set = {t.strip().lower() for t in (disallowed_tools or []) if str(t).strip()}
+
+    # Servers start only when the agent first uses MCP, so other runs do not wait for them.
+    mcp_client = MCPClient()
+    mcp_offered = (not allowed_set or "mcp" in allowed_set) and "mcp" not in disallowed_set
+    mcp_names = sorted(
+        n for n, c in mcp_client.load_config(settings.base_dir).items() if c.get("enabled", True)
+    ) if mcp_offered else []
+    sys_prompt = get_agent_system_prompt(
         workdir=abs_workdir, mode="auto", vision=False,
         native_tools=completion_fn is None and prov not in ("local_gguf", "localllmapi"),
-    ))
+        can_ask=False, mcp_servers=mcp_names,
+    )
     if json_schema:
         sys_prompt += (
-            "\n\nFINAL OUTPUT REQUIREMENT: Your final response MUST be valid JSON matching this JSON Schema "
-            f"(no extra prose outside JSON):\n{json.dumps(json_schema, ensure_ascii=False)}"
+            "\n\nFINAL ANSWER FORMAT: only valid JSON matching this JSON Schema, with no text around it"
+            f":\n{json.dumps(json_schema, ensure_ascii=False)}"
         )
 
     if not messages or messages[0].get("role") != "system":
@@ -217,19 +246,13 @@ def run_headless(
 
     ctx = AgentContext(workdir=abs_workdir)
     ctx.mode = "auto"
-    mcp_manager = None
-    try:
-        from ..mcp.client import MCPManager
-        mcp_manager = MCPManager()
-        mcp_manager.load_config()
-    except Exception:
-        mcp_manager = None
-    runner = AgentRunner(ctx=ctx, mcp_client=mcp_manager)
+    mcp_started = False
+    mcp_errors: List[str] = []
+    runner = AgentRunner(ctx=ctx, mcp_client=mcp_client)
+    # One id for the whole run: OpenCode routes by it, and a new one per request loses the prompt cache.
+    gen_params = {**gen_params, "session_id": active_sid}
 
-    allowed_set = {t.strip().lower() for t in (allowed_tools or []) if str(t).strip()}
-    disallowed_set = {t.strip().lower() for t in (disallowed_tools or []) if str(t).strip()}
-
-    native_tools = get_native_tool_schemas()
+    native_tools = get_native_tool_schemas(can_ask=False)
     if allowed_set or disallowed_set:
         filtered: List[Dict[str, Any]] = []
         for spec in native_tools:
@@ -266,13 +289,23 @@ def run_headless(
         blocked: List[Tuple[str, Dict[str, Any], str]] = []
         for t_name, t_args in raw_calls:
             low = str(t_name or "").strip().lower()
-            if (allowed_set and low not in allowed_set) or (low in disallowed_set):
+            # "mcp" in either list covers every tool of every MCP server.
+            names = {low, "mcp"} if _is_mcp_tool(low) else {low}
+            if (allowed_set and not names & allowed_set) or names & disallowed_set:
                 blocked.append((t_name, t_args, f"Tool '{t_name}' is not allowed by CLI policy."))
             elif tool_guard is not None and (why := tool_guard(t_name, t_args)):
                 blocked.append((t_name, t_args, why))
             else:
                 permitted.append((t_name, t_args))
         return permitted, blocked
+
+    ctx.is_aborted = lambda: bool(_should_stop())
+    auto_tests = AutoTests(
+        abs_workdir, settings.config, ctx.is_aborted,
+        on_start=lambda cmd: _emit("tool_start", tool="tests", args={"cmd": cmd}),
+        on_finish=lambda cmd, res: _emit("tool_end", tool="tests", ok=res["success"]),
+        may_run=lambda cmd: bool(_filter_calls([("command", {"cmd": cmd})])[0]) and runner.may_run_command(cmd, ask=False),
+    )
 
     try:
         for turn_idx in (range(turn_limit) if turn_limit else itertools.count()):
@@ -290,6 +323,7 @@ def run_headless(
                 on_token=(lambda tok: _emit("text", delta=tok)) if on_event else None,
                 is_aborted=(lambda: bool(_should_stop())),
                 completion_fn=completion_fn,
+                on_tool_call=runner.early_tools(lambda name, args: bool(_filter_calls([(name, args)])[0])),
             )
             if completion_fn is not None or prov not in _FREE_PROVIDERS:
                 total_cost_usd += _estimate_step_cost_usd(step_usage, messages, resp_text)
@@ -310,6 +344,10 @@ def run_headless(
             if not tool_calls:
                 messages.append({"role": "assistant", "content": resp_text})
                 _emit("turn_end", turn=turn_idx + 1, cost_usd=round(total_cost_usd, 6))
+                feedback = auto_tests.finish()
+                if feedback:
+                    messages.append({"role": "user", "content": feedback})
+                    continue
                 if json_schema:
                     try:
                         parsed = _extract_json_value(final_text)
@@ -336,6 +374,13 @@ def run_headless(
                 tool_results.append((b_name, b_args, err_res))
                 _emit("tool_end", tool=b_name, ok=False, error=err_res["error"])
 
+            if not mcp_started and any(_is_mcp_tool(str(n or "").strip().lower()) for n, _ in permitted_calls):
+                mcp_started = True
+                mcp_errors = _connect_mcp(mcp_client, settings.base_dir)
+                for problem in mcp_errors:
+                    _emit("mcp_error", error=problem)
+
+            auto_tests.before_tools(permitted_calls)
             if permitted_calls:
                 batch_res = execute_tool_batch(
                     runner,
@@ -386,6 +431,9 @@ def run_headless(
                 _emit("error", error=error_msg)
                 break
 
+        if not stop_reason and error_msg is None:
+            auto_tests.finish()  # a turn limit can end the loop right after a change
+
         if stop_reason and error_msg is None:
             error_msg = {
                 "stopped": "Stopped by the user.",
@@ -406,6 +454,8 @@ def run_headless(
     except Exception as exc:
         error_msg = str(exc)
         _emit("error", error=error_msg)
+    finally:
+        mcp_client.stop_all()
 
     result: Dict[str, Any] = {
         "ok": error_msg is None,
@@ -419,6 +469,10 @@ def run_headless(
         "stop_reason": stop_reason,
         "error": error_msg,
     }
+    if auto_tests.status:
+        result["tests"] = {"status": auto_tests.status, "summary": auto_tests.summary}
+    if mcp_errors:
+        result["mcp_errors"] = mcp_errors
     if json_schema is not None:
         result["structured_output"] = structured_output
     _emit("done", ok=result["ok"], session_id=active_sid, cost_usd=result["cost_usd"])
@@ -436,6 +490,10 @@ def print_headless_result(result: Dict[str, Any], output_format: str = "text") -
     else:
         if result.get("response"):
             print(result["response"])
+        if result.get("tests"):
+            print(result["tests"]["summary"], file=sys.stderr)
+        for problem in result.get("mcp_errors") or []:
+            print(f"MCP: {problem}", file=sys.stderr)
         if result.get("error"):
             print(f"Error: {result['error']}", file=sys.stderr)
     return 0 if result.get("ok") else 1

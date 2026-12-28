@@ -312,10 +312,9 @@ class SubagentOrchestrator:
             if browser_ok else ""
         )
         browser_rule = (
-            "4. NO EXTERNAL GUI APPS: NEVER launch or automate external GUI applications or a browser through commands (msedge, chrome, firefox, playwright). "
-            "To inspect a web page, use the dedicated <tool:browser ... /> tool; it runs an isolated headless browser and returns a report.\n"
+            "- To look at a web page use the browser tool; do not start a browser or another window through commands.\n"
             if browser_ok else
-            "4. NO GUI APPS OR BROWSERS: NEVER attempt to launch, search for, or automate external GUI applications, web browsers (such as msedge, chrome, firefox), or web servers. You cannot interact with graphical windows.\n"
+            "- You cannot see windows: do not start browsers or other graphical programs.\n"
         )
 
         team_board = getattr(task, "team_board", None)
@@ -333,34 +332,31 @@ class SubagentOrchestrator:
         else:
             team_lines = ""
         system_content = (
-            f"You are {task.role}, a specialized autonomous subagent.\n"
+            f"You are {task.role}, a subagent of CMDAI CODE.\n"
             f"{task.system_prompt}\n\n"
             f"Workspace directory: {workdir}\n"
-            "CRITICAL WORKSPACE CONSTRAINT:\n"
-            f"- You MUST work exclusively within this workspace directory: {workdir}\n"
-            "- All file paths (reads, edits, writes, globs, searches) are strictly relative to this workspace directory.\n"
-            "- NEVER read, inspect, or reference files outside this workspace directory.\n\n"
-            "You have full direct access to inspect the project and local filesystem using XML tags:\n"
+            "Work only inside this directory; paths are relative to it.\n\n"
+            "TOOLS (write the tag in your reply; the result comes back in the next message):\n"
             "- List Directory: <tool:ls path=\".\" />\n"
             "- Find Files: <tool:glob pattern=\"*.*\" dir=\".\" />\n"
             "- Read File: <tool:read path=\"relative/path.ext\" />\n"
             "- Search Text: <tool:search query=\"term\" path=\".\" />\n"
-            "- Web Search: <tool:web query=\"query\" />\n"
             "- Symbol Search: <tool:code_search query=\"symbol\" />\n"
-            "- Run Command: <tool:command cmd=\"command\" />\n"
+            "- Write File: <tool:write path=\"relative/path.ext\">whole file content</tool:write>\n"
+            "- Edit File: <tool:edit path=\"relative/path.ext\" old=\"exact old text\">new text</tool:edit>\n"
+            "- Web Search: <tool:web query=\"query\" />\n"
+            "- Run Command (Bash): <tool:command cmd=\"command\" />\n"
             "- Scratchpad: <tool:scratch action=\"add\" note=\"...\" />\n"
             "- Note To Lead Agent: <tool:agent_note text=\"...\" />\n"
             f"{team_lines}\n"
             f"{browser_line}"
-            "CRITICAL INSTRUCTIONS:\n"
-            "1. WORK LIKE A REAL AUTONOMOUS AGENT IN A CHAT: Converse and explain your actions just like in a normal chat. Always write explanations, thoughts, and commentary before your tool calls (e.g. what you are going to check, what you just discovered from the previous tool, and what you plan to do next).\n"
-            "2. EXECUTE REAL TOOLS FOR EVERY ACTION: Whenever you state that you are going to check, list, read, or search something, you MUST IMMEDIATELY EMIT the corresponding <tool:...> XML tag in that exact turn! NEVER write about checking a file or directory without actually executing the tool. NEVER imagine, assume, or fabricate tool results — wait for the real result.\n"
-            "3. DIRECT INSPECTION: You MUST use <tool:read> and <tool:glob> to inspect files directly. Never search disk paths or write PowerShell probe scripts when <tool:read> can read the file.\n"
+            "WORKING HERE:\n"
+            "- You cannot ask the user or start other subagents or background tasks.\n"
+            "- The tool runs only when its tag is in your reply.\n"
             f"{browser_rule}"
-            "5. NEVER SPAWN SUBAGENTS OR BACKGROUND TASKS: You CANNOT spawn other subagents or background tasks. NEVER emit <tool:subagent> tags or background commands. Execute your assignment yourself directly.\n"
-            "6. Never claim you do not have access to files, filesystem, or tools — use <tool:ls path=\".\"/> or <tool:glob pattern=\"*.*\"/> to inspect the files.\n"
-            "7. FINAL REPORT: Once you have gathered sufficient findings, conclude with a thorough, well-structured final report answering the task with concrete recommendations, line numbers, and conclusions.\n"
-            "8. Send <tool:agent_note text=\"...\" /> as soon as you find something the lead agent should know about, so it is not waiting for your report at the end.\n"
+            "- Follow the style of the surrounding code. Add no comments to code unless asked.\n"
+            "- The lead agent sees only your final report and your notes. Send a note at once when it should know something early.\n"
+            "- End with a report that answers the task: what you found or changed, with file paths and line numbers.\n"
         )
         history: List[Dict[str, Any]] = [
             {"role": "system", "content": system_content},

@@ -62,7 +62,6 @@ from ..modals.help import COMMANDS_DOC, HelpModal, InfoModal
 from ..modals.models import ModelSelectModal
 from ..modals.thinking import ThinkingModal
 from ..modals.params import ParamsModal
-from ..modals.prompts import SystemPromptModal
 from ..modals.sessions import SessionsModal
 from ..modals.settings import LoaderModal, SettingsModal
 from ..modals.stats import StatsModal
@@ -345,7 +344,6 @@ class CommandsMixin:
             "/settings": self._cmd_settings,
             "/sleep": self._cmd_sleep,
             "/summarize": self._cmd_summarize,
-            "/system": self._cmd_system,
             "/ctx": self._cmd_context,
             "/map": self._cmd_map,
             "/stats": self._cmd_stats,
@@ -1416,9 +1414,14 @@ class CommandsMixin:
         key, cast, lo, hi = spec
         gen = self.settings.config.setdefault("generation", {})
         if len(parts) < 2 or not parts[1].strip():
-            self._feedback(f"[b #58a6ff]•[/] {key}: {gen.get(key, 0.6)}")
+            self._feedback(f"[b #58a6ff]•[/] {key}: {gen.get(key, 'model default')}")
             return
         val_str = parts[1].strip()
+        if key == "temperature" and val_str.lower() == "default":
+            self.settings.set_temperature(None)
+            self.settings.save_config()
+            self._feedback("[b #58a6ff]•[/] temperature: model default")
+            return
         try:
             val = cast(val_str)
         except ValueError:
@@ -1427,8 +1430,11 @@ class CommandsMixin:
         if val < lo or val > hi:
             self._feedback(f"{key} must be between {lo} and {hi}")
             return
-        old = gen.get(key, 0.6)
-        gen[key] = val
+        old = gen.get(key, "model default")
+        if key == "temperature":
+            self.settings.set_temperature(val)
+        else:
+            gen[key] = val
         self.settings.save_config()
         self._feedback(f"[b #58a6ff]•[/] {key}: {old} → {val}")
 
@@ -1486,25 +1492,6 @@ class CommandsMixin:
         if not self.in_chat_mode:
             self._switch_to_chat()
         self.trigger_summarize(focus=arg)
-
-
-    def _cmd_system(self, arg: str = "") -> None:
-        """/system - pick or create a system prompt; /system reset - built-in one."""
-        from ...core.system_prompts import DEFAULT_PROMPT_NAME, active_prompt_name
-
-        wanted = arg.strip()
-        if wanted.lower() in ("reset", "default"):
-            self._on_prompt_selected({"name": DEFAULT_PROMPT_NAME})
-            return
-        modal = SystemPromptModal(active_name=active_prompt_name(self.settings.config))
-        if wanted:
-            match = next((p for p in modal.prompts if p["name"].lower() == wanted.lower()), None)
-            if match is None:
-                self.notify(f"No system prompt named: {wanted}", title="System Prompt", severity="warning", timeout=3.0)
-                return
-            self._on_prompt_selected(match)
-            return
-        self.push_screen(modal, self._on_prompt_selected)
 
 
     def _cmd_stats(self, arg: str = "") -> None:
@@ -1727,6 +1714,9 @@ class CommandsMixin:
         self._update_running = True
 
         def _check() -> None:
+            if not at_start:
+                from ...core.shell import install_bash
+                install_bash(lambda text: self.call_from_thread(self.notify, text, title="Bash", timeout=8.0))
             try:
                 offer = check_update(app_root, components=names, channels=channels)
             except Exception as exc:
@@ -1981,19 +1971,17 @@ class CommandsMixin:
             pass
 
 
-    def _build_base_system_prompt(self, vision: Optional[bool] = None, list_tools: bool = False) -> str:
-        """Introduction of the system prompt: the user's own (/system) or the built-in one.
+    def _build_base_system_prompt(
+        self, vision: Optional[bool] = None, list_tools: bool = False,
+    ) -> str:
+        """Introduction of the system prompt for a chat without tools.
 
         list_tools adds the text-tag tool list. The agent instructions carry their
-        own list, so it is needed only when those are switched off.
+        own introduction and list, so this is used only when those are switched off.
         """
-        from ...core.system_prompts import get_active_system_prompt
+        from ...agent.runner import INTRO
 
-        intro = (
-            get_active_system_prompt(self.settings.config)
-            or "You are CMDAI CODE, an AI coding assistant running on Windows."
-        )
-        head = f"{intro}\nCurrent working directory: {getattr(self, 'workdir', '.')}\n"
+        head = f"{INTRO}\nCurrent working directory: {getattr(self, 'workdir', '.')}\n"
         if not list_tools:
             return head
         if vision is None:
@@ -2274,7 +2262,8 @@ class CommandsMixin:
 
     def _build_modelinfo_body(self) -> str:
         import psutil
-        from ...core.capabilities import budget_for, clamp_effort, normalize_level
+        from ...core.capabilities import normalize_level
+        from ...core.providers import level_note
         from ...core.resource_limits import (
             estimate_kv_cache_bytes_per_token,
             read_gguf_metadata,
@@ -2322,18 +2311,11 @@ class CommandsMixin:
 
         lines.append("\n[bold white]Thinking & Reasoning Support:[/]")
         if cap and cap.thinking:
-            # `budget_for`, not `BUDGET_MAP[level]`. This line read the fixed
-            # ladder directly, so a local model was shown `32,768` next to a
-            # level whose request carried a sixth of that.
-            budget = budget_for(
-                self.current_provider, active_reasoning, cap.context_limit
-            )
             lines += [
                 f"  [b #58a6ff]•[/] [dim]thinking[/]     [b #3fb950]Supported[/]",
                 f"  [b #58a6ff]•[/] [dim]levels[/]       {', '.join(cycle_order(cap.levels))}",
                 f"  [b #58a6ff]•[/] [dim]active level[/] [b white]{active_reasoning}[/]",
-                f"  [b #58a6ff]•[/] [dim]budget[/]       [b #bc8cff]{budget:,} tokens[/]",
-                f"  [b #58a6ff]•[/] [dim]api effort[/]   {clamp_effort(active_reasoning)}",
+                f"  [b #58a6ff]•[/] [dim]sent[/]         [b #bc8cff]{level_note(self.current_provider, active_reasoning, cap) or 'no level'}[/]",
                 f"  [b #58a6ff]•[/] [dim]param style[/]  {cap.param_style}",
             ]
             if cap.param_style == "variant":
@@ -2358,7 +2340,7 @@ class CommandsMixin:
 
         lines.append("\n[bold white]Generation Parameters:[/]")
         lines.append(
-            f"  [b #58a6ff]•[/] temp {gen.get('temperature', 0.6)} · "
+            f"  [b #58a6ff]•[/] temp {gen.get('temperature', 'model default')} · "
             f"top_p {gen.get('top_p', 0.95)} · "
             f"max_tokens {gen.get('max_tokens', 2048)}"
         )
@@ -2924,13 +2906,12 @@ class CommandsMixin:
             for i, s in enumerate(self._plan_steps())
             if not s.get("done")
         )
-        extra = f"\nDodatkowe wytyczne: {arg.strip()}" if arg.strip() else ""
+        extra = f"\nAlso: {arg.strip()}" if arg.strip() else ""
         self._handle_submit(
-            "Zaimplementuj plan z checklisty krok po kroku:\n"
+            "Carry out the plan from the checklist, step by step:\n"
             f"{indexed}\n"
-            "Po ukończeniu każdego kroku oznacz go przez "
-            "<tool:todo action=\"done\" index=\"N\" />, gdzie N to numer kroku "
-            "z listy powyżej. Na końcu zweryfikuj wynik."
+            "Mark each finished step with <tool:todo action=\"done\" index=\"N\" />, "
+            "where N is its number above."
             f"{extra}",
             from_hero=False,
         )
@@ -3333,17 +3314,3 @@ class CommandsMixin:
                 except Exception:
                     pass
         return res[0]
-
-
-    def _on_prompt_selected(self, result: Any) -> None:
-        """Remember the chosen prompt; it applies from the next message on."""
-        if not isinstance(result, dict) or not result.get("name"):
-            return
-        from ...core.system_prompts import DEFAULT_PROMPT_NAME
-
-        name = str(result["name"])
-        self.settings.config["active_system_prompt"] = "default" if name == DEFAULT_PROMPT_NAME else name
-        self.settings.save_config()
-        self.system_prompt = self._build_base_system_prompt()
-        self._last_system_content = ""
-        self.notify(f"Active system prompt: {name}", title="System Prompt", timeout=2.5)

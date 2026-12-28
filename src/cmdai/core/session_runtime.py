@@ -19,13 +19,15 @@ from ..agent.runner import (
     AgentRunner,
     _strip_xml_tool_calls_clean,
     get_agent_system_prompt,
+    has_open_steps,
+    mcp_server_names,
     strip_tool_result_hint,
 )
 from ..agent.tool_specs import get_native_tool_schemas
+from .auto_tests import AutoTests
 from .agent_loop import append_tool_turn_messages, execute_tool_batch
 from .history_trim import trim_for_request
 from .providers import stream_chat_completion
-from .system_prompts import with_active_prompt
 
 
 class SessionRuntime:
@@ -55,9 +57,12 @@ class SessionRuntime:
         self.abort_requested = False
         self._rule_paths: Dict[str, bool] = {}
         self._prompt_key = uuid.uuid4().hex
+        # Sent with every model request; the prompt cache only works while it stays the same.
+        self.session_id = uuid.uuid4().hex
 
         self.agent_ctx = AgentContext(workdir=self.workdir)
         self.agent_ctx.mode = self.mode
+        self.agent_ctx.is_aborted = lambda: self.abort_requested
         self.agent_ctx.permissions = cfg.get("permissions")
 
         # Set by hosts whose chat draws ![caption](path) as a picture.
@@ -90,7 +95,7 @@ class SessionRuntime:
         on_subagent_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_shot_captured: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_context: Optional[Callable[[int], None]] = None,
-        max_steps: int = 15,
+        max_steps: int = 0,
         images: Optional[List[str]] = None,
     ) -> str:
         """Run a full autonomous agent turn for the given prompt. ``max_steps=0`` means no limit."""
@@ -128,7 +133,7 @@ class SessionRuntime:
             user_tr["images"] = list(preview_urls)
         self.transcript.append(user_tr)
 
-        gen_params = self.settings.config.get("generation", {})
+        gen_params = {**(self.settings.config.get("generation") or {}), "session_id": self.session_id}
         final_answer = ""
         if not hasattr(self, "_session_start_hook_ctx"):
             self._session_start_hook_ctx = ""
@@ -138,6 +143,13 @@ class SessionRuntime:
             except Exception:
                 self._session_start_hook_ctx = ""
         stop_nudged = False
+        checklist_open = has_open_steps(self.agent_ctx)
+        auto_tests = AutoTests(
+            self.workdir, self.settings.config, lambda: self.abort_requested,
+            on_start=lambda cmd: on_tool_start("command", str({"cmd": cmd})) if on_tool_start else None,
+            on_finish=lambda cmd, res: on_tool_finish("command", str({"cmd": cmd}), res) if on_tool_finish else None,
+            may_run=lambda cmd: self.agent_runner.may_run_command(cmd, ask=False),
+        )
 
         for step in range(max_steps) if max_steps else itertools.count():
             if self.abort_requested:
@@ -171,8 +183,10 @@ class SessionRuntime:
                 active_paths=_active_paths,
                 native_tools=native_provider,
                 session_key=self._prompt_key,
+                can_ask=self.agent_runner.ask_handler is not None,
+                mcp_servers=mcp_server_names(self.agent_runner.mcp),
+                checklist=checklist_open,
             )
-            sys_prompt = with_active_prompt(self.settings.config, sys_prompt)
             if self.shows_images:
                 sys_prompt += (
                     "\n\nSHOWING IMAGES:\n"
@@ -185,12 +199,8 @@ class SessionRuntime:
                 sys_prompt += f"\n\n[SESSION START HOOK CONTEXT]\n{self._session_start_hook_ctx}"
             if has_attached_images:
                 sys_prompt += (
-                    "\n\nIMAGE INPUT INSTRUCTION:\n"
-                    "The user's attached image(s) are ALREADY embedded directly in this conversation for you "
-                    "to see visually. Inspect the attached image(s) directly and answer the user's question in "
-                    "plain text. NEVER call <tool:vision> for attached images, do NOT claim you cannot see "
-                    "images, and do NOT call codebase/filesystem tools unless the user explicitly asks about "
-                    "files or code."
+                    "\n\nATTACHED IMAGES: the user's images are already in this conversation and you can see them. "
+                    "Answer from them directly; the vision tool is not needed for them."
                 )
 
             payload_messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
@@ -216,7 +226,9 @@ class SessionRuntime:
             else:
                 payload_messages.extend(request_messages)
 
-            native_tools = get_native_tool_schemas(mode=self.mode) if native_provider else None
+            native_tools = get_native_tool_schemas(
+                mode=self.mode, can_ask=self.agent_runner.ask_handler is not None,
+            ) if native_provider else None
 
             step_chunks: List[str] = []
             import re as _re
@@ -289,6 +301,7 @@ class SessionRuntime:
                         on_thinking=on_thinking,
                         on_usage=step_usage.update,
                         is_aborted=lambda: self.abort_requested,
+                        on_tool_call=self.agent_runner.early_tools(),
                     )
                     from .providers import is_retryable_api_error_text, parse_fallback_model
                     fb = parse_fallback_model(
@@ -352,8 +365,13 @@ class SessionRuntime:
                             continue
                     except Exception:
                         pass
+                feedback = auto_tests.finish()
+                if feedback:
+                    self.messages.append({"role": "user", "content": feedback})
+                    continue
                 # No more tools called -> turn completed!
                 break
+            auto_tests.before_tools(tool_calls)
 
             # Execute consecutive read-only tools in parallel via shared agent_loop
             from .agent_loop import READ_ONLY_TOOLS
@@ -607,6 +625,13 @@ class SessionRuntime:
                     formatted_res = self.agent_runner.format_tool_result_for_llm(t_name, tool_res)
                     _add_result(t_name, formatted_res, idx_tc - 1)
                     self.transcript.append({"kind": "tool_result", "name": t_name, "result": tool_res})
+
+        auto_tests.finish()  # a step limit can end the loop right after a change
+        if auto_tests.summary:
+            if on_token:
+                on_token(f"\n\n{auto_tests.summary}")
+            final_answer = f"{final_answer}\n\n{auto_tests.summary}"
+            self.transcript.append({"kind": "assistant", "text": auto_tests.summary})
 
         try:
             from ..browser import get_browser_engine

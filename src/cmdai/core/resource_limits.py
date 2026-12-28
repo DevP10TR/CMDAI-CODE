@@ -826,7 +826,7 @@ def estimate_token_count(messages: List[Dict[str, Any]]) -> int:
             for tc in tcs:
                 if isinstance(tc, dict):
                     fn = tc.get("function") or {}
-                    tc_str = f"{fn.get('name', '')} {fn.get('arguments', '')}"
+                    tc_str = f"{fn.get('name', '')} {fn.get('arguments', '')} {(tc.get('reasoning') or {}).get('text', '')}"
                     total_toks += max(len(tc_str.split()) * 4 // 3, len(tc_str) // 4) + 8
         total_toks += 4
     return max(1, total_toks)
@@ -917,48 +917,25 @@ def build_summarization_payload(
             pruned_history.insert(0, prune_message_for_summarization(m, max_content_len=300))
             break
 
-    lang = detect_conversation_language(messages)
     context_hint = []
     if last_modified_files:
         unique_files = list(dict.fromkeys(last_modified_files))
         context_hint.append(f"Files modified/touched during this session: {', '.join(unique_files)}")
 
-    if lang == "pl":
-        sys_prompt = (
-            "Jesteś doświadczonym inżynierem oprogramowania i analitykiem kodu.\n"
-            "Twoim zadaniem jest sporządzenie wyczerpującego, konkretnego i naturalnego podsumowania dotychczasowej sesji programistycznej w języku polskim.\n"
-            "Wymagania:\n"
-            "- Pisz w języku polskim, płynnym tekstem ciągłym w spójnych akapitach.\n"
-            "- Nie używaj pustych szablonów, list kontrolnych ani sztywnych nagłówków (np. 'Goal:', 'Deliverables:').\n"
-            "- Uwzględnij w podsumowaniu:\n"
-            "  1. Co użytkownik zlecił i jaki problem był rozwiązywany.\n"
-            "  2. Konkretne pliki, które utworzono lub zmodyfikowano, oraz jakie dokładnie zmiany i funkcjonalności wprowadzono.\n"
-            "  3. Wyniki wykonanych testów, diagnostyki czy poleceń oraz naprawione błędy.\n"
-            "  4. Aktualny stan projektu oraz bezpośrednie kolejne kroki.\n"
-            "- Zachowaj profesjonalny, konkretny i czytelny styl techniczny."
-        )
-        user_prompt = (
-            "Przedstaw spójne, profesjonalne podsumowanie dotychczasowych prac technicznych w języku polskim. "
-            "Opisz dokładnie zmienione pliki, podjęte decyzje i aktualny stan projektu w formie płynnych akapitów."
-        )
-    else:
-        sys_prompt = (
-            "You are a senior software engineering assistant.\n"
-            "Your task is to write a natural, comprehensive summary of this programming session that is technically accurate and fluent.\n"
-            "Guidelines:\n"
-            "- Write in natural, cohesive prose divided into clear paragraphs.\n"
-            "- Do NOT use rigid bullet points, empty templates, or repetitive labels ('Goal:', 'Constraints:').\n"
-            "- Clearly cover:\n"
-            "  1. The user's primary objectives and project requirements.\n"
-            "  2. Concrete files created, edited, or inspected, with the specific changes implemented.\n"
-            "  3. Any commands, test runs, syntax checks, and errors resolved.\n"
-            "  4. Current status of the codebase and immediate next actions.\n"
-            "- Be concise, thorough, and technically precise."
-        )
-        user_prompt = (
-            "Provide a natural, continuous text summary of technical progress so far. "
-            "Detail the files modified, key implementation choices, test results, and current project state."
-        )
+    sys_prompt = (
+        "Summarize this coding session. The summary replaces the conversation, so the agent that "
+        "continues the work knows only what you write.\n"
+        "Cover:\n"
+        "1. What the user asked for, including wishes and limits they stated.\n"
+        "2. Files created or changed, and what changed in each.\n"
+        "3. Commands and tests that were run, their results, and errors that were fixed or are still open.\n"
+        "4. Decisions made and why.\n"
+        "5. What is finished, what is in progress, and the next step.\n"
+        "6. Questions of the user that are still unanswered.\n"
+        "7. Whether changes are committed or pushed.\n"
+        "Keep exact file paths, names and error messages. Leave out what no longer matters."
+    )
+    user_prompt = "Write the summary of the session above."
 
     if context_hint:
         user_prompt = f"{' '.join(context_hint)}\n\n{user_prompt}"

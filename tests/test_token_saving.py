@@ -191,9 +191,9 @@ def test_clearing_can_be_switched_off_and_is_left_to_the_anthropic_api():
 def test_native_prompt_does_not_repeat_the_tool_list(config, project):
     native = get_agent_system_prompt(str(project), "auto", native_tools=True)
     text = get_agent_system_prompt(str(project), "auto")
-    assert "<tool:write" not in native and "<tool:mcp" in native
+    assert "<tool:write" not in native and "AVAILABLE TOOLS" not in native
     assert text.count("<tool:write") == 1
-    assert "BATCH INDEPENDENT CALLS" in native and "BATCH INDEPENDENT CALLS" in text
+    assert "Independent tool calls" in native and "Independent tool calls" in text
 
 
 def test_prompt_is_stable_within_a_session(config, project):
@@ -308,7 +308,7 @@ def test_anthropic_request_is_repeated_without_the_beta(config, fake_api):
     assert not any(k.lower() == "anthropic-beta" for k in api.headers[1])
 
 
-def test_web_runtime_sends_capped_results_and_the_custom_prompt(config, project, fake_api):
+def test_web_runtime_sends_capped_results_and_the_one_introduction(config, project, fake_api):
     (project / "big.txt").write_text("word " * 60000, encoding="utf-8")
     config.config["system_prompts"] = [{"name": "Mine", "text": "MY OWN INTRO"}]
     config.config["active_system_prompt"] = "Mine"
@@ -316,7 +316,7 @@ def test_web_runtime_sends_capped_results_and_the_custom_prompt(config, project,
     rt = SessionRuntime(str(project), "openai", "m", "auto", "k", settings_manager=config)
     assert rt.run_turn("read it").strip() == "finished"
     system = [r["messages"][0]["content"] for r in api.requests]
-    assert system[0] == system[1] and system[0].startswith("MY OWN INTRO")
+    assert system[0] == system[1] and system[0].startswith("You are CMDAI CODE, a coding agent working")
     result = api.requests[1]["messages"][-1]
     assert result["role"] == "tool" and len(result["content"]) < 32000
     assert "Proceed with the next step" not in result["content"]
@@ -381,13 +381,14 @@ def test_tui_turn_reruns_a_check_after_an_edit_and_uses_the_custom_prompt(config
         async with app.run_test(size=(140, 45)) as pilot:
             await pilot.pause()
             app.agent_mode = app.agent_ctx.mode = "auto"
-            app._dispatch_command("/system Concise Minimalist")
             app._handle_submit("change it", from_hero=True)
             await _finish_turn(app, pilot)
             handlers_known = []
             monkeypatch.setattr(app, "notify", lambda m, **k: handlers_known.append(m))
-            app._dispatch_command("/summarizing")
-            assert any("Unknown command" in m for m in handlers_known)
+            for gone in ("/summarizing", "/system"):
+                handlers_known.clear()
+                app._dispatch_command(gone)
+                assert any("Unknown command" in m for m in handlers_known), gone
 
     with patch("cmdai.tui.app_parts.worker_mixin.stream_chat_completion", side_effect=fake):
         asyncio.run(run())
@@ -396,26 +397,6 @@ def test_tui_turn_reruns_a_check_after_an_edit_and_uses_the_custom_prompt(config
     systems = {m[0]["content"] for m in seen[:4]}
     assert len(systems) == 1, "the system prompt must not change between steps"
     system = systems.pop()
-    assert system.startswith("Answer with extreme brevity") and "<tool:write" not in system
+    assert system.startswith("You are CMDAI CODE, a coding agent working") and "<tool:write" not in system
     results = [m["content"] for m in seen[3] if m.get("role") == "tool"]
     assert "return 1" in results[0] and "return 2" in results[2]
-
-
-def test_system_prompt_choice_survives_a_restart_and_reset(config, project):
-    from cmdai.core.system_prompts import get_active_system_prompt
-
-    async def run():
-        app = _tui(project, config)
-        async with app.run_test(size=(140, 45)) as pilot:
-            await pilot.pause()
-            app._dispatch_command("/system")
-            await pilot.pause(0.2)
-            assert type(app.screen).__name__ == "SystemPromptModal"
-            app.screen.dismiss({"name": "Senior Software Architect"})
-            await pilot.pause(0.2)
-            again = settings_mod.SettingsManager(config.base_dir)
-            assert "Principal" in get_active_system_prompt(again.config)
-            app._dispatch_command("/system reset")
-            assert get_active_system_prompt(settings_mod.SettingsManager(config.base_dir).config) == ""
-
-    asyncio.run(run())

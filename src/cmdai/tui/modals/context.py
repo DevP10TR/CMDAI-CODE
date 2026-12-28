@@ -16,10 +16,10 @@ from textual.widgets.tree import TreeNode
 from ...core.capabilities import (
     cycle_order,
     get_model_capability,
-    budget_for,
     normalize_level,
 )
 from ...core.file_kinds import color_for
+from ...core.providers import level_note
 from ...core.settings import get_settings
 
 
@@ -330,15 +330,11 @@ class ContextInspectorModal(ModalScreen[Optional[Dict[str, str]]]):
         lines.append("[bold white]Thinking & Reasoning[/]")
 
         if levels:
-            budget = budget_for(
-                self.provider or "", active_reasoning,
-                (cap.context_limit if cap and cap.context_limit else self.max_context),
-            )
             lines.extend([
                 f"  [b #3fb950]•[/] Status:          [b #3fb950]Detected[/]",
                 f"  [b #58a6ff]•[/] Levels:          {', '.join(levels)}",
                 f"  [b #58a6ff]•[/] Active Level:    [b white]{active_reasoning}[/]",
-                f"  [b #58a6ff]•[/] Thinking Budget: [b #bc8cff]{budget:,} tokens[/]",
+                f"  [b #58a6ff]•[/] Sent:            [b #bc8cff]{level_note(self.provider or '', active_reasoning, cap) or 'no level'}[/]",
             ])
         else:
             lines.append("  [dim]• Status:          this model does not reason[/dim]")

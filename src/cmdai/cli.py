@@ -992,9 +992,14 @@ def main():
     parser.add_argument("--post", action="store_true", help="Post review comment to GitHub PR")
     parser.add_argument("--pr", default="", help="PR number for cmdai code --ci review")
     parser.add_argument("--install-launcher", action="store_true", help="Install global Windows PATH launcher")
+    parser.add_argument("--install-bash", action="store_true", help="Download Bash for the command tool (Windows)")
     args, unknown = parser.parse_known_args()
     # Out of the environment, or every command the agent starts would inherit it.
     args.token = args.token or os.environ.pop("CMDAI_SERVER_TOKEN", "")
+
+    if args.install_bash:
+        from cmdai.core.shell import install_bash
+        sys.exit(0 if install_bash() else 1)
 
     if args.install_launcher:
         install_global_launcher(silent=False)

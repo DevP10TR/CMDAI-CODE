@@ -19,7 +19,7 @@ from .engine import get_browser_engine
 
 
 _SHOTS_SUBAGENT_SYS = (
-    "You are an autonomous Screenshot Subagent operating an isolated headless browser.\n"
+    "You control a headless browser to take the screenshots a task asks for.\n"
     "On each step you receive the task, current URL, interactive elements `[1]..[N]`, "
     "captures collected so far, and the current page screenshot.\n"
     "Respond ONLY with ONE raw JSON object (no markdown fences, no extra prose):\n"
@@ -32,7 +32,7 @@ _SHOTS_SUBAGENT_SYS = (
     '"summary": "short summary of captured screenshots (required for shots_done)"}\n'
     "Rules:\n"
     "- Use `capture` with a crisp short `label` whenever you reach a requested page, modal, tab state, or viewport.\n"
-    "- Keep `full_page=false` by default for crisp readable viewport shots; ONLY set `full_page=true` if the user explicitly asks for the entire scrollable page.\n"
+    "- Set `full_page=true` only when the task asks for the whole scrollable page.\n"
     "- Use `click` / `open` / `type` / `set_viewport` between captures to reach each requested state or subpage.\n"
     "- Never capture duplicate unchanged views.\n"
     "- Call `shots_done` with `summary` once all requested screenshots have been captured."

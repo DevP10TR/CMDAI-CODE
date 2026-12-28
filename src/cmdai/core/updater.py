@@ -1004,6 +1004,10 @@ def run_cli_update(
         if key not in names:
             names.append(key)
 
+    # First, because a Windows without Bash usually has no git for the update either.
+    from .shell import install_bash
+    install_bash(lambda text: print(f"  {text}"))
+
     print("  Checking for updates...")
     offer = check_update(resolved, components=names or None, channels=channels)
     if offer.error:

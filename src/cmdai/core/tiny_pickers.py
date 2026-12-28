@@ -26,18 +26,14 @@ from prompt_toolkit.styles import Style
 
 from ..agent.verifier import detect_verify_commands
 from .capabilities import (
-    REASONING_EFFORT_MAP,
-    budget_for,
     clean_model_name,
     cycle_order,
-    effort_budget_field,
     get_model_capability,
-    is_local_provider,
     normalize_level,
 )
 from .file_kinds import color_for
 from .project_scope import compute_single_file_diff, list_safe_changed_files
-from .providers import PROVIDERS_CATALOG, fetch_remote_models, has_reasoning
+from .providers import PROVIDERS_CATALOG, fetch_remote_models, has_reasoning, level_note, wire_note
 
 try:
     from .providers import load_custom_providers
@@ -775,26 +771,7 @@ def get_thinking_capability_info(sess: Any) -> Tuple[str, str, str, Any, List[st
     if not levels:
         return eff_prov, eff_mod, disp_mod, cap, [], ""
 
-    context = cap.context_limit if cap else 0
-    style = cap.param_style if cap else ""
-    if is_local_provider(eff_prov) and context > 0:
-        max_b = budget_for(eff_prov, "max", context)
-        wire = f"reasoning tokens capped at {max_b:,} (model context: {context:,})"
-    elif style == "budget_tokens":
-        wire = "sends: thinking.budget_tokens - standard Anthropic Claude ladder"
-    elif style == "chat_template_kwargs":
-        wire = "sends: thinking_budget - standard reasoning ladder"
-    elif style == "reasoning_effort":
-        field = effort_budget_field(eff_prov)
-        if field == "__nested_reasoning__":
-            wire = "sends: reasoning.effort + reasoning.max_tokens"
-        elif field:
-            wire = f"sends: reasoning_effort + {field}"
-        else:
-            wire = "sends: reasoning_effort (OpenAI format: low / medium / high)"
-    else:
-        wire = "this model reasons on its own; no level is sent"
-    return eff_prov, eff_mod, disp_mod, cap, levels, wire
+    return eff_prov, eff_mod, disp_mod, cap, levels, wire_note(eff_prov, cap)
 
 
 def build_thinking_picker_app(
@@ -835,9 +812,6 @@ def build_thinking_picker_app(
             return [("class:dim", "  nothing matches")]
         sel = max(0, min(len(items) - 1, int(state["sel"])))
         state["sel"] = sel
-        style = cap.param_style if cap else ""
-        context = cap.context_limit if cap else 0
-
         frags: List[Tuple[str, str]] = []
         for idx, name in enumerate(items):
             is_sel = idx == sel
@@ -847,15 +821,9 @@ def build_thinking_picker_app(
             d_cls = "class:sel-dim" if is_sel else "class:dim"
             frags.append((n_cls, f"  {bullet}{name}"))
 
-            budget = budget_for(eff_prov, name, context)
-            if style == "reasoning_effort":
-                effort = REASONING_EFFORT_MAP.get(name, name)
-                extra = f"   effort: {effort}"
-                if budget:
-                    extra += f" ({budget:,} tokens)"
-                frags.append((d_cls, extra))
-            elif budget:
-                frags.append((d_cls, f"   {budget:,} tokens"))
+            note = level_note(eff_prov, name, cap)
+            if note:
+                frags.append((d_cls, f"   {note}"))
             if is_act:
                 frags.append(("class:sel-active" if is_sel else "class:active", "   current"))
             if idx < len(items) - 1:

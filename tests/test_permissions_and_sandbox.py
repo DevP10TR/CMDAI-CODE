@@ -62,7 +62,7 @@ def test_auto_mode_never_asks_inside_or_outside_workspace(tmp_path):
     assert runner.check_tool_permission("read", {"path": "../outside.py"}, "code") == "ask"
 
 
-def test_ask_tool_does_not_prompt_in_auto_mode(tmp_path):
+def test_ask_tool_asks_in_auto_mode(tmp_path):
     from cmdai.agent.tools import AgentContext
 
     asked = []
@@ -77,13 +77,13 @@ def test_ask_tool_does_not_prompt_in_auto_mode(tmp_path):
     ctx.mode = "auto"
     res = runner.execute_tool("ask", {"question": "A or B?", "options": "A|B"})
     assert res["success"] is True
-    assert "AUTO MODE" in res["answer"]
-    assert asked == []
+    assert res["answer"] == "Yes"
+    assert asked == ["A or B?"]
 
     ctx.mode = "code"
     ctx.permissions = {"ask": "allow"}
     assert runner.execute_tool("ask", {"question": "A or B?", "options": "A|B"})["answer"] == "Yes"
-    assert asked == ["A or B?"]
+    assert len(asked) == 2
 
 
 def test_auto_mode_respects_explicit_allow_and_deny_outside(tmp_path):

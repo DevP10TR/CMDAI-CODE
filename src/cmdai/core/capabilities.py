@@ -38,15 +38,10 @@ class ModelCapability:
 
 # --------------------------------------------------------------- levels
 
-# The one vocabulary. Providers spell their own levels differently - OpenCode
-# reports `xhigh`, APIs accept `high`, older CMDAI code used `xHigh` and two
-# pseudo-levels (`On`, `On (Reasoning)`) that were really just boolean
-# switches. Everything funnels through `normalize_levels` now, so no call site
-# builds a list by hand.
 THINKING_OFF = "off"
 
 # The one vocabulary. Providers spell their own levels differently - OpenCode
-# reports `xhigh`, APIs accept `high`, older CMDAI code used `xHigh` and two
+# reports `xhigh`, many APIs stop at `high`, older CMDAI code used `xHigh` and two
 # pseudo-levels (`On`, `On (Reasoning)`) that were really just boolean
 # switches. Everything funnels through `normalize_levels` now, so no call site
 # builds a list by hand.
@@ -56,7 +51,7 @@ THINKING_OFF = "off"
 # `none, minimal, low, medium, high, xhigh, max` - seven, of which `none` is the
 # disabled state we already call `off`. Collapsing `minimal` into `low` meant
 # sending a value the provider had told us about, as a value it had not.
-THINKING_LEVELS: Tuple[str, ...] = ("max", "extra", "high", "medium", "low", "minimal")
+THINKING_LEVELS: Tuple[str, ...] = ("max", "xhigh", "high", "medium", "low", "minimal")
 LEVEL_INTENSITY: Dict[str, int] = {name: i for i, name in enumerate(THINKING_LEVELS)}
 
 # Aliases seen in the wild, mapped onto the vocabulary above.
@@ -67,10 +62,10 @@ _LEVEL_ALIASES = {
     "on (reasoning)": "medium",
     "default": "medium",
     "minimal": "minimal",
-    "xhigh": "extra",
-    "x_high": "extra",
-    "xhigh ": "extra",
-    "very high": "extra",
+    "extra": "xhigh",        # our own name for it until December 2026
+    "x_high": "xhigh",
+    "x-high": "xhigh",
+    "very high": "xhigh",
     "max_": "max",
     "o1": "high",
 }
@@ -127,27 +122,14 @@ def cycle_order(levels: Any) -> List[str]:
 def clamp_effort(level: Any) -> str:
     """Canonical level -> what an OpenAI-compatible API will actually accept.
 
-    `extra` and `max` are vocabulary, not wire values: the API's top setting is
-    `high`. Sending them through verbatim is a 400. Anthropic's budget ladder
-    is numeric and needs no clamp, so this is only used on the effort path.
+    Many of them stop at `high` and answer 400 to `xhigh` and `max`.
     """
     name = normalize_level(level)
     if not name or name == THINKING_OFF:
         return "none"
-    if name in ("max", "extra"):
+    if name in ("max", "xhigh"):
         return "high"
     return name
-
-
-def to_variant_name(level: Any) -> str:
-    """Canonical level -> the spelling a given provider uses for it.
-
-    OpenCode names the same rung `xhigh`, which is where the `extra` name came
-    from. Only the OpenCode route needs this today, but keeping the mapping
-    here stops the alias table from being copied into a plugin.
-    """
-    name = normalize_level(level)
-    return "xhigh" if name == "extra" else name
 
 
 BUDGET_MAP = {
@@ -156,7 +138,7 @@ BUDGET_MAP = {
     "low": 2048,
     "medium": 8192,
     "high": 16384,
-    "extra": 32768,
+    "xhigh": 32768,
     "max": 64000,
 }
 
@@ -166,10 +148,8 @@ BUDGET_MAP = {
 # times coarser than where anyone actually works and four of the five rungs sat
 # where nobody would ever put them. Powers of two, anchored low.
 #
-# These go out on the budget paths - Anthropic's `budget_tokens`, a GGUF's
-# `thinking_budget`, a local server's `reasoning_budget_tokens`. On the effort
-# path they are what the level *means*, and a number only reaches the wire
-# where the provider has a field for one; see `EFFORT_BUDGET_PROVIDERS`.
+# These go out only to local models, and to the old Claude models that know no
+# level names; see `sent_budget`.
 
 # Canonical names only. Legacy spellings (`Medium`, `xHigh`, `On`) are not
 # accepted here: every read of a level goes through `normalize_level` first, so
@@ -180,21 +160,13 @@ REASONING_EFFORT_MAP = {
     "low": "low",
     "medium": "medium",
     "high": "high",
-    "extra": "high",
+    "xhigh": "high",
     "max": "high",
 }
 
-# Providers that take a token budget *as well as* an effort name, and the field
-# each one calls it.
-#
-# The effort path otherwise throws the number away: `high`, `extra` and `max`
-# all go out as the string `high`, so the budget shown in `/thinking` would be a
-# number that never left the machine. These are the providers where it can
-# actually go.
-#
-# `None` for everything else is deliberate, not laziness. OpenAI answers 400
-# "Unrecognized request argument" for a field it does not know, so a number
-# added everywhere would break the strict APIs to improve the local ones.
+# Servers on this machine that take a token budget next to the effort name, and
+# the field each one calls it. A provider reached through an API has its own
+# idea of what `low` or `high` costs, so it gets the name and nothing else.
 EFFORT_BUDGET_FIELDS: Dict[str, str] = {
     # llama.cpp reads `--reasoning-budget` off exactly this field, and vLLM and
     # sglang ignore it if they are not configured for it. OpenCode sends it to
@@ -204,19 +176,24 @@ EFFORT_BUDGET_FIELDS: Dict[str, str] = {
     "lmstudio": "reasoning_budget_tokens",
     "vllm": "reasoning_budget_tokens",
     "ollama": "reasoning_budget_tokens",
-    # OpenRouter documents `reasoning: { effort, max_tokens }` and honours the
-    # budget when the upstream model takes one.
-    "openrouter": "__nested_reasoning__",
 }
 
 
 def effort_budget_field(provider_id: str) -> str:
-    """The wire field for a budget on this provider, or "" for none.
-
-    "" means the number is ours only. The UI says so rather than printing a
-    figure that never left the process.
-    """
+    """The wire field for a budget on this provider, or "" for none."""
     return EFFORT_BUDGET_FIELDS.get(provider_id or "", "")
+
+
+def claude_thinks_adaptively(cap: Any) -> bool:
+    """Claude 4.6 and later: takes the level's name. Older ones know only a token budget."""
+    return "max" in (getattr(cap, "levels", None) or [])
+
+
+def sent_budget(provider_id: str, level: str, cap: Any) -> int:
+    """The token budget that goes out with this level, or 0 when only its name does."""
+    if not is_local_provider(provider_id) and (provider_id != "anthropic" or claude_thinks_adaptively(cap)):
+        return 0
+    return budget_for(provider_id, level, getattr(cap, "context_limit", 0) or 0)
 
 
 # ------------------------------------------------------------ local budgets
@@ -267,7 +244,7 @@ LOCAL_LEVEL_SHARES: Dict[str, float] = {
     "low": 0.10,
     "medium": 0.20,
     "high": 0.35,
-    "extra": 0.55,
+    "xhigh": 0.55,
     "max": 0.75,
 }
 
@@ -275,7 +252,7 @@ LOCAL_LEVEL_SHARES: Dict[str, float] = {
 # the one below it. `THINKING_LEVELS` is the other way round - it is the order
 # Ctrl+T walks - and walking that list while enforcing strict growth accepts
 # `max` and then rejects everything else for being smaller.
-_LOCAL_LADDER_ASCENDING = ("minimal", "low", "medium", "high", "extra", "max")
+_LOCAL_LADDER_ASCENDING = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 MAX_REASONING_BUDGET = 64000  # Anthropic Claude & OpenAI API maximum ceiling
@@ -303,7 +280,7 @@ def local_budgets(context: int, output_limit: int = 0) -> Dict[str, int]:
         ("low", 2048),
         ("medium", 8192),
         ("high", 16384),
-        ("extra", 32768),
+        ("xhigh", 32768),
         ("max", 64000),
     ]
 
@@ -1020,7 +997,7 @@ def forget_uncached_capabilities() -> int:
 # --------------------------------------------------------------- models.dev
 
 # A toggle is on or off, not a dial. Three rungs is the honest maximum for a
-# model that has no effort scale, and `extra`/`max` on such a model would be two
+# model that has no effort scale, and `xhigh`/`max` on such a model would be two
 # more names for the same request.
 _CATALOG_TOGGLE_LEVELS = ["low", "medium", "high"]
 
@@ -1050,7 +1027,7 @@ def catalog_levels(facts: Any) -> List[str]:
 
     The budget ceiling is applied to the **budget** path only, and that
     distinction is the whole reason this is not one filter over one list. On the
-    effort path no token count is ever sent - `max` and `extra` both travel as
+    effort path no token count is ever sent - `max` and `xhigh` both travel as
     `high` - so a model that publishes `max` and can emit 64000 tokens has that
     rung available whatever its output limit is. Clipping it would have removed
     a level the provider said exists, on the strength of a number that is not
@@ -1071,7 +1048,7 @@ def catalog_levels(facts: Any) -> List[str]:
     style = facts.param_style
 
     # A toggle is on or off. It has no dial to have steps on, so three rungs is
-    # as much as it can honestly mean and `extra`/`max` would be two more names
+    # as much as it can honestly mean and `xhigh`/`max` would be two more names
     # for the same request.
     if style == "chat_template_kwargs":
         return list(_CATALOG_TOGGLE_LEVELS)
@@ -1340,8 +1317,8 @@ def get_model_capability(
                 item.get("model_id", model_id),
                 thinking=item.get("thinking", False),
                 param_style=item.get("param_style", "none"),
-                levels=item.get("levels", []),
-                default_level=item.get("default_level", ""),
+                levels=normalize_levels(item.get("levels")),
+                default_level=normalize_level(item.get("default_level")),
                 max_budget=item.get("max_budget", 32768),
                 thinking_tags=tuple(item.get("thinking_tags", ("<think>", "</think>"))),
                 vision=cached_vis,

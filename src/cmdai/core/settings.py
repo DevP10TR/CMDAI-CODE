@@ -30,7 +30,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_handoffs": 0,
     },
     "generation": {
-        "temperature": 0.3,
+        # No temperature: every model keeps its own default until the user sets one.
         "top_p": 0.95,
         "max_tokens": 0,
         "repetition_penalty": 1.1,
@@ -41,8 +41,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "agent": {
         "enabled": True,
-        "max_iterations": 25,
         "auto_approve_readonly": True,
+        # Run the project's tests after the agent changed files. An empty
+        # test_command means: find the tests automatically.
+        "auto_tests": True,
+        "test_command": "",
     },
     "browser": {
         "enabled": False,
@@ -189,6 +192,10 @@ class SettingsManager:
                 was_hidden = ui.pop("hero_logo", "") == "hidden" and "start_logo" not in (data.get("ui") or {})
                 if was_hidden or ui.get("start_logo") != "hidden":
                     ui["start_logo"] = "hidden" if was_hidden else "classic"
+                # 0.3 used to be written here for everyone, without anybody choosing it.
+                gen = merged["generation"]
+                if gen.get("temperature") == 0.3 and not gen.get("temperature_set"):
+                    del gen["temperature"]
                 self._merge_shared_providers(merged)
                 return merged
             except Exception:
@@ -439,6 +446,14 @@ class SettingsManager:
             secret_store.write_json(self._SHARED_STORE_PATH, shared, private=bool(shared.get("api_keys")))
         except Exception:
             pass
+
+    def set_temperature(self, value: Optional[float]) -> None:
+        """Remember the user's temperature. None goes back to the model's default."""
+        gen = self.config.setdefault("generation", {})
+        gen.pop("temperature", None)
+        gen.pop("temperature_set", None)
+        if value is not None:
+            gen.update(temperature=float(value), temperature_set=True)
 
     def get_mode_permission_preset(self, mode: str) -> str:
         m = str(mode or "auto").lower()

@@ -5,13 +5,15 @@ the model, a saved session or a user typing in the TUI may use either separator
 style. ``os.path`` only understands the style of the host system, so a Windows
 path such as ``src\\app.py`` is one file name on Linux (and vice versa).
 
-Everything here is deliberately limited to separators: no drive-letter mapping,
-no filesystem access. Resolving and sandboxing paths stays in the caller.
+No filesystem access happens here. Resolving and sandboxing paths stays in the
+caller.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import tempfile
 from typing import Any, Optional
 
 
@@ -38,6 +40,18 @@ def normalize_separators(value: Any, sep: Optional[str] = None) -> str:
     if target == "/":
         return text.replace("\\", "/")
     return text.replace("/", "\\")
+
+
+def from_bash_path(value: str) -> str:
+    """Windows form of a path Git Bash prints: ``/c/x`` is ``C:/x``, ``/tmp`` the temp folder."""
+    if os.name != "nt":
+        return value
+    drive = re.match(r"/([A-Za-z])(?=/|$)", value)
+    if drive:
+        return f"{drive.group(1).upper()}:{value[2:] or '/'}"
+    if re.match(r"/tmp(?=/|$)", value):
+        return tempfile.gettempdir().replace("\\", "/") + value[4:]
+    return value
 
 
 def to_posix(value: Any) -> str:

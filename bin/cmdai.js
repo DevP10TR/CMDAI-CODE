@@ -65,6 +65,10 @@ function resolvePython() {
         { stdio: 'ignore', windowsHide: true }
     );
     if (voice.status !== 0) console.error('[!] Voice dictation is not available on this system. Everything else works.');
+    if (isWin) {
+        // Bash for the agent's commands; skipped when Git Bash is already there.
+        spawnSync(venvPython, [path.join(rootDir, 'cmdai.py'), '--install-bash'], { stdio: ['ignore', 2, 2], windowsHide: true });
+    }
     return venv;
 }
 

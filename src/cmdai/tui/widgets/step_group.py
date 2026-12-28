@@ -4,6 +4,7 @@ The rows stay mounted as siblings right below the line and are only hidden, so
 opening the line shows exactly what the chat showed while the agent worked.
 """
 
+import re
 from typing import Any, List, Optional
 
 from rich.text import Text
@@ -12,33 +13,36 @@ from textual.widgets import Static
 
 FOLDED_CLASS = "-folded"
 
-# tool name -> (verb, singular, plural)
+# tool name -> what the line says while it runs
 _KINDS = {
-    "command": ("ran", "command", "commands"),
-    "read": ("read", "file", "files"),
-    "ls": ("listed", "folder", "folders"),
-    "edit": ("edited", "file", "files"),
-    "write": ("wrote", "file", "files"),
-    "delete": ("deleted", "file", "files"),
-    "search": ("searched", "time", "times"),
-    "web": ("looked up", "page", "pages"),
-    "todo": ("updated", "plan", "plans"),
+    "command": "Running",
+    "read": "Reading",
+    "ls": "Listing",
+    "edit": "Editing",
+    "write": "Writing",
+    "delete": "Deleting",
+    "search": "Searching",
+    "web": "Looking up",
+    "todo": "Updating the plan",
+    "ask": "Waiting for your answer",
 }
+_CHANGES = ("edit", "write", "delete")
 _ALIASES = {
     **dict.fromkeys(("terminal", "shell", "bash", "cmd", "sh", "run_command", "exec", "powershell", "pwsh"), "command"),
     **dict.fromkeys(("grep", "glob"), "search"),
     **dict.fromkeys(("list", "dir", "tree", "list_dir", "list_directory"), "ls"),
+    **dict.fromkeys(("multi_edit", "multiedit"), "edit"),
     **dict.fromkeys(("todos", "todo_write", "todowrite", "update_todo", "update_todos", "plan"), "todo"),
     **dict.fromkeys(("webfetch", "fetch", "websearch", "web_search", "search_web"), "web"),
 }
-_OTHER = ("used", "tool", "tools")
-_DOING = {"ran": "Running", "read": "Reading", "listed": "Listing", "edited": "Editing", "wrote": "Writing",
-          "deleted": "Deleting", "searched": "Searching", "looked up": "Looking up", "used": "Using"}
+_ADDED, _REMOVED = "#6a9574", "#a87272"
+_WAITING = "#d29922"
+_COUNT_SUFFIX = re.compile(r" \([^()]*\)$")  # "main.js (120 lines)"
 
 
-def _kind(tool: Any) -> tuple:
+def _kind(tool: Any) -> str:
     name = str(tool.tool_name or "").lower().strip()
-    return _KINDS.get(_ALIASES.get(name, name), _OTHER)
+    return _ALIASES.get(name, name)
 
 
 class StepGroup(Static):
@@ -62,6 +66,8 @@ class StepGroup(Static):
         self._frame: int = 0
         self.active: bool = False  # the turn is still adding steps to this line
         self._last_doing: str = ""
+        self._background: int = 0
+        self._watch: Any = None
         # What the user chose by clicking; None follows the chat-wide state.
         self.user_folded: Optional[bool] = None
 
@@ -72,21 +78,47 @@ class StepGroup(Static):
     def apply(self, folded: bool, show_line: bool) -> None:
         self.folded = folded
         for row in self.rows:
-            # A closed line names the running step itself; background work keeps its row.
-            row.set_class(folded and not getattr(row, "is_backgrounded", False), FOLDED_CLASS)
+            row.set_class(folded, FOLDED_CLASS)
+            if not folded and hasattr(row, "flush_live_code"):
+                row.flush_live_code()
         self.styles.display = "block" if show_line or folded else "none"
+        self._show()
+
+    def in_background(self) -> int:
+        return sum(
+            bool(getattr(t, "tool_running", False) and getattr(t, "is_backgrounded", False)) for t in self.tools
+        )
+
+    def _show(self) -> None:
+        self._background = self.in_background()
         self.update(self.label())
+        # Such a command can end long after the turn, when nothing else redraws the line.
+        if self._background and self._watch is None and self.is_mounted:
+            self._watch = self.set_interval(1.0, self._check_background)
+
+    def _check_background(self) -> None:
+        if self.in_background() != self._background:
+            self._show()
+        if not self._background and self._watch is not None:
+            self._watch.stop()
+            self._watch = None
+
+    def on_mount(self) -> None:
+        self._show()
 
     def doing(self) -> str:
         """What the last step is doing right now, or nothing when all are done."""
         for tool in reversed(self.tools):
             if getattr(tool, "tool_running", False) and not getattr(tool, "is_backgrounded", False):
-                if _kind(tool)[0] == "updated":
-                    return "Updating the plan"
+                kind = _kind(tool)
+                if kind == "todo":
+                    return _KINDS[kind]
                 target = str(getattr(tool, "target", "") or "").split("\n")[0].strip()
                 if " " not in target:
                     target = target.replace("\\", "/").rstrip("/").split("/")[-1] or target
-                return f"{_DOING[_kind(tool)[0]]} {target or tool.tool_name}".strip()
+                if not target:
+                    target = "a file" if kind in _CHANGES else str(tool.tool_name)
+                return f"{_KINDS.get(kind, 'Using')} {target}"
         last = self.rows[-1] if self.rows else None
         return "Thinking" if last is not None and not getattr(last, "is_finished", True) else ""
 
@@ -94,59 +126,61 @@ class StepGroup(Static):
         self._frame = frame
         changed = active != self.active
         self.active = active
-        if self.folded and (active or changed):
-            self.update(self.label())
+        if self.folded and (active or changed) or self.in_background() != self._background:
+            self._show()
 
     def label(self) -> Text:
-        counts: dict = {}
+        tools = self.tools
+        files = set()
         added = removed = failed = 0
-        seconds = 0.0
-        for tool in self.tools:
-            if getattr(tool, "tool_running", False) and not getattr(tool, "is_backgrounded", False):
+        for tool in tools:
+            result = getattr(tool, "result_data", None)
+            result = result if isinstance(result, dict) else {}
+            if getattr(tool, "tool_running", False):
+                added += int(getattr(tool, "live_lines", 0) or 0)
+                continue
+            if getattr(tool, "has_error", False):
+                failed += 1
                 continue
             kind = _kind(tool)
-            counts[kind] = counts.get(kind, 0) + 1
-            failed += bool(getattr(tool, "has_error", False))
-            try:
-                seconds += float(str(getattr(tool, "elapsed_text", "") or "0").rstrip("s"))
-            except ValueError:
-                pass
-            result = getattr(tool, "result_data", None)
-            for entry in (result.get("diff_entries") or []) if isinstance(result, dict) else []:
+            if kind in _CHANGES:
+                target = _COUNT_SUFFIX.sub("", str(getattr(tool, "target", "") or "").strip())
+                files.add(target.replace("\\", "/").lower())
+            entries = result.get("diff_entries") or []
+            for entry in entries:
                 if len(entry) >= 2:
                     added += entry[1] == "add"
                     removed += entry[1] == "del"
-        words = ", ".join(
-            "updated the plan" if verb == "updated" else f"{verb} {n} {one if n == 1 else many}"
-            for (verb, one, many), n in counts.items()
-        )
+            if kind == "write" and not entries:
+                content = result.get("content")
+                added += len(content.splitlines()) if isinstance(content, str) else int(getattr(tool, "live_lines", 0) or 0)
         t = Text(no_wrap=True, overflow="ellipsis")
-        words = words[:1].upper() + words[1:]
+        steps = f"{len(tools)} step{'' if len(tools) == 1 else 's'}"
         doing = self.doing() if self.folded else ""
         if self.active and self.folded:
             # Between two calls the last step stays named, so the line never blinks.
-            doing = self._last_doing = doing or self._last_doing
+            moved = tools and getattr(tools[-1], "is_backgrounded", False)
+            doing = self._last_doing = doing or ("Thinking" if moved else self._last_doing)
         if doing:
             # What is done comes first and only grows; just the end changes.
             t.append("✻  " if self._frame % 2 else "⌬  ", style="#58a6ff")
-            t.append(f"{words}  ·  " if words else "", style="#8b949e")
+            t.append(f"{steps} · ", style="#8b949e")
             t.append(doing, style="#e6edf3")
         else:
-            t.append(f"{'⌬' if self.folded else '✻'}  {words}", style="#8b949e")
-        if added or removed:
-            t.append(f"  +{added}", style="#3fb950")
-            t.append(f" -{removed}", style="#f85149")
+            t.append(f"{'⌬' if self.folded else '✻'}  {steps}", style="#8b949e")
+            if files:
+                t.append(f" · {len(files)} file{'' if len(files) == 1 else 's'} changed", style="#8b949e")
+        background = self.in_background()
+        if background:
+            t.append(" · ", style="#8b949e")
+            t.append(f"{background} in background", style=_WAITING)
+        if added:
+            t.append(f"  +{added}", style=_ADDED)
+        if removed:
+            t.append(f"{' ' if added else '  '}-{removed}", style=_REMOVED)
         if failed:
-            t.append(f"  {failed} failed", style="#f85149")
-        if seconds >= 0.05 and self._show_elapsed():
-            t.append(f"  {seconds:.1f}s", style="dim #6e7681")
+            t.append(f"  {failed} failed", style=_REMOVED)
         return t
-
-    def _show_elapsed(self) -> bool:
-        try:
-            return bool((self.app.settings.config.get("ui") or {}).get("show_tool_elapsed", True))
-        except Exception:
-            return True
 
     def on_click(self, event: events.Click) -> None:
         event.stop()

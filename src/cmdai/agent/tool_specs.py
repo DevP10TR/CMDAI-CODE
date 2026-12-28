@@ -27,7 +27,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "write",
-        "description": "Create a new file or completely overwrite an existing file with the provided content.",
+        "description": "Write a whole file: a new one, or one you are replacing completely. Missing folders are created.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -39,7 +39,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "edit",
-        "description": "Surgically edit a file by replacing an exact snippet of existing text with new replacement text.",
+        "description": "Change part of an existing file by replacing an exact piece of its text.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -52,7 +52,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "multi_edit",
-        "description": "Atomically apply multiple {old, new} edits to a single file in one step.",
+        "description": "Make several replacements in one file at once; if one does not match, none is made.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -109,7 +109,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "code_search",
-        "description": "Search code symbols, functions, or classes using AST / indexing.",
+        "description": "Find where a function, class or other symbol is defined, using the code index.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -120,12 +120,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "command",
-        "description": "Execute a shell or terminal command in the workspace directory. Set background=true to run long commands asynchronously in the background.",
+        "description": "Run a Bash command or script in the workspace. Throwaway scripts can go inline with a heredoc.",
         "parameters": {
             "type": "object",
             "properties": {
-                "cmd": {"type": "string", "description": "Command line string to execute"},
-                "background": {"type": "boolean", "description": "Optional: set true to run in background without blocking"},
+                "cmd": {"type": "string", "description": "Bash command or multi-line script to execute"},
+                "background": {"type": "boolean", "description": "Run without blocking; only when the user asks for it"},
             },
             "required": ["cmd"],
         },
@@ -143,7 +143,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "bugs",
-        "description": "Run static analysis diagnostics, syntax verifications, and linter checks on workspace files.",
+        "description": "Check the whole project for syntax and linter errors.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -151,7 +151,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "todo",
-        "description": "Manage autonomous task checklist: 'set' replaces checklist, 'add' appends, 'done' marks complete.",
+        "description": "Keep the task checklist the user sees: 'set' replaces it, 'add' appends a step, 'done' marks one finished.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -167,7 +167,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "subagent",
         "description": (
             "Delegate a task to a subagent with its own context. Pass 'name' and 'task', "
-            "or 'subagents' to launch several at once."
+            "or 'subagents' to launch several at once. It cannot ask the user or start subagents, "
+            "and only you see its report."
         ),
         "parameters": {
             "type": "object",
@@ -199,7 +200,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "memory",
-        "description": "Save, list, remove, or clear persistent cross-session project memory entries (.cmdaicode/memory.md).",
+        "description": "Facts about this project kept between sessions (.cmdaicode/memory.md): add, list, remove or clear them.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -223,7 +224,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "screenshot",
         "description": (
-            "Take one screenshot of a URL, a local HTML file, a page section or an OS window. Does not need 'browser'."
+            "Take one screenshot of a URL, a local HTML file, a page section or an OS window. Use 'shots' for several views; neither needs 'browser'."
         ),
         "parameters": {
             "type": "object",
@@ -283,7 +284,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "vision",
-        "description": "Analyze an image file or screenshot using the active vision-capable model.",
+        "description": "Look at an image file; it is attached to your next request.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -295,7 +296,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "git_status",
-        "description": "Show concise read-only git branch and working tree status without using shell.",
+        "description": "Show the git branch and changed files.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -303,7 +304,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "git_diff",
-        "description": "Show read-only git diff for unstaged or staged changes, optionally scoped to a file path.",
+        "description": "Show the git diff of unstaged or staged changes.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -314,7 +315,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "browser",
-        "description": "Launch a subagent that opens a URL or a local HTML file (served automatically), clicks through it, checks console errors and returns one report.",
+        "description": "Launch a subagent that opens a URL or a local HTML file (served automatically), clicks through it, checks console errors and returns one report. A local file needs no server: pass its path as `url`.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -341,8 +342,20 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "ask",
+        "description": "Ask the user a question and wait for the answer. Pass `options` when there are clear choices.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "The question"},
+                "options": {"type": "string", "description": "Choices separated by |, e.g. 'SQLite|PostgreSQL'; the user can also type another answer"},
+            },
+            "required": ["question"],
+        },
+    },
+    {
         "name": "exit_plan_mode",
-        "description": "Hand off the completed implementation plan from Planner to the Coder model for execution.",
+        "description": "Hand the finished plan to the Coder model, which carries it out.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -353,7 +366,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "enter_plan_mode",
-        "description": "Hand control back from Coder to the Planner model when blocked, a verification failed twice, or a design decision is needed.",
+        "description": "Hand the work back to the Planner model when you are blocked, a check failed twice, or a design decision is needed.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -379,6 +392,7 @@ _TINY_CORE_TOOLS = frozenset({
     "command",
     "git_status",
     "git_diff",
+    "ask",
 })
 
 
@@ -422,11 +436,15 @@ def text_tool_instructions(tools: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def get_native_tool_schemas(mode: str = "auto", profile: str = "full", vision: Optional[bool] = None) -> List[Dict[str, Any]]:
+def get_native_tool_schemas(
+    mode: str = "auto", profile: str = "full", vision: Optional[bool] = None,
+    can_ask: bool = True,
+) -> List[Dict[str, Any]]:
     """Return list of standard JSON Schema tool objects formatted for OpenAI/OpenRouter/Anthropic API calls.
 
     ``vision=False`` removes the vision tool from the list: advertising it to a
     text-only model only makes it call a tool that answers with an error.
+    ``can_ask=False`` does the same with `ask` where nobody can answer.
     """
     mode_l = str(mode or "auto").strip().lower()
     prof_l = str(profile or "full").strip().lower()
@@ -446,6 +464,8 @@ def get_native_tool_schemas(mode: str = "auto", profile: str = "full", vision: O
         if prof_l == "tiny" and tname not in _TINY_CORE_TOOLS:
             continue
         if tname == "vision" and vision is False:
+            continue
+        if tname == "ask" and not can_ask:
             continue
         if tname == "exit_plan_mode" and mode_l != "orchestrator_plan":
             continue
@@ -472,21 +492,33 @@ def _esc_attr(val: Any) -> str:
     return _xml_escape(str(val or ""), {'"': "&quot;"})
 
 
+def _wrap_text(text: str) -> str:
+    """Tag body that `unwrap_text` turns back into exactly `text`."""
+    lead = "\n" if text.startswith(("\n", "\r\n")) else ""
+    return f"{lead}{text}\n" if text.endswith("\n") else lead + text
+
+
+def unwrap_text(body: str) -> str:
+    """File text from a tag body: drops the line breaks next to the tags, keeps indentation."""
+    return re.sub(r"\A\r?\n|\r?\n\Z", "", body)
+
+
 def format_tool_call_as_xml(tool_name: str, args: Dict[str, Any]) -> str:
     """Format tool call arguments into standard CMDAI XML tag for unified handling."""
     name = tool_name.lower().strip()
     if name == "write":
         path = _esc_attr(args.get("path", ""))
-        content = args.get("content", "")
+        content = _wrap_text(str(args.get("content") or ""))
         return f'<tool:write path="{path}">{content}</tool:write>'
     elif name == "edit":
         path = _esc_attr(args.get("path", ""))
         old = _esc_attr(args.get("old", ""))
-        new = args.get("new", "")
+        new = _wrap_text(str(args.get("new") or ""))
         return f'<tool:edit path="{path}" old="{old}">{new}</tool:edit>'
     elif name == "multi_edit":
         path = _esc_attr(args.get("path", ""))
-        edits_json = json.dumps(args.get("edits") or [], ensure_ascii=False)
+        edits = args.get("edits") or []
+        edits_json = edits if isinstance(edits, str) else json.dumps(edits, ensure_ascii=False)
         return f'<tool:multi_edit path="{path}">{edits_json}</tool:multi_edit>'
     elif name == "read":
         path = _esc_attr(args.get("path", ""))

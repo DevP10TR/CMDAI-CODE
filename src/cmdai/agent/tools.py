@@ -9,8 +9,9 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..core.lazy_import import lazy_module
-from ..core.path_utils import display_path, normalize_separators
-from .verifier import verify_code_syntax
+from ..core import shell
+from ..core.path_utils import display_path, from_bash_path, normalize_separators
+from .file_check import check_file
 from .test_runner import run_project_tests
 
 requests = lazy_module("requests")
@@ -25,6 +26,10 @@ class AgentContext:
         self.mode: str = "auto"
         self.pending_images: List[Dict[str, str]] = []
         self.on_before_file_modify: Optional[Callable[[str], None]] = None
+        # Lets the user stop a command that is still running.
+        self.is_aborted: Optional[Callable[[], bool]] = None
+        # Set by the runner: may the app run this command without asking?
+        self.may_run_silently: Optional[Callable[[str], bool]] = None
 
     @property
     def workdir(self) -> str:
@@ -39,7 +44,7 @@ class AgentContext:
     def resolve_path(self, path: str, *, allow_outside: bool = False) -> str:
         # Accept Windows and POSIX separators on every host. Without this a
         # path like ``src\\app.py`` is a single file name on Linux.
-        raw = normalize_separators(str(path or "").strip())
+        raw = normalize_separators(from_bash_path(str(path or "").strip()))
         root_real = os.path.realpath(self.workdir)
         if not raw or raw == ".":
             return os.path.normpath(self.workdir)
@@ -263,23 +268,6 @@ def _build_diff_entries(
     return diff_entries
 
 
-def _read_bytes_or_none(path: str) -> Optional[bytes]:
-    """Current file content, or None when the file does not exist yet."""
-    if not os.path.isfile(path):
-        return None
-    with open(path, "rb") as f:
-        return f.read()
-
-
-def _restore_file(path: str, previous: Optional[bytes]) -> None:
-    """Undo a rejected change: put the old bytes back, or remove a new file."""
-    if previous is None:
-        os.remove(path)
-        return
-    with open(path, "wb") as f:
-        f.write(previous)
-
-
 def _finalize_file_edit(
     ctx: AgentContext,
     full_path: str,
@@ -292,43 +280,14 @@ def _finalize_file_edit(
         except Exception:
             pass
 
-    previous = _read_bytes_or_none(full_path)
     with open(full_path, "w", encoding="utf-8") as f:
         f.write(new_content)
-
-    is_valid, verify_err = verify_code_syntax(full_path, new_content)
-    if not is_valid:
-        _restore_file(full_path, previous)
-        return {
-            "success": False,
-            "error": f"Syntax verification failed: {verify_err}",
-            "path": ctx.rel_path(full_path),
-            "verification": "FAILED",
-            "verification_error": verify_err,
-        }
-
-    test_res: Dict[str, Any] = {"has_tests": False, "passed": True, "skipped": True}
-    test_status = ""
-
-    res_dict: Dict[str, Any] = {
+    return {
         "success": True,
         "path": ctx.rel_path(full_path),
         "diff_entries": diff_entries,
-        "verification": "OK",
-        "verification_error": "",
-        "test_result": test_res,
+        "file_check": check_file(full_path, new_content, ctx),
     }
-    try:
-        from .lsp_client import run_file_diagnostics, format_diagnostics_summary
-        diags = run_file_diagnostics(full_path, ctx.workdir)
-        if diags:
-            res_dict["diagnostics"] = format_diagnostics_summary(diags)
-    except Exception:
-        pass
-
-    if test_status:
-        res_dict["test_status"] = test_status
-    return res_dict
 
 
 def tool_edit(
@@ -404,45 +363,15 @@ def tool_write(ctx: AgentContext, path: str, content: str) -> Dict[str, Any]:
             except Exception:
                 pass
         os.makedirs(os.path.dirname(full_path) or ".", exist_ok=True)
-        previous = _read_bytes_or_none(full_path)
         with open(full_path, "w", encoding="utf-8") as f:
             f.write(content)
-
-        is_valid, verify_err = verify_code_syntax(full_path, content)
-        if not is_valid:
-            _restore_file(full_path, previous)
-            return {
-                "success": False,
-                "error": f"Syntax verification failed: {verify_err}",
-                "path": ctx.rel_path(full_path),
-                "verification": "FAILED",
-                "verification_error": verify_err,
-            }
-
-        test_res = {"has_tests": False, "passed": True, "skipped": True}
-        test_status = ""
-
-        res_dict = {
+        return {
             "success": True,
             "path": ctx.rel_path(full_path),
             "lines": len(content.splitlines()),
             "content": content,
-            "verification": "OK",
-            "verification_error": "",
-            "test_result": test_res,
+            "file_check": check_file(full_path, content, ctx),
         }
-        try:
-            from .lsp_client import run_file_diagnostics, format_diagnostics_summary
-            diags = run_file_diagnostics(full_path, ctx.workdir)
-            if diags:
-                res_dict["diagnostics"] = format_diagnostics_summary(diags)
-        except Exception:
-            pass
-
-        if test_status:
-            res_dict["test_status"] = test_status
-        return res_dict
-
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -621,8 +550,11 @@ def tool_command(
     background: bool = False,
     detach_check: Optional[Callable[[], bool]] = None,
     on_output: Optional[Callable[[str], None]] = None,
+    is_aborted: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     from .tasks import BackgroundTaskManager
+    if not shell.find_bash():
+        return {"success": False, "cmd": cmd, "error": shell.MISSING_BASH}
     active_cwd = getattr(ctx, "current_cwd", None) or ctx.workdir
     if not os.path.isdir(active_cwd):
         active_cwd = ctx.workdir
@@ -654,10 +586,6 @@ def tool_command(
     log_path = os.path.join(temp_dir, f"cmdai_fg_{_uuid.uuid4().hex[:8]}.log")
     log_file = open(log_path, "w+b")
 
-    creation_flags = 0
-    if os.name == "nt":
-        creation_flags = 0x08000000
-
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["NO_COLOR"] = "1"
@@ -668,15 +596,13 @@ def tool_command(
 
     try:
         try:
-            proc = subprocess.Popen(
+            proc = shell.popen(
                 cmd,
-                shell=True,
                 cwd=active_cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
-                creationflags=creation_flags,
             )
         except Exception as e:
             log_file.close()
@@ -699,20 +625,15 @@ def tool_command(
                     "cmd": cmd,
                     "message": f"Command moved to background as {adopted['task_id']}.",
                 }
-            if time.time() - start > timeout:
-                try:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2)
-                    except Exception:
-                        proc.kill()
-                except Exception:
-                    pass
+            stopped = is_aborted is not None and is_aborted()
+            if stopped or time.time() - start > timeout:
+                shell.kill_tree(proc)
                 log_file.flush()
                 log_file.seek(0)
                 out = _decode_log_bytes(log_file.read())
                 log_file.close()
-                return {"success": False, "cmd": cmd, "error": f"Command timed out after {timeout}s", "stdout": out}
+                return {"success": False, "cmd": cmd, "stdout": out,
+                        "error": "Stopped by the user." if stopped else f"Command timed out after {timeout}s"}
             try:
                 # Returns the moment the command ends, unlike a fixed sleep.
                 proc.wait(timeout=0.1)
@@ -736,7 +657,7 @@ def tool_command(
         for sub_cmd in re.split(r"&&|;", cmd):
             m_cd = re.match(r"^\s*cd(?:\s+/d)?\s+([^\r\n]+)$", sub_cmd.strip(), flags=re.IGNORECASE)
             if m_cd:
-                target_dir = m_cd.group(1).strip().strip('"\'')
+                target_dir = from_bash_path(m_cd.group(1).strip().strip('"\''))
                 new_cwd = target_dir if os.path.isabs(target_dir) else os.path.normpath(os.path.join(active_cwd, target_dir))
                 if os.path.isdir(new_cwd):
                     active_cwd = new_cwd

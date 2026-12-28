@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import ast
 import asyncio
 import json
@@ -29,15 +30,25 @@ from rich.padding import Padding
 from rich.text import Text
 
 from ..agent.render import render_command_output, render_edit_diff_opencode, render_tool_header
-from ..agent.runner import AgentRunner, _strip_xml_tool_calls_clean, get_agent_system_prompt
+from ..agent.runner import INTRO, AgentRunner, _strip_xml_tool_calls_clean, get_agent_system_prompt
 from ..agent.tool_specs import get_native_tool_schemas
 from ..agent.tools import AgentContext
 from ..agent.verifier import detect_verify_commands, run_verify_command
+from . import shell
+from .nudges import (
+    EMPTY_AFTER_THINKING,
+    EMPTY_AFTER_TOOLS,
+    ONLY_ANNOUNCED,
+    REPEATED_CALL_STOP,
+)
+from .auto_tests import AutoTests
+from .headless import _STALL_NUDGE, _STALL_STOP, _turn_signature
 from .agent_loop import append_tool_turn_messages, call_model_step, execute_tool_batch, is_premature_intent_stop
 from .capabilities import clean_model_name, cycle_order, get_model_capability, normalize_level
 from .checkpoints import CheckpointManager
 from .path_utils import normalize_separators
 from .project_scope import is_unsafe_global_dir
+from .environment import environment_block
 from .providers import PROVIDERS_CATALOG
 from .releases import get_display_version
 from .resource_limits import (
@@ -48,7 +59,6 @@ from .resource_limits import (
 )
 from .sessions import SessionManager, clean_title_from_prompt
 from .settings import get_settings
-from .system_prompts import get_active_system_prompt
 from .tiny_pickers import (
     _provider_display_name,
     pick_checkpoint_inline,
@@ -465,6 +475,7 @@ class TinySession:
         self.ctx = AgentContext(workdir=self.workdir)
         self.ctx.mode = self.mode
         self.ctx.session_id = self.session_id
+        self.ctx.is_aborted = lambda: self.abort_requested
 
         self.mcp_client = None
         try:
@@ -536,15 +547,14 @@ class TinySession:
 
     def _ensure_system_prompt(self) -> None:
         native = self.resolve_effective_model()[0] not in ("local_gguf", "localllmapi")
-        custom = get_active_system_prompt(self.settings.config)
-        cache_key = f"{self.mode}|{native}|{self.workdir}|{custom}"
+        cache_key = f"{self.mode}|{native}|{self.workdir}"
         if self._cached_base_prompt[0] == cache_key and self._cached_base_prompt[1]:
             sys_prompt = self._cached_base_prompt[1]
         else:
             mode_note = (
-                "PLAN MODE (READ-ONLY): Do NOT call write, edit, multi_edit, or command. Inspect files and produce a clear plan."
+                "read-only: look at the files and write a plan; writing, editing and commands are not available."
                 if self.mode == "plan"
-                else "EXECUTION MODE: You may inspect, write, edit, and run commands to complete the task."
+                else "you can read, write, edit and run commands."
             )
             read_only_tools_doc = (
                 '  - <tool:ls path="." />\n'
@@ -552,7 +562,8 @@ class TinySession:
                 '  - <tool:search query="text" path="." />\n'
                 '  - <tool:read path="relative/file.py" lines="1-120" />\n'
                 '  - <tool:git_status />\n'
-                '  - <tool:git_diff path="file.py" />'
+                '  - <tool:git_diff path="file.py" />\n'
+                '  - <tool:ask question="Question to user" options="Option 1|Option 2" />'
             )
             write_tools_doc = (
                 '\n  - <tool:write path="file.py">full content</tool:write>\n'
@@ -565,19 +576,19 @@ class TinySession:
             tools_doc = (
                 "Call the provided functions directly.\n\n"
                 if native
-                else "Invoke tools directly using these exact XML tags (do NOT use JSON tool-call syntax):\n"
+                else "Invoke tools directly using these exact XML tags (not JSON tool calls):\n"
                 f"{read_only_tools_doc}{write_tools_doc}\n\n"
             )
             sys_prompt = (
-                f"{custom or 'You are CMDAI CODE (tiny), a focused terminal coding agent.'}\n"
-                f"Current working directory: {self.workdir}\n"
+                f"{INTRO}\n\n"
+                f"{environment_block(self.workdir, self.session_id)}\n\n"
                 f"Mode: {self.mode} — {mode_note}\n\n"
                 f"{tools_doc}"
                 "Rules:\n"
-                "- Do NOT stop at saying you will check/inspect something — call the tool immediately.\n"
-                "- Request independent reads and searches together in one response.\n"
-                "- Read files before editing; make surgical edits and verify changes when appropriate.\n"
-                "- Keep final answers concise, accurate, and grounded in observed tool output."
+                "- Independent tool calls go in one response.\n"
+                "- Follow the style of the surrounding code. Add no comments to code unless the user asks for them.\n"
+                "- Changes you did not make may be the user's work: look before you delete or overwrite them.\n"
+                "- Use `ask` when a decision belongs to the user."
             )
             self._cached_base_prompt = (cache_key, sys_prompt)
         if self.pinned_files:
@@ -886,7 +897,7 @@ class TinySession:
         self,
         user_prompt: str,
         *,
-        max_turns: int = 16,
+        max_turns: int = 0,
         completion_fn: Optional[Callable[[str, str, List[Dict[str, Any]]], Tuple[str, str]]] = None,
         on_live_stream: Optional[Callable[[str], None]] = None,
         on_live_tool: Optional[Callable[[Optional[Tuple[str, str, float]]], None]] = None,
@@ -894,7 +905,10 @@ class TinySession:
         on_approve_tool: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
         emit_scrollback: Optional[Callable[[Any], None]] = None,
     ) -> str:
-        """Run a complete agent turn with streaming output, checkpointing, and tool execution."""
+        """Run a complete agent turn with streaming output, checkpointing, and tool execution.
+
+        ``max_turns=0`` means no limit.
+        """
         self.abort_requested = False
         self._ensure_system_prompt()
         if self.mode != "plan" and not is_unsafe_global_dir(self.workdir):
@@ -911,6 +925,7 @@ class TinySession:
         eff_prov, eff_mod, disp_mod = self.resolve_effective_model()
         api_key = self.settings.get_api_key(eff_prov) or ""
         gen_params = dict(self.settings.config.get("generation") or {})
+        gen_params["session_id"] = self.session_id
         if self.thinking_level:
             gen_params["reasoning_level"] = self.thinking_level
         native_tools = (
@@ -929,10 +944,26 @@ class TinySession:
         final_committed = False
         turn_scrollback_emitted = False
         api_error_aborted = False
+        auto_tests = AutoTests(
+            self.workdir, self.settings.config, lambda: self.abort_requested,
+            on_start=lambda cmd: _on_tool_start("command", str({"cmd": cmd})),
+            on_finish=lambda cmd, res: _on_tool_finish("command", str({"cmd": cmd}), res),
+            may_run=lambda cmd: self.runner.may_run_command(cmd, ask=False) and (
+                self.mode != "code" or on_approve_tool is None or on_approve_tool("command", {"cmd": cmd})),
+        )
+        step_limit = max_turns
+        last_step_mark, same_steps = "", 0
 
-        for _step in range(max_turns):
+        for _step in itertools.count():
             if self.abort_requested:
                 break
+            if step_limit and _step >= max_turns:
+                # Failing tests are always handed back, so they lift the step limit.
+                feedback = auto_tests.finish()
+                if not feedback:
+                    break
+                self.messages.append({"role": "user", "content": feedback})
+                max_turns += step_limit
 
             buf: List[str] = []
             emitted_len = 0
@@ -1023,7 +1054,7 @@ class TinySession:
                     on_live_thinking(True)
 
             def _on_token(tok: str) -> None:
-                nonlocal emitted_len, in_tool, printed_header, stream_tool_start
+                nonlocal emitted_len, in_tool, printed_header, stream_tool_start, pre_tool_emitted
                 buf.append(tok)
                 joined = "".join(buf)
                 if in_tool:
@@ -1148,6 +1179,7 @@ class TinySession:
                 on_thinking=_on_thinking,
                 is_aborted=lambda: self.abort_requested,
                 completion_fn=completion_fn,
+                on_tool_call=self.runner.early_tools(),
             )
             _finish_thinking_block()
             if live_mode and on_live_tool is not None:
@@ -1178,7 +1210,7 @@ class TinySession:
             if not tool_calls and not clean_text and not self.abort_requested:
                 if (
                     empty_recovery_nudges < 2
-                    and _step < max_turns - 1
+                    and (not step_limit or _step < max_turns - 1)
                     and (tools_run > 0 or (_think and str(_think).strip()))
                 ):
                     empty_recovery_nudges += 1
@@ -1190,11 +1222,7 @@ class TinySession:
                     self.messages.append({
                         "role": "user",
                         "content": (
-                            "Narzędzia zostały już wykonane. Napisz teraz pełną, konkretną odpowiedź dla użytkownika "
-                            "na podstawie ich wyników (lub wywołaj kolejne narzędzie <tool:...>, jeśli potrzebujesz przeczytać plik)."
-                            if tools_run > 0
-                            else "Zakończyłeś myślenie, ale nie wygenerowałeś odpowiedzi ani wywołania narzędzia. "
-                            "Wyemituj teraz tag <tool:...> lub udziel pełnej odpowiedzi."
+                            EMPTY_AFTER_TOOLS if tools_run > 0 else EMPTY_AFTER_THINKING
                         ),
                     })
                     continue
@@ -1224,7 +1252,7 @@ class TinySession:
                 if (
                     not self.abort_requested
                     and consecutive_intent_nudges < 2
-                    and _step < max_turns - 1
+                    and (not step_limit or _step < max_turns - 1)
                     and is_premature_intent_stop(
                         clean_text,
                         user_prompt,
@@ -1237,8 +1265,7 @@ class TinySession:
                     self.messages.append({
                         "role": "user",
                         "content": (
-                            "Nie zatrzymuj się na samej zapowiedzi — wywołaj teraz odpowiednie narzędzie "
-                            "(np. ls, read, search, edit, write, command) i wykonaj ten krok od razu."
+                            ONLY_ANNOUNCED
                         ),
                     })
                     continue
@@ -1253,8 +1280,15 @@ class TinySession:
                         self.transcript_events.append({"kind": "prose", "text": clean_text, "pad": (1, 0, 0, 2)})
                         emit_scrollback(Padding(Text(clean_text), (1, 0, 0, 2)))  # type: ignore[misc]
                         final_committed = True
+                feedback = auto_tests.finish()
+                if feedback:
+                    self.messages.append({"role": "user", "content": feedback})
+                    max_turns = _step + 1 + step_limit
+                    final_committed = False
+                    continue
                 break
             consecutive_intent_nudges = 0
+            auto_tests.before_tools(tool_calls)
 
             tool_results = execute_tool_batch(
                 self.runner,
@@ -1274,6 +1308,15 @@ class TinySession:
                 strip_fn=_strip_xml_tool_calls_clean,
                 format_fn=self.runner.format_tool_result_for_llm,
             )
+            # The same calls with the same results: nothing moves any more.
+            step_mark = _turn_signature(tool_results)
+            same_steps = same_steps + 1 if step_mark == last_step_mark else 1
+            last_step_mark = step_mark
+            if same_steps == _STALL_NUDGE:
+                self.messages.append({"role": "user", "content": f"[System: {REPEATED_CALL_STOP}]"})
+            elif same_steps >= _STALL_STOP:
+                self.console.print("\n  [dim]Stopped: the agent kept repeating the same step.[/]")
+                break
 
         if api_error_aborted:
             return ""
@@ -1284,6 +1327,9 @@ class TinySession:
             if final_text and not final_committed:
                 self.transcript_events.append({"kind": "prose", "text": final_text, "pad": (1, 0, 0, 2)})
                 emit_scrollback(Padding(Text(final_text), (1, 0, 0, 2)))  # type: ignore[misc]
+            if auto_tests.summary:
+                self.transcript_events.append({"kind": "prose", "text": auto_tests.summary, "pad": (1, 0, 0, 2)})
+                emit_scrollback(Padding(Text(auto_tests.summary), (1, 0, 0, 2)))  # type: ignore[misc]
             self.transcript_events.append({
                 "kind": "footer",
                 "disp_mod": disp_mod,
@@ -1292,6 +1338,8 @@ class TinySession:
             })
             emit_scrollback(footer_line)  # type: ignore[misc]
         else:
+            if auto_tests.summary:
+                self.console.print(f"\n  {auto_tests.summary}", markup=False)
             self.console.print(footer_line)
 
         self.session_manager.save_session(
@@ -1526,6 +1574,7 @@ def _build_inline_app(
         "stream_text": "",
         "active_tool": None,
         "approval": None,
+        "question": None,
         "spin_idx": 0,
     }
     buf = Buffer(history=history, multiline=False)
@@ -1684,7 +1733,23 @@ def _build_inline_app(
                 return True
             return dec == "y"
 
+        def _on_ask(question: str, options: List[str]) -> str:
+            ev = threading.Event()
+            asked = {"text": question, "options": list(options or []), "event": ev, "answer": ""}
+            turn_state["active_tool"] = None
+            turn_state["question"] = asked
+            try:
+                loop.call_soon_threadsafe(app.invalidate)
+                while not ev.wait(0.15):
+                    if sess.abort_requested or not app.is_running:
+                        break
+            finally:
+                turn_state["question"] = None
+            _emit_scrollback(loop, f"  [bold]?[/] {escape_markup(question)}\n    [dim]{escape_markup(asked['answer'] or 'no answer')}[/]")
+            return str(asked["answer"])
+
         def _worker() -> None:
+            sess.runner.ask_handler = _on_ask
             try:
                 sess.run_turn(
                     prompt_text,
@@ -1759,6 +1824,7 @@ def _build_inline_app(
             return False
         return bool(
             turn_state.get("approval")
+            or turn_state.get("question")
             or turn_state.get("active_tool")
             or str(turn_state.get("stream_text") or "").strip("\r\n")
             or turn_state.get("is_thinking")
@@ -1793,6 +1859,16 @@ def _build_inline_app(
                 ("class:meta-dim", "   ←→ · Enter"),
             ])
             return frags_a
+        asked = turn_state.get("question")
+        if asked:
+            frags_q: List[Tuple[str, str]] = [
+                ("class:appr-bar", "  │  "), ("class:mode-plan", "Question  "), ("class:appr-title", asked["text"]),
+            ]
+            for number, option in enumerate(asked["options"], 1):
+                frags_q += [("", "\n"), ("class:appr-bar", "  │  "), ("class:appr-sub", f"{number}. {option}")]
+            hint = "Type a number or your own answer · Enter" if asked["options"] else "Type your answer · Enter"
+            frags_q += [("", "\n"), ("class:appr-bar", "  │  "), ("class:meta-dim", f"{hint} · Esc skips")]
+            return frags_q
         active_tool = turn_state.get("active_tool")
         if active_tool:
             t_name, t_target, t_start = active_tool
@@ -2003,6 +2079,17 @@ def _build_inline_app(
             sel = max(0, min(2, int(appr.get("sel", 0))))
             _resolve_approval(("y", "a", "n")[sel], event)
             return
+        asked = turn_state.get("question")
+        if asked:
+            text = buf.text.strip()
+            if not text:
+                return
+            buf.reset()
+            options = asked["options"]
+            asked["answer"] = options[int(text) - 1] if text.isdecimal() and 0 < int(text) <= len(options) else text
+            asked["event"].set()
+            event.app.invalidate()
+            return
         if turn_state["busy"]:
             return
         kind, rlen, items = _matches()
@@ -2067,6 +2154,10 @@ def _build_inline_app(
     def _on_escape(event) -> None:
         if turn_state.get("approval"):
             _resolve_approval("n", event)
+            return
+        if turn_state.get("question"):
+            turn_state["question"]["event"].set()
+            event.app.invalidate()
             return
         if turn_state["busy"]:
             sess.abort_requested = True
@@ -2186,6 +2277,8 @@ def run_tiny_cli(
 ) -> int:
     """Run the interactive inline `cmdai code --tiny` REPL with persistent bottom input."""
     console = Console(highlight=False)
+    if not shell.find_bash():
+        console.print(shell.MISSING_BASH, style="yellow", markup=False)
     sess = TinySession(
         workdir=workdir,
         provider=provider,

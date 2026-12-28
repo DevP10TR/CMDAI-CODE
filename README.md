@@ -109,7 +109,7 @@ cd CMDAI-CODE
 | **Safe edits** | Review changes in `/diff`, go back with `/checkpoints`, and run checks with `/verify`. |
 | **Side chat** | Ask about the code next to the main conversation, without interrupting it. |
 | **Voice** | Dictate with `F2` using local Whisper, or Groq, OpenAI and OVH. Recording stops after 3 seconds of silence. |
-| **Context and memory** | Pin files, keep project notes, use `AGENTS.md`, and pick or write a system prompt with `/system`. |
+| **Context and memory** | Pin files, keep project notes, and write your own rules for the agent in `AGENTS.md` with `/rules`. |
 | **MCP and browser** | Connect external tools over Model Context Protocol, and let the agent inspect a running web app with `/browser`. |
 | **Sessions** | Searchable history with automatic titles. `/sleep` pauses the screen while the agents keep working. |
 
@@ -162,7 +162,6 @@ cmdai code --help            list everything
 | :--- | :--- |
 | `/hf` | Find and download `.gguf` models from Hugging Face |
 | `/mode` | Switch between `auto`, `plan` and `code` |
-| `/system` | Choose or write a system prompt |
 | `/memory`, `/rules` | Project notes and `AGENTS.md` instructions |
 | `/worktree` | Work in a separate Git worktree |
 | `/verify` | Run syntax and project checks |

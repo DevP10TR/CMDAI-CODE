@@ -153,6 +153,33 @@ def split_markdown_blocks(text: str) -> Tuple[List[str], str]:
     return completed, tail
 
 
+def stable_length(text: str, at_least: int) -> int:
+    """Length of a leading part that later text cannot change any more, or 0.
+
+    It ends at an empty line outside of code blocks and unfinished tags, once
+    ``at_least`` characters are reached.
+    """
+    if len(text) <= at_least:
+        return 0
+    pos = 0
+    fence = ""
+    for line in text.splitlines(keepends=True):
+        if not line.endswith("\n"):
+            return 0
+        pos += len(line)
+        m = _FENCE_RE.match(line.rstrip("\r\n"))
+        if m and not fence:
+            fence = m.group(1)
+        elif m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+            fence = ""
+        elif not fence and pos >= at_least and not line.strip() and pos < len(text):
+            after = text[pos:pos + 1]
+            # An indented line still belongs to the list above it.
+            if after not in (" ", "\t", "\n", "\r") and text.count("<tool", 0, pos) <= text.count("</tool", 0, pos):
+                return pos
+    return 0
+
+
 def close_open_fence(tail: str) -> str:
     """Temporarily close an unclosed fenced code block for flicker-free streaming."""
     if not tail:
