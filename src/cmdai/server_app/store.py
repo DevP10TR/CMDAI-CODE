@@ -195,12 +195,12 @@ class SessionStore:
                 rec = self._sessions.get(session_id)
                 if rec is None:
                     return
-                while idx >= len(rec.events) and rec.status not in terminal:
+                while idx >= len(rec.events) and not (rec.status in terminal and rec.done_event.is_set()):
                     self._cond.wait(timeout=timeout)
                     rec = self._sessions.get(session_id)
                     if rec is None:
                         return
-                    if idx >= len(rec.events) and rec.status not in terminal:
+                    if idx >= len(rec.events) and not (rec.status in terminal and rec.done_event.is_set()):
                         # Emit nothing on idle timeout wakeup; loop keeps waiting.
                         continue
                 if idx < len(rec.events):
@@ -208,7 +208,7 @@ class SessionStore:
                     idx = len(rec.events)
                 else:
                     batch = []
-                finished = rec.status in terminal and idx >= len(rec.events)
+                finished = rec.status in terminal and rec.done_event.is_set() and idx >= len(rec.events)
 
             for item in batch:
                 yield item
