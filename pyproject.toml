@@ -3,42 +3,23 @@ requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cmdai-code"
+name = "cmdai-server"
 version = "1.0.0"
-description = "CMDAI CODE - autonomous terminal coding agent for Windows"
+description = "CMDAI CODE Server - standalone headless agent server and CLI runner"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "CMDAI CODE Source-Available License 2.0 (see LICENSE)" }
 authors = [{ name = "DevP10TR" }]
 dependencies = [
-  "textual>=0.70.0",
-  "rich>=13.0.0",
-  "requests>=2.31.0",
-  "pydantic>=2.0.0",
-  "psutil>=5.9.0",
-  "pynacl>=1.5.0",
-  "keyring>=24.0.0",
-  "gguf>=0.10.0",
   "fastapi>=0.110.0",
   "uvicorn>=0.27.0",
-  "websockets>=12.0",
-  "pywinpty>=2.0.0; sys_platform == 'win32'",
-]
-
-[project.optional-dependencies]
-voice = [
-  "sounddevice>=0.4.6",
-  "faster-whisper>=1.0.0",
-  # Newer releases have no builds for Python 3.10.
-  "av<17; python_version < '3.11'",
-  "onnxruntime<1.24; python_version < '3.11'",
+  "pydantic>=2.0.0",
+  "requests>=2.31.0",
+  "psutil>=5.9.0",
 ]
 
 [project.scripts]
-cmdai = "cmdai.cli:main"
-
-[project.urls]
-Homepage = "https://github.com/DevP10TR/CMDAI-CODE"
+cmdai-code-server = "cmdai.server_app.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,47 +1,15 @@
-﻿param(
-    [switch]$Local,
-    # Which part to install: cli (terminal app), web (Rust web UI) or all.
-    # Installed components are skipped - this never reinstalls what is present.
-    [ValidateSet("cli", "web", "all")]
-    [string]$Component = "all",
-    # Release channel: main (stable) or demo (beta).
-    [ValidateSet("main", "demo")]
-    [string]$Channel = "main"
+﻿<#
+.SYNOPSIS
+    Installer for CMDAI CODE Server (standalone headless server).
+.DESCRIPTION
+    Works both locally inside the cloned repo and via:
+    irm https://raw.githubusercontent.com/DevP10TR/CMDAI-CODE/cmdai-code-server/install.ps1 | iex
+#>
+param(
+    [string]$InstallDir = "$env:USERPROFILE\.cmdai-code-server",
+    [string]$Branch = "cmdai-code-server",
+    [switch]$NoPath
 )
-
-# Channel -> branch map per component (mirrors cmdai.core.components).
-$BranchCli = $Channel
-# The web UI lives on one dedicated branch holding only the web code.
-$BranchWeb = "web"
-$ZipBase   = "https://github.com/DevP10TR/CMDAI-CODE/archive/refs/heads"
-
-function Test-WebBuilt {
-    param([string]$Dir)
-    $exe = Join-Path $Dir "web\target\release\cmdai-web.exe"
-    return (Test-Path $exe)
-}
-
-function Install-WebComponent {
-    param([string]$Dir, [string]$Branch)
-    if (Test-WebBuilt -Dir $Dir) {
-        Write-Host "  [=] Web UI already installed - skipping."
-        return $true
-    }
-    Write-Host "  [>] Installing Web UI ($Branch)..."
-    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
-    if (-not $cargo) {
-        Write-Host "  [!] Rust/cargo not found. Install Rust to build the Web UI," -ForegroundColor Yellow
-        Write-Host "      or run: cmdai code --web  (it prints the exact command)." -ForegroundColor Yellow
-        return $false
-    }
-    # The web branch holds only the web code: pull it into web/, leaving the
-    # rest of the working tree (the CLI) untouched.
-    & git -C $Dir fetch origin $Branch --quiet 2>$null
-    & git -C $Dir checkout "origin/$Branch" -- web 2>$null
-    $manifest = Join-Path $Dir "web\Cargo.toml"
-    & cargo build --release --locked --manifest-path $manifest
-    return (Test-WebBuilt -Dir $Dir)
-}
 
 $ErrorActionPreference = "Stop"
 
@@ -51,12 +19,13 @@ try {
 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-# ANSI colors
+# ANSI colors (matches CMDAI CODE main installer)
 $ESC = [char]27
 $C_LOGO  = "$ESC[97m$ESC[38;2;255;255;255m"  # Bright White (#ffffff)
 $C_FILL  = "$ESC[94m$ESC[38;2;88;166;255m"   # Bright Blue (#58a6ff)
 $C_EMPTY = "$ESC[90m$ESC[38;2;72;79;88m"     # Dark Gray (#484f58)
 $C_PCT   = "$ESC[97m$ESC[38;2;255;255;255m"  # Bright White (#ffffff)
+$C_MUTED = "$ESC[90m$ESC[38;2;139;148;158m"  # Muted Gray (#8b949e)
 $C_RESET = "$ESC[0m"
 
 # Unicode glyphs
@@ -70,10 +39,13 @@ $G_BL = [string][char]0x255A # ╚
 $G_F  = [string][char]0x2593 # ▓ (Filled)
 $G_E  = [string][char]0x2591 # ░ (Empty)
 
-$script:FirstRender = $true
+$script:StartPos = $null
 
 function Render-Progress {
-    param([int]$Percent)
+    param(
+        [int]$Percent,
+        [string]$Status = ""
+    )
     if ($Percent -gt 100) { $Percent = 100 }
     if ($Percent -lt 0) { $Percent = 0 }
 
@@ -88,10 +60,12 @@ function Render-Progress {
     $barLine = "${C_FILL}${barFilled}${C_EMPTY}${barEmpty}${C_RESET}  ${C_PCT}${pctStr}${C_RESET}"
 
     $l1 = " ${C_LOGO}" + ($G_B * 5) + $G_TR + "    " + ($G_B * 5) + $G_TR + "${C_RESET}"
-    $l2 = "${C_LOGO}" + ($G_B * 2) + $G_TL + ($G_H * 3) + $G_BR + "   " + ($G_B * 2) + $G_TL + ($G_H * 3) + $G_BR + "${C_RESET}"
+    $l2 = "${C_LOGO}" + ($G_B * 2) + $G_TL + ($G_H * 3) + $G_BR + "   " + ($G_B * 2) + $G_TL + ($G_H * 3) + $G_BR + "${C_RESET}   ${C_FILL}SERVER${C_RESET}"
     $l3 = "${C_LOGO}" + ($G_B * 2) + $G_V + "       " + ($G_B * 2) + $G_V + "${C_RESET}        $barLine"
     $l4 = "${C_LOGO}" + $G_BL + ($G_B * 5) + $G_TR + "   " + $G_BL + ($G_B * 5) + $G_TR + "${C_RESET}"
     $l5 = " ${C_LOGO}" + $G_BL + ($G_H * 4) + $G_BR + "    " + $G_BL + ($G_H * 4) + $G_BR + "${C_RESET}"
+    $paddedStatus = $Status.PadRight(48)
+    $l6 = "  ${C_MUTED}${paddedStatus}${C_RESET}"
 
     try {
         if ($Host.UI.RawUI) {
@@ -111,15 +85,36 @@ function Render-Progress {
     [Console]::WriteLine($l3)
     [Console]::WriteLine($l4)
     [Console]::WriteLine($l5)
+    [Console]::WriteLine("")
+    [Console]::WriteLine($l6)
 }
 
-# 1. Check Python
+function Invoke-Quiet {
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [Parameter(Mandatory = $true)][string[]]$Args
+    )
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $Exe @Args 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    return @{
+        Code   = $code
+        Output = ($output | Out-String).Trim()
+    }
+}
+
+# 1. Check Python 3.10+
 $pyCmd = $null
 foreach ($cmd in @("python", "py")) {
     try {
         $ver = & $cmd -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
         if ($LASTEXITCODE -eq 0 -and $ver) {
-            $parts = $ver.Split('.')
+            $parts = $ver.Split(".")
             if ([int]$parts[0] -ge 3 -and [int]$parts[1] -ge 10) {
                 $pyCmd = $cmd
                 break
@@ -130,157 +125,94 @@ foreach ($cmd in @("python", "py")) {
 
 if (-not $pyCmd) {
     Write-Host ""
-    Write-Host "Error: Python 3.10 or newer is required." -ForegroundColor Red
-    Write-Host "Install Python from https://www.python.org/downloads/ and check 'Add Python to PATH'." -ForegroundColor Yellow
+    Write-Host "  Error: Python 3.10 or newer is required." -ForegroundColor Red
+    Write-Host "  Install Python from https://www.python.org/downloads/ and check 'Add Python to PATH'." -ForegroundColor Yellow
     exit 1
 }
 
-Render-Progress -Percent 5
+Render-Progress -Percent 5 -Status "Checking environment..."
 
-# Target directory
-if ($Local) {
-    $installDir = $PSScriptRoot
+# 2. Locate local repo or clone branch cmdai-code-server
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { "" }
+if ($scriptDir -and (Test-Path (Join-Path $scriptDir "pyproject.toml"))) {
+    $repoDir = $scriptDir
+    Render-Progress -Percent 25 -Status "Using local directory..."
 } else {
-    $installDir = Join-Path $env:LOCALAPPDATA "cmdai-code"
-    if (-not (Test-Path $installDir)) {
-        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    }
-
-    Render-Progress -Percent 20
-
-    # Download the ZIP for the selected channel branch
-    $zipUrl = "$ZipBase/$BranchCli.zip"
-    $zipFile = Join-Path $env:TEMP "cmdai-$BranchCli.zip"
-
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zipFile -UseBasicParsing
-
-    Render-Progress -Percent 45
-
-    # Extract ZIP
-    $extractTemp = Join-Path $env:TEMP "cmdai-extract-$([System.Guid]::NewGuid().ToString('N'))"
-    Expand-Archive -Path $zipFile -DestinationPath $extractTemp -Force
-    Remove-Item -Path $zipFile -Force -ErrorAction SilentlyContinue
-
-    $extractedFolder = Get-ChildItem -Path $extractTemp | Where-Object { $_.PSIsContainer } | Select-Object -First 1
-    if ($extractedFolder) {
-        Copy-Item -Path "$($extractedFolder.FullName)\*" -Destination $installDir -Recurse -Force
-    }
-    Remove-Item -Path $extractTemp -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-Render-Progress -Percent 60
-
-# 2. Virtual environment setup
-$venvDir = Join-Path $installDir ".venv"
-$venvPython = Join-Path $venvDir "Scripts\python.exe"
-
-if (-not (Test-Path $venvPython)) {
-    & $pyCmd -m venv $venvDir 2>$null
-}
-
-if (-not (Test-Path $venvPython)) {
-    Write-Host ""
-    Write-Host "Error: could not create a Python environment in $venvDir." -ForegroundColor Red
-    exit 1
-}
-
-Render-Progress -Percent 75
-
-# 3. Install dependencies: exact versions, each file checked against its SHA-256
-$lockFile = Join-Path $installDir "requirements.lock"
-if (-not (Test-Path $lockFile)) {
-    Write-Host ""
-    Write-Host "Error: requirements.lock is missing in $installDir. Nothing more was installed." -ForegroundColor Red
-    exit 1
-}
-& $venvPython -m pip install --require-hashes -r $lockFile --quiet --disable-pip-version-check
-if ($LASTEXITCODE -ne 0) {
-    Write-Host ""
-    Write-Host "Error: installing the dependencies failed (see above). CMDAI CODE is not ready to use." -ForegroundColor Red
-    exit 1
-}
-# Voice dictation is optional
-$voiceNote = $null
-$voiceFile = Join-Path $installDir "requirements-voice.lock"
-if (Test-Path $voiceFile) {
-    & $venvPython -m pip install --require-hashes -r $voiceFile --quiet --disable-pip-version-check 2>$null
-    if ($LASTEXITCODE -ne 0) { $voiceNote = "Voice dictation is not available on this system. Everything else works." }
-}
-
-Render-Progress -Percent 80
-
-# 3b. Bash for the agent's commands (skipped when Git Bash is already there)
-$bashNote = $null
-& $venvPython (Join-Path $installDir "cmdai.py") --install-bash | Out-Null
-if ($LASTEXITCODE -ne 0) { $bashNote = "Bash was not installed, so the agent cannot run commands yet. Run: cmdai code --install-bash" }
-
-Render-Progress -Percent 88
-
-# 4. Create directories & default config
-foreach ($dir in @("models", "logs", "cache", "app\sessions")) {
-    $targetPath = Join-Path $installDir $dir
-    if (-not (Test-Path $targetPath)) {
-        New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
-    }
-}
-
-$cfgFile = Join-Path $installDir "config.json"
-$cfgExample = Join-Path $installDir "config.example.json"
-if (-not (Test-Path $cfgFile) -and (Test-Path $cfgExample)) {
-    Copy-Item -Path $cfgExample -Destination $cfgFile -Force
-}
-
-# 4b. Web UI component (only when missing)
-if ($Component -eq "web" -or $Component -eq "all") {
-    Install-WebComponent -Dir $installDir -Branch $BranchWeb | Out-Null
-}
-
-Render-Progress -Percent 100
-Start-Sleep -Milliseconds 350
-
-# 5. The `cmdai` command. PATH is changed only after a yes.
-# For unattended installs set CMDAI_ADD_TO_PATH to yes or no.
-$binDir = Join-Path $installDir "bin"
-if (-not $Local) {
-    if (-not (Test-Path $binDir)) {
-        New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-    }
-    $cmdaiCmd = Join-Path $binDir "cmdai.cmd"
-    $cmdaiContent = "@echo off`r`n`"$installDir\cmdai code.bat`" %*"
-    [System.IO.File]::WriteAllText($cmdaiCmd, $cmdaiContent, [System.Text.Encoding]::ASCII)
-}
-
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$onPath = (-not $Local) -and (($userPath -split ";") -contains $binDir)
-if (-not $onPath) {
-    $answer = $env:CMDAI_ADD_TO_PATH
-    if (-not $answer) {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host ""
-        Write-Host "  To run 'cmdai' in any terminal, its folder has to be on your user PATH."
-        try { $answer = Read-Host "  Add it to PATH? [y/N]" } catch { $answer = "n" }
+        Write-Host "  Error: Git is required to clone $Branch." -ForegroundColor Red
+        exit 1
     }
-    if ("$answer".Trim() -match "^(y|yes|t|tak)$") {
-        if ($Local) {
-            & $venvPython (Join-Path $installDir "cmdai.py") --install-launcher
-        } else {
-            $newPath = if ($userPath) { "$binDir;$userPath" } else { $binDir }
-            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-            $env:Path = "$binDir;$env:Path"
-        }
-        $onPath = $true
+    $repoDir = $InstallDir
+    if (Test-Path (Join-Path $repoDir ".git")) {
+        Render-Progress -Percent 20 -Status "Updating repository ($Branch)..."
+        $r = Invoke-Quiet -Exe "git" -Args @("-C", $repoDir, "fetch", "origin", $Branch, "--quiet")
+        if ($r.Code -ne 0) { Write-Host "`n$($r.Output)" -ForegroundColor Red; exit 1 }
+        $r = Invoke-Quiet -Exe "git" -Args @("-C", $repoDir, "checkout", $Branch, "--quiet")
+        if ($r.Code -ne 0) { Write-Host "`n$($r.Output)" -ForegroundColor Red; exit 1 }
+        $r = Invoke-Quiet -Exe "git" -Args @("-C", $repoDir, "pull", "--ff-only", "origin", $Branch, "--quiet")
+        if ($r.Code -ne 0) { Write-Host "`n$($r.Output)" -ForegroundColor Red; exit 1 }
+    } else {
+        Render-Progress -Percent 20 -Status "Downloading CMDAI CODE Server ($Branch)..."
+        $r = Invoke-Quiet -Exe "git" -Args @("clone", "--branch", $Branch, "--single-branch", "--quiet", "https://github.com/DevP10TR/CMDAI-CODE.git", $repoDir)
+        if ($r.Code -ne 0) { Write-Host "`n$($r.Output)" -ForegroundColor Red; exit 1 }
+    }
+    Render-Progress -Percent 30 -Status "Repository ready."
+}
+
+# 3. Create .venv and install lightweight server dependencies
+$venvDir = Join-Path $repoDir ".venv"
+$venvPython = Join-Path $venvDir "Scripts\python.exe"
+$venvScripts = Join-Path $venvDir "Scripts"
+
+if (-not (Test-Path $venvPython)) {
+    Render-Progress -Percent 50 -Status "Creating virtual environment..."
+    $r = Invoke-Quiet -Exe $pyCmd -Args @("-m", "venv", $venvDir)
+    if ($r.Code -ne 0) {
+        Write-Host ""
+        Write-Host "  Failed to create virtual environment: $($r.Output)" -ForegroundColor Red
+        exit 1
     }
 }
 
-# 6. Done. Nothing starts by itself.
+Render-Progress -Percent 75 -Status "Installing server packages..."
+$r = Invoke-Quiet -Exe $venvPython -Args @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-e", $repoDir)
+if ($r.Code -ne 0) {
+    Write-Host ""
+    Write-Host "  pip install failed:" -ForegroundColor Red
+    Write-Host "$($r.Output)" -ForegroundColor Red
+    exit 1
+}
+
+# 4. Register User PATH automatically so `cmdai-code-server` works in terminal
+Render-Progress -Percent 95 -Status "Configuring PATH..."
+$onPath = $false
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$alreadyInPath = $userPath -and (($userPath -split ";") -contains $venvScripts)
+if (-not $NoPath) {
+    if (-not $alreadyInPath) {
+        $newPath = if ($userPath) { "$venvScripts;$userPath" } else { $venvScripts }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    }
+    if (-not (($env:Path -split ";") -contains $venvScripts)) {
+        $env:Path = "$venvScripts;$env:Path"
+    }
+    $onPath = $true
+} else {
+    $onPath = $alreadyInPath
+}
+
+Render-Progress -Percent 100 -Status "Done."
+
+# 5. Summary (matches CMDAI CODE main installer)
 Write-Host ""
-Write-Host "  CMDAI CODE is installed in $installDir"
-if ($bashNote) { Write-Host "  $bashNote" -ForegroundColor Yellow }
-if ($voiceNote) { Write-Host "  $voiceNote" -ForegroundColor Yellow }
+Write-Host "  CMDAI CODE Server is installed in $repoDir"
 if ($onPath) {
-    Write-Host "  Open a new terminal in your project and run: cmdai code"
+    Write-Host "  Open a new terminal and run: cmdai-code-server start"
 } else {
     Write-Host "  PATH was not changed. Start it with:"
-    Write-Host "    & `"$installDir\cmdai code.bat`""
+    Write-Host "    & `"$venvScripts\cmdai-code-server.exe`" start"
 }
+Write-Host "  Run a task:   cmdai-code-server run `"your prompt`""
+Write-Host "  Update later: cmdai-code-server update"
 Write-Host ""
