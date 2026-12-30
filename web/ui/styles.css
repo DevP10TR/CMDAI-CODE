@@ -4266,6 +4266,16 @@ p.mx-sub {
   flex-direction: column;
   gap: 12px;
 }
+.browser-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.browser-summary-head strong { font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-summary-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.browser-summary-tags .cap-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.browser-summary-tags .cap-tag.red { background: var(--accent-red-soft); border-color: transparent; color: var(--accent-red); }
+.browser-summary-text { font-size: 13.2px; line-height: 1.6; color: var(--text-primary); overflow-x: auto; overflow-wrap: anywhere; }
+.browser-summary-fold { border: 1px solid var(--border-hairline); border-radius: var(--r-sm); background: var(--bg-app); overflow: hidden; flex-shrink: 0; }
+.browser-summary-fold summary { cursor: pointer; padding: 8px 12px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.browser-summary-fold ol { margin: 0; padding: 2px 14px 10px 32px; font-size: 12.2px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.browser-summary-fold li.bad { color: var(--accent-red); }
 .browser-omnibox-input {
   flex: 1;
   min-width: 0;
@@ -4299,7 +4309,7 @@ p.mx-sub {
   flex: 1;
   min-height: 0;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   padding: 10px;
   overflow: auto;

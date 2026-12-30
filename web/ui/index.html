@@ -9,7 +9,7 @@
   <meta name="theme-color" id="meta-theme-color" content="#f4f5f7" />
   <title>CMDAI CODE</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2318181b'/%3E%3Cg transform='translate(4.6 4.6) scale(.95)' fill='none' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20.6 7L12 2L3.4 7V17L12 22L20.6 17' stroke='%23fff'/%3E%3Cpath d='M16 10L12 7.7L8.2 9.9V14.1L12 16.3L16 14' stroke='%233b82f6'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/styles.css?v=20261227b" />
+  <link rel="stylesheet" href="/styles.css?v=20261230a" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" crossorigin="anonymous" />
   <script defer src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js" crossorigin="anonymous"></script>
@@ -1345,6 +1345,13 @@
                 </div>
                 <input id="set-browser-enabled" type="checkbox" class="toggle-check" />
               </div>
+              <div class="ag-card-row">
+                <div>
+                  <div class="ag-row-title">Browser Thinking</div>
+                  <div class="ag-row-desc">How much the model thinks while it uses the browser or takes screenshots.</div>
+                </div>
+                <select id="set-browser-thinking" class="glass-select" aria-label="Browser thinking"><option value="low">Low</option><option value="off">Off</option><option value="chat">Same as chat</option></select>
+              </div>
             </div>
           </div>
 
@@ -1856,7 +1863,7 @@
 
   <script type="module" src="/editor.js?v=20261226l"></script>
   <script type="module" src="/map.js?v=20261122x"></script>
-  <script type="module" src="/app.js?v=20261228a"></script>
+  <script type="module" src="/app.js?v=20261230a"></script>
   <!-- Centered /loop Timer Modal (top-level so it opens outside Settings) -->
   <div id="loop-modal" class="modal-overlay" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.62);align-items:center;justify-content:center;">
     <div class="ag-card-group" style="width:400px;max-width:92vw;padding:18px;background:var(--bg-elevated,#161b22);border:1px solid rgba(255,255,255,0.12);border-radius:12px;">

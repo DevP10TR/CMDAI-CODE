@@ -7079,6 +7079,7 @@ function applyGeneralSettingsToModal(gs) {
   setVal("set-compact-at", gs.auto_compact_threshold ?? 97);
   setChk("set-trim-history", gs.trim_history !== false);
   setChk("set-browser-enabled", Boolean(gs.browser_enabled));
+  setVal("set-browser-thinking", gs.browser_thinking || "low");
   setChk("set-auto-update", Boolean(gs.auto_update));
   setChk("set-rail", localStorage.getItem("cmdai_session_rail") !== "0");
 
@@ -7879,6 +7880,7 @@ function bindEvents() {
     "set-compact-at": "auto_compact_threshold",
     "set-trim-history": "trim_history",
     "set-browser-enabled": "browser_enabled",
+    "set-browser-thinking": "browser_thinking",
     "set-auto-update": "auto_update",
     "set-enable-anim": "enable_thinking_animation",
     "set-editor-fontsize": "font_size",
@@ -7889,7 +7891,7 @@ function bindEvents() {
       const el = e.target;
       const text = el.value.trim();
       if (el.type !== "checkbox" && !text) return applyGeneralSettingsToModal(state.bootstrap?.general_settings || {});
-      saveSetting({ [field]: el.type === "checkbox" ? el.checked : field === "shell" ? text : Number(text) });
+      saveSetting({ [field]: el.type === "checkbox" ? el.checked : ["shell", "browser_thinking"].includes(field) ? text : Number(text) });
     });
   });
   document.querySelectorAll("#settings-overlay .seg-switch .seg-btn").forEach((btn) => btn.addEventListener("click", () => {
@@ -9243,20 +9245,29 @@ function applyBrowserState(st) {
   if (sumCard) {
     sumCard.classList.toggle("hidden", !sumObj);
     if (sumObj) {
-      const stepsHtml = (sumObj.steps || []).map((s) => `<li>${escapeHtml(s)}</li>`).join("");
+      const listHtml = (title, items, bad) => items.length
+        ? `<details class="browser-summary-fold"><summary>${title} (${items.length})</summary><ol>${items.map((s) => `<li${bad || / failed\b/.test(s) ? ' class="bad"' : ""}>${escapeHtml(s)}</li>`).join("")}</ol></details>`
+        : "";
+      const errCount = Number(sumObj.console_errors || 0);
+      const stepCount = Number(sumObj.steps_count || 0);
+      const sumKey = JSON.stringify([sumObj.url, sumObj.elapsed, stepCount, sumObj.summary]);
+      if (sumCard.dataset.key === sumKey) return applyBrowserConsole(st, consBadge, consList);
+      sumCard.dataset.key = sumKey;
       sumCard.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:14px;color:var(--text-primary);">${escapeHtml(sumObj.title || sumObj.url || "Browser Session Complete")}</strong>
+        <div class="browser-summary-head">
+          <strong>${escapeHtml(sumObj.title || sumObj.url || "Browser session")}</strong>
           <button id="btn-browser-sum-reopen" class="ed-action-btn compact" type="button">Reopen URL</button>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        <div class="browser-summary-tags">
+          ${sumObj.failed ? '<span class="cap-tag red">Failed</span>' : ""}
           <span class="cap-tag">${escapeHtml(sumObj.model || "Browser Agent")}</span>
-          <span class="cap-tag">${Number(sumObj.steps_count || 0)} steps</span>
+          <span class="cap-tag">${stepCount} step${stepCount === 1 ? "" : "s"}</span>
           <span class="cap-tag">${Number(sumObj.elapsed || 0)}s</span>
-          <span class="cap-tag">${Number(sumObj.console_errors || 0)} errors</span>
+          <span class="cap-tag${errCount ? " red" : ""}">${errCount} error${errCount === 1 ? "" : "s"}</span>
         </div>
-        <div style="font-size:13px;line-height:1.6;color:var(--text-primary);white-space:pre-wrap;">${escapeHtml(sumObj.summary || "")}</div>
-        ${stepsHtml ? `<details style="border:1px solid var(--border-hairline);border-radius:8px;padding:6px 10px;background:var(--bg-app);"><summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);">Steps Performed (${(sumObj.steps || []).length})</summary><ol style="margin:6px 0 2px 18px;font-family:var(--font-mono);font-size:11.3px;color:var(--text-secondary);">${stepsHtml}</ol></details>` : ""}
+        <div class="browser-summary-text">${formatMd(sumObj.summary || "")}</div>
+        ${listHtml("Steps", sumObj.steps || [], false)}
+        ${listHtml("Errors on the page", sumObj.errors || [], true)}
       `;
       document.getElementById("btn-browser-sum-reopen")?.addEventListener("click", () => {
         if (urlInp && sumObj.url) urlInp.value = sumObj.url;
@@ -9310,6 +9321,10 @@ function applyBrowserState(st) {
     }
   }
 
+  applyBrowserConsole(st, consBadge, consList);
+}
+
+function applyBrowserConsole(st, consBadge, consList) {
   if (consBadge) {
     const errs = Number(st.console_errors || 0);
     consBadge.textContent = errs === 1 ? "1 error" : `${errs} errors`;
