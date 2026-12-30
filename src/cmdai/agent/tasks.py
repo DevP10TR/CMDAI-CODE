@@ -348,6 +348,19 @@ class BackgroundTaskManager:
             self.subagents[sid]["status"] = status
             self.subagents[sid]["result"] = result
 
+    def mark_subagent_done(self, sid: str) -> None:
+        """Its own work has ended, but its report comes with the rest of the batch.
+
+        The status stays "running" until then: a finished status sends the
+        report to the lead agent, and there is no report yet.
+        """
+        if sid in self.subagents:
+            self.subagents[sid]["done"] = True
+
+    def is_subagent_working(self, sid: str) -> bool:
+        s = self.subagents.get(sid)
+        return bool(s and s.get("status") == "running" and not s.get("done"))
+
     def cancel_subagent(self, sid: str) -> bool:
         """Cancel a running subagent immediately."""
         s = self.subagents.get(sid)
@@ -393,7 +406,7 @@ class BackgroundTaskManager:
                 "session_id": str(s.get("session_id") or ""),
                 "role": s["role"],
                 "task": s["task"],
-                "status": s["status"],
+                "status": "finished" if s.get("done") and s["status"] == "running" else s["status"],
                 "elapsed": round(time.time() - s["start_time"], 1),
                 "background": bool(s.get("background", False)),
                 "team": str(s.get("team") or s.get("team_name") or ""),

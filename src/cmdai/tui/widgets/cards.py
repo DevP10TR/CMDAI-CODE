@@ -816,6 +816,23 @@ class AssistantTurnCard(FreezableTurn, Vertical):
         allow_concurrent: bool = False,
         announced: bool = False,
     ) -> ToolBlock:
+        """Show a tool row. Calls of one answer run in turn: rows after the one that starts now wait."""
+        block = self._add_tool(tool_name, target, started_at, allow_concurrent, announced)
+        if not announced:
+            block.begin()
+            for other in self.tool_blocks:
+                if other is not block and other.announced and other.tool_running:
+                    other.hold()
+        return block
+
+    def _add_tool(
+        self,
+        tool_name: str,
+        target: str,
+        started_at: Optional[float] = None,
+        allow_concurrent: bool = False,
+        announced: bool = False,
+    ) -> ToolBlock:
         """Show a tool row, reusing the one already drawn for the same call.
 
         ``announced`` marks a row built from the model's stream before the call
@@ -2238,11 +2255,9 @@ class ToolBlock(Vertical):
     }
 
     def is_step(self) -> bool:
-        """Whether this row may be folded away. Subagents and summaries stay visible."""
+        """Whether this row may be folded away. Summaries stay visible."""
         name = (self.tool_name or "").lower().strip()
-        return not self.subagent_role and name not in (
-            "subagent", "spawn_subagent", "task", "summarizing", "summarize", "compact", "context_compact"
-        )
+        return name not in ("summarizing", "summarize", "compact", "context_compact")
 
     def is_tool_expandable(self) -> bool:
         if getattr(self, "subagent_role", ""):
@@ -2355,6 +2370,8 @@ class ToolBlock(Vertical):
         self._original_details: Optional[Text] = None
         self._is_mouse_hovered: bool = False
         self.announced: bool = False
+        self._begun: bool = False
+        self._held_at: float = 0.0
         self._stream_call_idx: Optional[Any] = None
         self._spinner_idx = 0
         self._spinner_timer = None
@@ -2377,6 +2394,9 @@ class ToolBlock(Vertical):
         # the subagent chat.
         self.subagent_role: str = ""
         self.subagent_status: str = "running"
+        self.subagent_team: str = ""
+        self._report_pending: bool = False
+        self._last_hidden_check: float = 0.0
         self.subagent_index: int = 1
         self.subagent_total: int = 1
         self.subagent_goal: str = ""
@@ -2532,14 +2552,48 @@ class ToolBlock(Vertical):
             self.shift_horizontal(6)
             event.stop()
 
+    @property
+    def waiting(self) -> bool:
+        """The call is written but another tool runs first."""
+        return bool(self._held_at and self.tool_running)
+
+    def hold(self) -> None:
+        """Stop the clock until this call has its turn."""
+        if not self._held_at and not self._begun:
+            self._held_at = time.time()
+
+    def begin(self) -> None:
+        """The call runs from now on. The time it waited is not its own."""
+        if self._begun:
+            return
+        self._begun = True
+        now = time.time()
+        if self._held_at:
+            self.start_time += now - self._held_at
+            self._held_at = 0.0
+            self.update_header()
+        self.created_at = now
+
     def _start_spinner(self) -> None:
         def _tick():
             if not self.tool_running:
                 self._stop_spinner()
                 return
-            # Hidden team member blocks don't need spinner redraws on the main UI thread.
-            if self.styles.display == "none":
+            if self.waiting:
+                # Calls that only look around take turns too fast to say so.
+                if time.time() - self._held_at >= 0.5:
+                    self.elapsed_text = ""
+                    self.bg_hint_widget.styles.display = "none"
+                    self.update_header()
                 return
+            # A hidden row is not redrawn, but it still has to notice that its
+            # background work ended: the line above it counts that work.
+            hidden = self.styles.display == "none"
+            if hidden:
+                now_h = time.monotonic()
+                if now_h - self._last_hidden_check < 1.0:
+                    return
+                self._last_hidden_check = now_h
             elapsed = time.time() - self.start_time
             tl = (self.tool_name or "").lower()
             if getattr(self, "is_backgrounded", False) and (self.subagent_role or tl in ("subagent", "task")):
@@ -2616,6 +2670,8 @@ class ToolBlock(Vertical):
                         return
                 except Exception:
                     pass
+            if hidden and not self.subagent_team:
+                return
             if tl in ("read", "file_read", "ls", "grep", "search", "glob") and elapsed > 20.0:
                 self.finish({"result": f"(Completed in {elapsed:.1f}s)"})
                 return
@@ -2895,6 +2951,7 @@ class ToolBlock(Vertical):
             ),
             is_background=bool(getattr(self, "is_backgrounded", False)),
             bg_task_id=str(getattr(self, "bg_task_id", "") or ""),
+            is_waiting=self.waiting and time.time() - self._held_at >= 0.5,
         )
         try:
             plain_sig = (text.plain, tuple(str(s.style) for s in getattr(text, "spans", ())))
@@ -2973,9 +3030,29 @@ class ToolBlock(Vertical):
 
 
 
+    def settle_subagent(self, status: str, elapsed: float = 0.0) -> None:
+        """Close the row of a subagent that is done while its batch still works.
+
+        `finish_subagent` runs again with the full report once the batch ends.
+        """
+        if not self.tool_running:
+            return
+        self.finish_subagent({
+            "status": status,
+            "elapsed": elapsed,
+            "history": self.subagent_history,
+            "findings": self.subagent_findings,
+            "notes": self.subagent_notes,
+            "events": self.subagent_events,
+            "tool_count": self.subagent_tool_count,
+        })
+        self.result_data = None
+        self._report_pending = True
+
     def finish_subagent(self, agent: Dict[str, Any]) -> None:
         """Close out one subagent marker from its SubagentResult payload."""
         try:
+            self._report_pending = False
             self.tool_running = False
             self._stop_spinner()
             if hasattr(self, "bg_hint_widget"):
@@ -3158,6 +3235,9 @@ class ToolBlock(Vertical):
         if hasattr(self, "bg_hint_widget"):
             self.bg_hint_widget.styles.display = "none"
         now = time.time()
+        if self._held_at:
+            self.start_time += now - self._held_at
+            self._held_at = 0.0
         elapsed = now - self.start_time
         self.elapsed_text = f"{elapsed:.1f}s"
         # Split for the expanded view. `created_at` is when the tool actually

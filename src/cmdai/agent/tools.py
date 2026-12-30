@@ -12,7 +12,6 @@ from ..core.lazy_import import lazy_module
 from ..core import shell
 from ..core.path_utils import display_path, from_bash_path, normalize_separators
 from .file_check import check_file
-from .test_runner import run_project_tests
 
 requests = lazy_module("requests")
 
@@ -874,6 +873,7 @@ def tool_browser(
             workdir=ctx.workdir,
             device=device or "desktop",
             on_step=on_step,
+            is_aborted=ctx.is_aborted,
         )
         try:
             eng = get_browser_engine()
@@ -1586,20 +1586,6 @@ def _viewport_spec(device: str) -> Tuple[int, int, bool, str]:
     return 1280, 800, False, "desktop"
 
 
-def _apply_crisp_viewport(eng: Any, w: int, h: int, mob: bool) -> None:
-    """Enforce 2x Retina deviceScaleFactor on both desktop and mobile viewports."""
-    try:
-        eng._run_coro(
-            eng._send_cdp(
-                "Emulation.setDeviceMetricsOverride",
-                {"width": w, "height": h, "deviceScaleFactor": 2, "mobile": mob},
-            ),
-            timeout=6.0,
-        )
-    except Exception:
-        pass
-
-
 def _capture_web_screenshot(
     workdir: str,
     target: str,
@@ -1611,7 +1597,7 @@ def _capture_web_screenshot(
 ) -> Dict[str, Any]:
     """Capture a crisp 2x headless screenshot of a web URL, local HTML file, or specific element."""
     import uuid
-    from ..browser.engine import BrowserEngine
+    from ..browser.engine import give_back_shot_engine, take_shot_engine
 
     resolved_url = _resolve_browser_url(target, workdir)
     if not resolved_url.lower().startswith(("http://", "https://", "file://")):
@@ -1620,13 +1606,11 @@ def _capture_web_screenshot(
     out = os.path.join(_screenshot_dir(), f"{uuid.uuid4().hex}.png")
     w, h, mob, norm_dev = _viewport_spec(device)
 
-    eng = BrowserEngine(width=w, height=h, mobile=mob)
+    eng = take_shot_engine(w, h, mob)
     try:
         r_open = eng.open_url(resolved_url)
         if not r_open.get("success"):
             return {"success": False, "error": r_open.get("error") or f"Failed to open {resolved_url}"}
-        _apply_crisp_viewport(eng, w, h, mob)
-        time.sleep(0.35)
         cap = _capture_from_engine(eng, out, selector=selector, full_page=full_page, click=click)
         if not cap.get("success"):
             return cap
@@ -1640,7 +1624,7 @@ def _capture_web_screenshot(
     except Exception as exc:
         return {"success": False, "error": f"web screenshot failed: {exc}"}
     finally:
-        eng.close()
+        give_back_shot_engine(eng)
 
 
 def _capture_live_browser(
@@ -1717,7 +1701,7 @@ def _run_smart_shots(
 ) -> Dict[str, Any]:
     """Execute Mode 2 (Smart interactive/multi-view sequence) reusing one BrowserEngine per URL."""
     import uuid
-    from ..browser.engine import BrowserEngine
+    from ..browser.engine import give_back_shot_engine, take_shot_engine
 
     captures: List[Dict[str, Any]] = []
     errors: List[str] = []
@@ -1729,7 +1713,7 @@ def _run_smart_shots(
         nonlocal eng, cur_url, cur_dev
         if eng is not None:
             try:
-                eng.close()
+                give_back_shot_engine(eng)
             except Exception:
                 pass
             eng = None
@@ -1754,20 +1738,16 @@ def _run_smart_shots(
                 w, h, mob, norm_dev = _viewport_spec(s_dev or _LAST_BROWSER_CONTEXT.get("device", ""))
                 if eng is None or cur_url != resolved_url:
                     _close_pool()
-                    eng = BrowserEngine(width=w, height=h, mobile=mob)
+                    eng = take_shot_engine(w, h, mob)
                     r_open = eng.open_url(resolved_url)
                     if not r_open.get("success"):
                         errors.append(f"{s_label}: {r_open.get('error') or 'failed to load URL'}")
                         _close_pool()
                         continue
-                    _apply_crisp_viewport(eng, w, h, mob)
-                    time.sleep(0.35)
                     cur_url = resolved_url
                     cur_dev = norm_dev
                 elif norm_dev != cur_dev:
                     eng.set_viewport(device=norm_dev)
-                    _apply_crisp_viewport(eng, w, h, mob)
-                    time.sleep(0.25)
                     cur_dev = norm_dev
 
                 out_p = os.path.join(_screenshot_dir(), f"{uuid.uuid4().hex}.png")
@@ -1897,7 +1877,7 @@ def _run_subpages_shots(
 ) -> Dict[str, Any]:
     """Automatically capture homepage + discovered navigation subpages in one Chromium pass."""
     import uuid
-    from ..browser.engine import BrowserEngine
+    from ..browser.engine import give_back_shot_engine, take_shot_engine
 
     cap_limit = max(2, min(10, int(max_pages or 6)))
     web_src = _resolve_smart_web_source(ctx, target)
@@ -1906,7 +1886,7 @@ def _run_subpages_shots(
 
     resolved_url, _eff_w, disp_tgt = web_src
     w, h, mob, norm_dev = _viewport_spec(device or _LAST_BROWSER_CONTEXT.get("device", ""))
-    eng = BrowserEngine(width=w, height=h, mobile=mob)
+    eng = take_shot_engine(w, h, mob)
     captures: List[Dict[str, Any]] = []
     errors: List[str] = []
 
@@ -1914,8 +1894,6 @@ def _run_subpages_shots(
         r_open = eng.open_url(resolved_url)
         if not r_open.get("success"):
             return {"success": False, "error": r_open.get("error") or f"Failed to open {resolved_url}"}
-        _apply_crisp_viewport(eng, w, h, mob)
-        time.sleep(0.35)
 
         home_lbl = _short_page_label(getattr(eng, "title", ""), fallback="Home")
         out_home = os.path.join(_screenshot_dir(), f"{uuid.uuid4().hex}.png")
@@ -1947,8 +1925,6 @@ def _run_subpages_shots(
             if not r_sub.get("success"):
                 errors.append(f"{sub_lbl}: {r_sub.get('error') or 'failed to load'}")
                 continue
-            _apply_crisp_viewport(eng, w, h, mob)
-            time.sleep(0.35)
             out_sub = os.path.join(_screenshot_dir(), f"{uuid.uuid4().hex}.png")
             c_sub = _capture_from_engine(eng, out_sub, full_page=full_page)
             if c_sub.get("success"):
@@ -1966,7 +1942,7 @@ def _run_subpages_shots(
             else:
                 errors.append(f"{sub_lbl}: {c_sub.get('error') or 'capture failed'}")
     finally:
-        eng.close()
+        give_back_shot_engine(eng)
 
     if not captures:
         return {"success": False, "error": "; ".join(errors) or f"Failed to capture {target}"}
@@ -2032,6 +2008,7 @@ def tool_shots(
             device=dev or _LAST_BROWSER_CONTEXT.get("device", "") or "desktop",
             max_captures=cap_limit,
             on_capture=on_capture,
+            is_aborted=ctx.is_aborted,
         )
     return {"success": False, "error": f"Shots subagent requires a URL or workspace HTML file (got '{raw_url}')."}
 

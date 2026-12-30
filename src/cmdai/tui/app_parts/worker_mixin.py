@@ -579,9 +579,8 @@ class WorkerMixin:
             )
             try:
                 from ...browser import get_browser_engine
-                eng = get_browser_engine()
-                if eng.running and not eng.take_control and not superseded:
-                    eng.close()
+                if not superseded:
+                    get_browser_engine().end_turn()
             except Exception:
                 pass
             worker_sid = getattr(assistant_card, "session_id", None) or getattr(self, "current_session_id", "")
@@ -963,7 +962,10 @@ class WorkerMixin:
             if m is None and args.rstrip().endswith("}"):
                 m = re.search(_key_pat + r'\s*:\s*"((?:\\.|[^"\\])*)"?', args, flags=re.IGNORECASE)
             if m:
-                target = m.group(1).replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
+                try:
+                    target = json.loads(f'"{m.group(1)}"').strip()
+                except ValueError:
+                    target = m.group(1).replace('\\\\', '\\').replace('\\/', '/').strip('"\'\\')
                 if (
                     target
                     and name.lower() in ("read", "write", "edit", "multi_edit", "ls", "git_diff")
@@ -1013,6 +1015,8 @@ class WorkerMixin:
         self._turn_diff_stats = {"added": 0, "deleted": 0}
 
         def _on_tool_finish(tool_name: str, target: str, res: Dict[str, Any]) -> None:
+            # The next call of this answer starts its clock now.
+            live_state["step_started_at"] = time.time()
             if self._is_silent_tool_call(tool_name, target):
                 # No card was started, so finish_tool must not run either: with
                 # nothing running it falls back to the last block and would
@@ -2685,7 +2689,9 @@ class WorkerMixin:
                                 r_name = call_args.get("role") or "Subagent"
                                 g_text = call_args.get("goal") or ""
                                 t_nm = str(call_args.get("team") or "").strip() if _teams_enabled else ""
-                                sid = f"subagent_{turn}_{idx}_{n}"
+                                # `turn` starts over with every message, so it does not
+                                # tell this subagent from one of an earlier message.
+                                sid = f"subagent_{turn}_{idx}_{n}_{os.urandom(3).hex()}"
                                 call_args["_sid"] = sid
                                 if not call_args.get("workdir"):
                                     call_args["workdir"] = worker_workdir
@@ -2750,7 +2756,8 @@ class WorkerMixin:
                                 _now_m = time.monotonic()
                                 _k_thr = p_sid or p_role
                                 _prev_t, _prev_tool = _sub_prog_last_ui.get(_k_thr, (0.0, ""))
-                                if t_name == _prev_tool and (_now_m - _prev_t) < 0.35:
+                                _ended = str(getattr(prog, "status", "") or "") in ("completed", "failed", "cancelled")
+                                if t_name == _prev_tool and (_now_m - _prev_t) < 0.35 and not _ended:
                                     return
                                 _sub_prog_last_ui[_k_thr] = (_now_m, t_name)
 
@@ -2811,6 +2818,20 @@ class WorkerMixin:
                                         if getattr(cand, "tool_running", False) and cand not in targets:
                                             targets.append(cand)
                                 bus = getattr(self, "_ui_bus", None)
+                                if _ended:
+                                    bg_mgr.mark_subagent_done(p_sid)
+                                    for tgt in targets:
+                                        def _settle(t=tgt, p=prog) -> None:
+                                            t.set_subagent_progress(p)
+                                            t.settle_subagent(str(p.status), float(p.elapsed or 0.0))
+                                        if bus is not None:
+                                            bus.post(_settle, coalesce_key=f"sub_prog:{id(tgt)}")
+                                        else:
+                                            try:
+                                                self.call_from_thread(_settle)
+                                            except Exception:
+                                                pass
+                                    return
                                 for tgt in targets:
                                     if bus is not None:
                                         bus.post(
@@ -3244,10 +3265,16 @@ class WorkerMixin:
                                                             fmt_lt = _format_subagent_activity(lt) if lt else ""
                                                             running_flag = bool(a_info.get("running", True))
                                                             st_val = str(a_info.get("status") or "completed")
-                                                            updates.append((b_obj, fmt_lt, running_flag, st_val))
+                                                            el_val = float(a_info.get("elapsed") or 0.0)
+                                                            if not running_flag:
+                                                                bg_mgr.mark_subagent_done(a_sid)
+                                                            updates.append((b_obj, fmt_lt, running_flag, st_val, el_val))
                                                     if updates:
                                                         def _apply_sub_status(upds=updates) -> None:
-                                                            for b_obj, fmt_lt, running_flag, st_val in upds:
+                                                            for b_obj, fmt_lt, running_flag, st_val, el_val in upds:
+                                                                if not running_flag and hasattr(b_obj, "settle_subagent"):
+                                                                    b_obj.settle_subagent(st_val, el_val)
+                                                                    continue
                                                                 if fmt_lt:
                                                                     b_obj.subagent_live_tool = fmt_lt
                                                                 if not running_flag:
@@ -3348,7 +3375,11 @@ class WorkerMixin:
                                     if isinstance(live_subs, list) and sid:
                                         live_subs[:] = [s for s in live_subs if s.get("subagent_id") != sid]
                                     target_cand = finish_targets[0] if finish_targets else None
-                                    was_bg = bool((target_cand and getattr(target_cand, "is_backgrounded", False)) or want_bg)
+                                    was_bg = bool(
+                                        (target_cand and getattr(target_cand, "is_backgrounded", False))
+                                        or want_bg
+                                        or (bg_mgr.get_subagent(sid) or {}).get("background")
+                                    )
                                     for item in worker_transcript:
                                         if item.get("kind") == "subagent" and (
                                             str(item.get("agent", {}).get("subagent_id", "")) == str(sid)
@@ -3449,9 +3480,12 @@ class WorkerMixin:
                                         is_batch_team = bool(getattr(cand, "subagent_team", "") and getattr(cand, "subagent_team", "") in _team_groups)
                                         if (is_batch_sub or is_batch_team) and cand not in bg_targets:
                                             bg_targets.append(cand)
-                                for cand in bg_targets:
-                                    cand.is_backgrounded = True
-                                    self.call_from_thread(cand.mark_backgrounded, first_sid)
+                                def _mark_bg(cands=bg_targets) -> None:
+                                    for cand in cands:
+                                        # One that is already done must not start over.
+                                        if cand.tool_running:
+                                            cand.mark_backgrounded(getattr(cand, "subagent_id", "") or first_sid)
+                                self.call_from_thread(_mark_bg)
                                 sub_res = {
                                     "success": True,
                                     "background": True,

@@ -2630,8 +2630,7 @@ class CommandsMixin:
             try:
                 from ...agent.tasks import BackgroundTaskManager
                 _bid = str(getattr(block, "subagent_id", "") or "")
-                _binfo = BackgroundTaskManager.get_instance().get_subagent(_bid) if _bid else None
-                if isinstance(_binfo, dict) and str(_binfo.get("status", "")).lower() == "running":
+                if _bid and BackgroundTaskManager.get_instance().is_subagent_working(_bid):
                     running = True
                     block.tool_running = True
                     block.subagent_status = "running"

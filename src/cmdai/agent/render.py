@@ -19,6 +19,7 @@ def render_tool_header(
     elapsed_s: Optional[float] = None,
     is_background: bool = False,
     bg_task_id: str = "",
+    is_waiting: bool = False,
 ) -> Text:
     if elapsed_s is not None and not elapsed_str:
         elapsed_str = f"{elapsed_s:.1f}s"
@@ -176,6 +177,14 @@ def render_tool_header(
     should_show_time = bool(elapsed_str) and (tl in TIMED_TOOLS or bool(display_name)) and (is_running or not is_zero_sec)
 
     summary_line = str(summary).splitlines()[0].strip() if summary else ""
+
+    if is_waiting:
+        text.append("○  ", style="dim #8b949e")
+        text.append(t_name, style="#8b949e")
+        text.append("  waiting", style="dim #8b949e")
+        if summary_line:
+            text.append(f" {summary_line}", style="dim #8b949e")
+        return text
 
     if not is_running and "cancelled" in summary_line.lower():
         glyph = "○  " if is_expanded else "●  "

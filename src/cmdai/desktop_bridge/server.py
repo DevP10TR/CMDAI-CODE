@@ -770,6 +770,7 @@ class GeneralSettingsReq(BaseModel):
     auto_repo_map: Optional[bool] = None
     auto_approve_readonly: Optional[bool] = None
     browser_enabled: Optional[bool] = None
+    browser_thinking: Optional[str] = None
     perm_read: Optional[str] = None
     perm_write: Optional[str] = None
     perm_edit: Optional[str] = None
@@ -837,6 +838,7 @@ def _extract_general_settings(settings_mgr: SettingsManager, resolved_root: Path
         "auto_repo_map": bool(agent_cfg.get("auto_repo_map", True)),
         "auto_approve_readonly": bool(agent_cfg.get("auto_approve_readonly", True)),
         "browser_enabled": bool((cfg.get("browser") or {}).get("enabled", False)),
+        "browser_thinking": str((cfg.get("browser") or {}).get("reasoning_level") or "low"),
         "perm_read": str(perm_cfg.get("read") or "allow"),
         "perm_write": str(perm_cfg.get("write") or "ask"),
         "perm_edit": str(perm_cfg.get("edit") or "ask"),
@@ -1976,6 +1978,8 @@ def create_app(
             mgr.config.setdefault("agent", {})["auto_approve_readonly"] = bool(req.auto_approve_readonly)
         if req.browser_enabled is not None:
             mgr.config.setdefault("browser", {})["enabled"] = bool(req.browser_enabled)
+        if req.browser_thinking in ("low", "off", "chat"):
+            mgr.config.setdefault("browser", {})["reasoning_level"] = req.browser_thinking
         if req.reasoning_level is not None:
             mgr.config.setdefault("generation", {})["reasoning_level"] = req.reasoning_level
         if req.temperature is not None:
@@ -3499,6 +3503,7 @@ def create_app(
         from fastapi.responses import Response
         from cmdai.browser import get_browser_engine
         eng = get_browser_engine()
+        eng.note_viewer()
         if not eng.latest_frame:
             return Response(status_code=204)
         return Response(

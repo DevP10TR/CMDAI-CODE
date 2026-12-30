@@ -283,7 +283,8 @@ class SubagentChatModal(ModalScreen[None]):
             return False
         status = str(getattr(b, "subagent_status", "") or "").lower()
         if status in ("completed", "failed", "cancelled", "stopped", "finished"):
-            if getattr(b, "tool_running", False) and not getattr(b, "result_data", None):
+            waits = getattr(b, "tool_running", False) or getattr(b, "_report_pending", False)
+            if waits and not getattr(b, "result_data", None):
                 if self._result_wait_started is None:
                     self._result_wait_started = time.time()
                 return (time.time() - self._result_wait_started) < 3.0

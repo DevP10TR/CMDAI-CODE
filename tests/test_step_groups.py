@@ -100,18 +100,58 @@ def test_rows_stay_folded_while_working_and_ctrl_o_toggles_all():
     run(go)
 
 
-def test_subagents_are_never_folded():
+def test_subagents_fold_into_the_line_like_any_step():
     async def go():
         app = ChatApp()
         async with app.run_test(size=(100, 60)) as pilot:
             card = AssistantTurnCard("m")
             await app.query_one("#chat-scroll").mount(card)
             step(card, "read", "a.py")
-            sub = card.add_tool("subagent", "Reviewer")
-            sub.finish({"success": True})
+            subs = []
+            for role in ("Jets", "Airport"):
+                sub = card.add_tool("subagent", "starting", allow_concurrent=True)
+                sub.subagent_role = role
+                subs.append(sub)
+            await pilot.pause(0.6)
+            (line,) = groups(app)
+            assert shown(card) == [] and "3 steps · Waiting for 2 subagents" in line.label().plain
+            subs[0].settle_subagent("completed", 12.0)
+            assert "Waiting for Airport" in line.label().plain
+            subs[1].mark_backgrounded("no-such-id")
+            step(card, "read", "b.py")
+            assert "1 in background" in line.label().plain and len(groups(app)) == 1
+            await pilot.click(line)
+            assert all(b.display for b in card.tool_blocks)
+            assert "background" not in str(subs[0].header_widget.render())
+            subs[1].settle_subagent("completed", 20.0)
+            assert "background" not in line.label().plain + str(subs[1].header_widget.render())
+            card.finish(1.0)
+    run(go)
+
+
+def test_a_hidden_background_command_notices_its_end(monkeypatch):
+    from cmdai.agent.tasks import BackgroundTaskManager
+
+    state = {"task_id": "t1", "cmd": "npm start", "running": True, "returncode": None, "elapsed": 2.0}
+    mgr = BackgroundTaskManager()
+    monkeypatch.setattr(BackgroundTaskManager, "_instance", mgr)
+    monkeypatch.setattr(mgr, "list_tasks", lambda: [dict(state)])
+
+    async def go():
+        app = ChatApp()
+        async with app.run_test(size=(100, 60)) as pilot:
+            card = AssistantTurnCard("m")
+            await app.query_one("#chat-scroll").mount(card)
+            server = card.add_tool("command", "npm start")
+            server.mark_backgrounded("t1")
+            card.append_token("Done.")
             card.finish(1.0)
             await pilot.pause()
-            assert shown(card) == [sub.target]
+            (line,) = groups(app)
+            assert shown(card) == [] and "1 in background" in line.label().plain
+            state.update(running=False, returncode=0)
+            await pilot.pause(2.6)
+            assert not server.tool_running and "background" not in str(line.render())
     run(go)
 
 

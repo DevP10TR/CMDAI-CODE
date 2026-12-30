@@ -1337,12 +1337,14 @@ class SessionsMixin:
                 from ...agent.tasks import BackgroundTaskManager
                 bg_mgr = BackgroundTaskManager.get_instance()
                 cur_sid = str(getattr(self, "current_session_id", "") or "")
-                live_sub = bg_mgr.get_subagent(sub_id) if sub_id else None
+                # Only one that was still at work can be live; the rest have their report.
+                was_running = str(agent.get("status") or "running").lower() == "running"
+                live_sub = bg_mgr.get_subagent(sub_id) if sub_id and was_running else None
                 if live_sub:
                     ls_sid = str(live_sub.get("session_id") or "")
                     if ls_sid and cur_sid and ls_sid != cur_sid:
                         live_sub = None
-                if not live_sub:
+                if not live_sub and was_running and not sub_id:
                     running_subs = [
                         s for s in bg_mgr.list_subagents()
                         if s.get("status") == "running"
@@ -1359,7 +1361,7 @@ class SessionsMixin:
                         if live_sub:
                             block.subagent_id = running_subs[0].get("subagent_id")
 
-                if live_sub and live_sub.get("status") == "running":
+                if live_sub and live_sub.get("status") == "running" and not live_sub.get("done"):
                     block.tool_running = True
                     block.is_backgrounded = True
                     block.start_time = float(live_sub.get("start_time") or time.time())
@@ -1371,10 +1373,14 @@ class SessionsMixin:
                     block._start_spinner()
                     block.update_header()
                 elif agent.get("status") == "running":
-                    block.tool_running = True
-                    block.is_backgrounded = bool(item.get("is_backgrounded") or agent.get("is_backgrounded"))
-                    block.subagent_status = "running"
-                    block._start_spinner()
+                    # Done while this chat was closed, or stopped together with
+                    # the program that ran it: nothing is working on it now.
+                    ended = str((live_sub or {}).get("status") or "cancelled")
+                    block.finish_subagent({
+                        **agent,
+                        "status": "completed" if ended in ("running", "finished") else ended,
+                        "summary": str((live_sub or {}).get("result") or ""),
+                    })
                     block.update_header()
                 else:
                     block.finish_subagent(agent)

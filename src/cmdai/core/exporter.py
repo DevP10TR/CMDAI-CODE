@@ -5,128 +5,20 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 
+from .window_style import BASE_CSS, ICON, LOGO, PROSE_CSS, THEME_BUTTON, TOKENS_CSS, window_theme
+
 
 HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="{theme}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CMDAI CODE · {session_title}</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M7 9h7v3H10v8h4v3H7V9zm11 0h7v3h-4v8h4v3h-7V9z' fill='%23ffffff'/%3E%3C/svg%3E" />
+    <link rel="icon" type="image/svg+xml" href="{icon}" />
     <style>
-        :root, [data-theme="light"] {{
-            --bg-app: #f4f5f7;
-            --bg-topbar: #f4f5f7;
-            --bg-stage: #ffffff;
-            --bg-card: #ffffff;
-            --bg-subtle: #f1f3f6;
-            --bg-hover: rgba(15, 23, 42, 0.05);
-            --border-hairline: #e4e7ec;
-            --border-strong: #cfd5e1;
-            --text-primary: #111827;
-            --text-secondary: #4b5563;
-            --text-muted: #6b7280;
-            --accent-blue: #2563eb;
-            --accent-blue-soft: #eff6ff;
-            --accent-green: #15803d;
-            --accent-red: #dc2626;
-            --brand-fg: #18181b;
-            --brand-fg-soft: #71717a;
-            --code-bg: #f6f8fa;
-            --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
-            --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
-        }}
-        [data-theme="dark"] {{
-            --bg-app: #09090b;
-            --bg-topbar: #0e0e12;
-            --bg-stage: #111115;
-            --bg-card: #17171c;
-            --bg-subtle: #1f1f27;
-            --bg-hover: rgba(255, 255, 255, 0.06);
-            --border-hairline: #23232b;
-            --border-strong: #32323e;
-            --text-primary: #f4f4f5;
-            --text-secondary: #a1a1aa;
-            --text-muted: #71717a;
-            --accent-blue: #3b82f6;
-            --accent-blue-soft: rgba(59, 130, 246, 0.14);
-            --accent-green: #34d399;
-            --accent-red: #f87171;
-            --brand-fg: #f4f4f5;
-            --brand-fg-soft: #a1a1aa;
-            --code-bg: #0c0c0f;
-            --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
-            color-scheme: dark;
-        }}
-        ::-webkit-scrollbar {{ width: 6px; height: 6px; }}
-        ::-webkit-scrollbar-track {{ background: transparent; }}
-        ::-webkit-scrollbar-thumb {{ background: rgba(15, 23, 42, 0.14); border-radius: 99px; }}
-        [data-theme="dark"] ::-webkit-scrollbar-thumb {{ background: rgba(255, 255, 255, 0.11); }}
-        [data-theme="dark"] ::-webkit-scrollbar-thumb:hover {{ background: rgba(255, 255, 255, 0.22); }}
-        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        html, body {{
-            height: 100%;
-            background: var(--bg-app);
-            color: var(--text-primary);
-            font-family: var(--font-sans);
-            font-size: 14px;
-            line-height: 1.6;
-            -webkit-font-smoothing: antialiased;
-        }}
-        body {{
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
-            padding: 8px;
-            gap: 0;
-        }}
-        .hidden {{ display: none !important; }}
+        {window_css}
+        html, body {{ font-size: 14px; line-height: 1.6; }}
 
-        /* Main Shell Card (Matching CMDAI CODE Web .main-canvas-card) */
-        .app-shell {{
-            flex: 1;
-            min-height: 0;
-            display: flex;
-            flex-direction: column;
-            background: var(--bg-stage);
-            border: 1px solid var(--border-hairline);
-            border-radius: 12px;
-            overflow: hidden;
-            box-shadow: var(--shadow-xs);
-        }}
-
-        /* Top Bar (Matching CMDAI CODE Web .stage-topbar) */
-        .share-topbar {{
-            height: 44px;
-            padding: 0 14px;
-            background: var(--bg-topbar);
-            border-bottom: 1px solid var(--border-hairline);
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            flex-shrink: 0;
-        }}
-        .top-left {{
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            min-width: 0;
-        }}
-        .cc-vector-badge {{
-            width: 118px;
-            height: 20px;
-            display: inline-flex;
-            align-items: center;
-            flex-shrink: 0;
-        }}
-        .cc-vector-badge svg {{
-            width: 100%;
-            height: 100%;
-            display: block;
-            shape-rendering: geometricPrecision;
-        }}
         .top-divider {{
             width: 1px;
             height: 16px;
@@ -134,12 +26,10 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
             flex-shrink: 0;
         }}
         .session-tab-pill {{
-            height: 28px;
-            padding: 0 11px;
-            border-radius: 7px;
-            background: var(--bg-card);
-            border: 1px solid var(--border-hairline);
-            box-shadow: var(--shadow-xs);
+            height: 32px;
+            padding: 0 14px;
+            border-radius: 999px;
+            background: var(--bg-active-row);
             display: inline-flex;
             align-items: center;
             gap: 7px;
@@ -161,45 +51,6 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
             overflow: hidden;
             text-overflow: ellipsis;
         }}
-        .top-right {{
-            display: flex;
-            align-items: center;
-            gap: 7px;
-            flex-shrink: 0;
-        }}
-        .meta-pill {{
-            font-size: 11.5px;
-            font-weight: 500;
-            padding: 3px 9px;
-            border-radius: 999px;
-            background: var(--bg-card);
-            border: 1px solid var(--border-hairline);
-            color: var(--text-secondary);
-            font-family: var(--font-mono);
-        }}
-        .top-btn {{
-            height: 28px;
-            padding: 0 10px;
-            border-radius: 7px;
-            border: 1px solid var(--border-hairline);
-            background: var(--bg-card);
-            color: var(--text-primary);
-            font-size: 12px;
-            font-weight: 500;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            box-shadow: var(--shadow-xs);
-            transition: border-color 0.12s ease, background 0.12s ease;
-        }}
-        .top-btn:hover {{ border-color: var(--border-strong); background: var(--bg-hover); }}
-        .top-btn.active {{
-            border-color: var(--accent-blue);
-            background: var(--accent-blue-soft);
-            color: var(--accent-blue);
-        }}
-
         /* Chat Layout with Left Turn Timeline Dots */
         .chat-layout {{
             flex: 1;
@@ -222,7 +73,7 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
         .tl-arrow {{
             width: 24px;
             height: 24px;
-            border-radius: 6px;
+            border-radius: var(--r-xs);
             border: none;
             background: transparent;
             color: var(--text-muted);
@@ -292,7 +143,7 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
             max-width: 82%;
             background: var(--bg-subtle);
             border: 1px solid var(--border-hairline);
-            border-radius: 14px;
+            border-radius: var(--r-md);
             padding: 10px 15px;
             font-size: 13.8px;
             color: var(--text-primary);
@@ -314,110 +165,10 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
             font-weight: 600;
             color: var(--text-secondary);
         }}
-        .assistant-body {{
-            font-size: 14px;
-            line-height: 1.68;
-            color: var(--text-primary);
-            word-break: break-word;
-        }}
-        .assistant-body p {{ margin: 0 0 10px 0; }}
-        .assistant-body p:last-child {{ margin-bottom: 0; }}
-        .assistant-body h1, .assistant-body h2, .assistant-body h3, .assistant-body h4 {{
-            font-weight: 650;
-            color: var(--text-primary);
-            margin: 14px 0 6px 0;
-            line-height: 1.35;
-        }}
-        .assistant-body h1 {{ font-size: 17px; }}
-        .assistant-body h2 {{ font-size: 15.5px; }}
-        .assistant-body h3 {{ font-size: 14.5px; }}
-        .assistant-body h4 {{ font-size: 13.8px; }}
-        .assistant-body ul, .assistant-body ol {{
-            margin: 6px 0 10px 20px;
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-        }}
-        .assistant-body blockquote {{
-            border-left: 3px solid var(--border-strong);
-            padding: 4px 12px;
-            margin: 8px 0;
-            color: var(--text-secondary);
-            background: var(--bg-subtle);
-            border-radius: 0 6px 6px 0;
-        }}
-        .assistant-body hr {{
-            border: none;
-            border-top: 1px solid var(--border-hairline);
-            margin: 12px 0;
-        }}
-        .assistant-body a {{
-            color: var(--accent-blue);
-            text-decoration: none;
-        }}
-        .assistant-body a:hover {{ text-decoration: underline; }}
-        .assistant-body table {{
-            width: 100%;
-            border-collapse: collapse;
-            margin: 10px 0;
-            font-size: 13px;
-        }}
-        .assistant-body th, .assistant-body td {{
-            border: 1px solid var(--border-hairline);
-            padding: 6px 10px;
-            text-align: left;
-        }}
-        .assistant-body th {{
-            background: var(--bg-subtle);
-            font-weight: 600;
-        }}
-        .assistant-body code:not(pre code), .msg-user-bubble code:not(pre code) {{
-            font-family: var(--font-mono);
-            font-size: 12.2px;
-            background: var(--bg-subtle);
-            padding: 1px 5px;
-            border-radius: 5px;
-            border: 1px solid var(--border-hairline);
-        }}
-        .code-wrap {{
-            margin: 10px 0;
-            border-radius: 10px;
-            border: 1px solid var(--border-hairline);
-            background: var(--code-bg);
-            overflow: hidden;
-        }}
-        .code-head {{
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 5px 12px;
-            font-family: var(--font-mono);
-            font-size: 11px;
-            color: var(--text-muted);
-            border-bottom: 1px solid var(--border-hairline);
-        }}
-        .code-copy {{
-            background: transparent;
-            border: 1px solid var(--border-hairline);
-            color: var(--text-secondary);
-            border-radius: 6px;
-            padding: 2px 7px;
-            font-size: 11px;
-            cursor: pointer;
-        }}
-        .code-copy:hover {{ border-color: var(--border-strong); color: var(--text-primary); }}
-        .code-wrap pre {{
-            padding: 12px 14px;
-            overflow-x: auto;
-            font-family: var(--font-mono);
-            font-size: 12.2px;
-            line-height: 1.5;
-        }}
-
         /* Compact Tool & Thinking Pills (Matching CMDAI CODE Web .cli-tool-block) */
         details.think-block, details.tool-block {{
             border: 1px solid var(--border-hairline);
-            border-radius: 10px;
+            border-radius: var(--r-sm);
             background: var(--bg-card);
             overflow: hidden;
             box-shadow: var(--shadow-xs);
@@ -495,7 +246,7 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
             margin: 0 auto;
             background: var(--bg-card);
             border: 1px solid var(--border-hairline);
-            border-radius: 12px;
+            border-radius: var(--r-md);
             overflow: hidden;
             box-shadow: var(--shadow-xs);
         }}
@@ -521,9 +272,7 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
         }}
 
         @media (max-width: 720px) {{
-            body {{ padding: 0; }}
-            .app-shell {{ border-radius: 0; border: none; }}
-            .meta-pill.hide-sm, .top-divider.hide-sm, .session-tab-pill.hide-sm {{ display: none; }}
+            .hide-sm {{ display: none; }}
             .timeline-rail {{ width: 32px; }}
             .chat-scroll {{ padding: 18px 14px 42px 4px; }}
             .msg-user-bubble {{ max-width: 94%; }}
@@ -532,9 +281,9 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
 </head>
 <body>
     <div class="app-shell">
-        <header class="share-topbar">
+        <header class="topbar">
             <div class="top-left">
-                <span id="share-brand-logo" class="cc-vector-badge" aria-label="CMDAI CODE"></span>
+                {logo}
                 <span class="top-divider hide-sm"></span>
                 <div class="session-tab-pill hide-sm" title="{session_title}">
                     <span class="session-tab-dot"></span>
@@ -542,12 +291,12 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
                 </div>
             </div>
             <div class="top-right">
-                <span class="meta-pill hide-sm">{model_id}</span>
+                <span class="cap-tag hide-sm">{model_id}</span>
                 <button id="btn-raw-md" class="top-btn" type="button" title="View / Download Raw Markdown">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                     <span id="btn-raw-md-lbl">Download</span>
                 </button>
-                <button id="theme-toggle" class="top-btn" type="button">Dark</button>
+                {theme_button}
             </div>
         </header>
 
@@ -587,102 +336,15 @@ HTML_EXPORTER_TEMPLATE = """<!DOCTYPE html>
 
     <script>
         (function() {{
-            // Exact CMDAI CODE vector block logo from web/ui/app.js
-            const NS_SVG = "http://www.w3.org/2000/svg";
-            const CMDAI_PARTS = [
-                " ██████╗███╗   ███╗██████╗  █████╗ ██╗",
-                "██╔════╝████╗ ████║██╔══██╗██╔══██╗██║",
-                "██║     ██╔████╔██║██║  ██║███████║██║",
-                "██║     ██║╚██╔╝██║██║  ██║██╔══██║██║",
-                "╚██████╗██║ ╚═╝ ██║██████╔╝██║  ██║██║",
-                " ╚═════╝╚═╝     ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝",
-            ];
-            const CODE_PARTS = [
-                " ██████╗ ██████╗ ██████╗ ███████╗",
-                "██╔════╝██╔═══██╗██╔══██╗██╔════╝",
-                "██║     ██║   ██║██║  ██║█████╗  ",
-                "██║     ██║   ██║██║  ██║██╔══╝  ",
-                "╚██████╗╚██████╔╝██████╔╝███████╗",
-                " ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
-            ];
-            function buildBlockWordPaths(lines, colOffset, cellW, cellH) {{
-                let d = "";
-                const sw = Math.max(1.5, cellW * 0.15);
-                for (let r = 0; r < lines.length; r++) {{
-                    const line = lines[r];
-                    for (let c = 0; c < line.length; c++) {{
-                        const ch = line[c];
-                        if (ch === " ") continue;
-                        const x = (colOffset + c) * cellW;
-                        const y = r * cellH;
-                        const xA = x + cellW * 0.28;
-                        const xB = x + cellW * 0.64;
-                        const yA = y + cellH * 0.30;
-                        const yB = y + cellH * 0.64;
-                        if (ch === "█") {{
-                            d += `M${{(x - 0.25).toFixed(2)}},${{(y - 0.3).toFixed(2)}}h${{(cellW + 0.5).toFixed(2)}}v${{(cellH + 0.6).toFixed(2)}}h-${{(cellW + 0.5).toFixed(2)}}z`;
-                        }} else if (ch === "═") {{
-                            d += `M${{(x - 0.2).toFixed(2)}},${{yA.toFixed(2)}}h${{(cellW + 0.4).toFixed(2)}}v${{sw.toFixed(2)}}h-${{(cellW + 0.4).toFixed(2)}}z`;
-                            d += `M${{(x - 0.2).toFixed(2)}},${{yB.toFixed(2)}}h${{(cellW + 0.4).toFixed(2)}}v${{sw.toFixed(2)}}h-${{(cellW + 0.4).toFixed(2)}}z`;
-                        }} else if (ch === "║") {{
-                            d += `M${{xA.toFixed(2)}},${{(y - 0.2).toFixed(2)}}h${{sw.toFixed(2)}}v${{(cellH + 0.4).toFixed(2)}}h-${{sw.toFixed(2)}}z`;
-                            d += `M${{xB.toFixed(2)}},${{(y - 0.2).toFixed(2)}}h${{sw.toFixed(2)}}v${{(cellH + 0.4).toFixed(2)}}h-${{sw.toFixed(2)}}z`;
-                        }} else if (ch === "╔") {{
-                            d += `M${{xA.toFixed(2)}},${{yA.toFixed(2)}}H${{(x + cellW + 0.2).toFixed(2)}}v${{sw.toFixed(2)}}H${{(xA + sw).toFixed(2)}}V${{(y + cellH + 0.2).toFixed(2)}}H${{xA.toFixed(2)}}z`;
-                            d += `M${{xB.toFixed(2)}},${{yB.toFixed(2)}}H${{(x + cellW + 0.2).toFixed(2)}}v${{sw.toFixed(2)}}H${{(xB + sw).toFixed(2)}}V${{(y + cellH + 0.2).toFixed(2)}}H${{xB.toFixed(2)}}z`;
-                        }} else if (ch === "╗") {{
-                            d += `M${{(x - 0.2).toFixed(2)}},${{yA.toFixed(2)}}H${{(xB + sw).toFixed(2)}}V${{(y + cellH + 0.2).toFixed(2)}}h-${{sw.toFixed(2)}}V${{(yA + sw).toFixed(2)}}H${{(x - 0.2).toFixed(2)}}z`;
-                            d += `M${{(x - 0.2).toFixed(2)}},${{yB.toFixed(2)}}H${{(xA + sw).toFixed(2)}}V${{(y + cellH + 0.2).toFixed(2)}}h-${{sw.toFixed(2)}}V${{(yB + sw).toFixed(2)}}H${{(x - 0.2).toFixed(2)}}z`;
-                        }} else if (ch === "╚") {{
-                            d += `M${{xA.toFixed(2)}},${{(y - 0.2).toFixed(2)}}h${{sw.toFixed(2)}}V${{yB.toFixed(2)}}H${{(x + cellW + 0.2).toFixed(2)}}v${{sw.toFixed(2)}}H${{xA.toFixed(2)}}z`;
-                            d += `M${{xB.toFixed(2)}},${{(y - 0.2).toFixed(2)}}h${{sw.toFixed(2)}}V${{yA.toFixed(2)}}H${{(x + cellW + 0.2).toFixed(2)}}v${{sw.toFixed(2)}}H${{xB.toFixed(2)}}z`;
-                        }} else if (ch === "╝") {{
-                            d += `M${{xB.toFixed(2)}},${{(y - 0.2).toFixed(2)}}h${{sw.toFixed(2)}}V${{(yB + sw).toFixed(2)}}H${{(x - 0.2).toFixed(2)}}v-${{sw.toFixed(2)}}H${{xB.toFixed(2)}}z`;
-                            d += `M${{xA.toFixed(2)}},${{(y - 0.2).toFixed(2)}}h${{sw.toFixed(2)}}V${{(yA + sw).toFixed(2)}}H${{(x - 0.2).toFixed(2)}}v-${{sw.toFixed(2)}}H${{xA.toFixed(2)}}z`;
-                        }}
-                    }}
-                }}
-                return d;
-            }}
-            function renderBrandLogo(host) {{
-                if (!host) return;
-                const cw = 10, ch = 23, gap = 3;
-                const w = (CMDAI_PARTS[0].length + gap + CODE_PARTS[0].length) * cw;
-                const h = CMDAI_PARTS.length * ch;
-                const svg = document.createElementNS(NS_SVG, "svg");
-                svg.setAttribute("viewBox", `0 0 ${{w}} ${{h}}`);
-                const gL = document.createElementNS(NS_SVG, "g");
-                gL.setAttribute("class", "word-cmdai");
-                const pL = document.createElementNS(NS_SVG, "path");
-                pL.setAttribute("d", buildBlockWordPaths(CMDAI_PARTS, 0, cw, ch));
-                gL.appendChild(pL);
-                const gR = document.createElementNS(NS_SVG, "g");
-                gR.setAttribute("class", "word-code");
-                const pR = document.createElementNS(NS_SVG, "path");
-                pR.setAttribute("d", buildBlockWordPaths(CODE_PARTS, CMDAI_PARTS[0].length + gap, cw, ch));
-                gR.appendChild(pR);
-                svg.appendChild(gL);
-                svg.appendChild(gR);
-                host.innerHTML = "";
-                host.appendChild(svg);
-            }}
-            renderBrandLogo(document.getElementById("share-brand-logo"));
-
-            const themeBtn = document.getElementById("theme-toggle");
+            const themeBtn = document.getElementById("theme");
+            const savedTheme = () => {{ try {{ return localStorage.getItem("cmdai_share_theme"); }} catch (_) {{ return ""; }} }};
             const applyTheme = (t) => {{
                 document.documentElement.setAttribute("data-theme", t);
-                if (themeBtn) themeBtn.textContent = t === "dark" ? "Light" : "Dark";
-                const fg = t === "dark" ? "#f8fafc" : "#18181b";
-                const fgSoft = t === "dark" ? "#94a3b8" : "#71717a";
-                const wL = document.querySelector("#share-brand-logo .word-cmdai");
-                const wR = document.querySelector("#share-brand-logo .word-code");
-                if (wL) wL.setAttribute("fill", fg);
-                if (wR) wR.setAttribute("fill", fgSoft);
             }};
-            applyTheme(localStorage.getItem("cmdai_share_theme") || "light");
+            applyTheme(savedTheme() || document.documentElement.getAttribute("data-theme"));
             themeBtn?.addEventListener("click", () => {{
                 const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-                localStorage.setItem("cmdai_share_theme", next);
+                try {{ localStorage.setItem("cmdai_share_theme", next); }} catch (_) {{}}
                 applyTheme(next);
             }});
 
@@ -1191,6 +853,11 @@ def render_session_html(
     safe_fname = "".join(c for c in session_id if c.isalnum() or c in ("-", "_")) or "cmdai_session"
 
     return HTML_EXPORTER_TEMPLATE.format(
+        theme=window_theme(),
+        window_css=TOKENS_CSS + BASE_CSS + PROSE_CSS,
+        icon=ICON,
+        logo=LOGO,
+        theme_button=THEME_BUTTON,
         session_id=html.escape(session_id),
         session_title=html.escape(session_title),
         session_filename=html.escape(safe_fname),
