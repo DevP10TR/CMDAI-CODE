@@ -635,9 +635,7 @@ class SessionRuntime:
 
         try:
             from ..browser import get_browser_engine
-            eng = get_browser_engine()
-            if eng.running and not eng.take_control:
-                eng.close()
+            get_browser_engine().end_turn()
         except Exception:
             pass
 

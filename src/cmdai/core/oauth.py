@@ -268,19 +268,21 @@ class OAuthManager:
         result: Dict[str, Optional[str]] = {"code": None, "error": None}
         done = threading.Event()
 
+        from .window_style import render_notice
+
         class _CallbackHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 if "code" in qs:
                     result["code"] = qs["code"][0]
-                    body = b"<h1>CMDAI CODE: OpenRouter login successful!</h1><p>You can close this tab.</p>"
+                    page = render_notice("Signed in", "You are signed in to OpenRouter. You can close this tab and go back to CMDAI CODE.")
                 else:
                     result["error"] = qs.get("error", ["missing_code"])[0]
-                    body = b"<h1>CMDAI CODE: Login cancelled or failed.</h1>"
+                    page = render_notice("Not signed in", "The sign-in was cancelled or failed. Go back to CMDAI CODE and try again.", good=False)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(page.encode("utf-8"))
                 done.set()
 
             def log_message(self, format, *args):  # noqa: A002

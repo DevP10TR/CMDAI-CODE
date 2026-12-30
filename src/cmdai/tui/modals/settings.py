@@ -776,6 +776,17 @@ class SettingsModal(ModalScreen[bool]):
                 "act": lambda _step: self._toggle_bool_path("settings", "enable_worktree", False),
             },
             {
+                "id": "browser_thinking",
+                "tab": "session",
+                "group": "Browser & Shots",
+                "label": "Browser Thinking",
+                "desc": "How much the model thinks while it uses the browser or takes shots. low is the fastest that stays accurate.",
+                "kind": "cycle",
+                "get": lambda: {"off": "off", "chat": "same as chat"}.get(
+                    str((self.settings.config.get("browser") or {}).get("reasoning_level") or "low"), "low"),
+                "act": lambda step: self._cycle_path("browser", "reasoning_level", ["low", "off", "chat"], "low", step),
+            },
+            {
                 "id": "ui_timestamps",
                 "tab": "appearance",
                 "group": "Messages & Motion",

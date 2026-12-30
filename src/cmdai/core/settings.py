@@ -49,6 +49,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "browser": {
         "enabled": False,
+        # How much the model thinks while it drives the browser: low, off or
+        # chat (the same as in the chat).
+        "reasoning_level": "low",
     },
     "permissions": {
         "read": "allow",

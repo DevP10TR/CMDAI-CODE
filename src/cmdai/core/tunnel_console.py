@@ -121,7 +121,10 @@ def _start_share_http_server(html_path: str, token: str) -> tuple[socketserver.T
             with open(html_path, "rb") as f:
                 state["html"] = f.read()
         except Exception:
-            state["html"] = b"<html><body><h1>Session unavailable</h1></body></html>"
+            spec = importlib.util.spec_from_file_location("cmdai_window_style", os.path.join(_THIS_DIR, "window_style.py"))
+            style = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(style)
+            state["html"] = style.render_notice("Session unavailable", "This shared chat cannot be read any more.", good=False).encode("utf-8")
 
     _reload()
     target_path = f"/s/{token}"

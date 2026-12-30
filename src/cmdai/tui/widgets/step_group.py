@@ -25,6 +25,7 @@ _KINDS = {
     "web": "Looking up",
     "todo": "Updating the plan",
     "ask": "Waiting for your answer",
+    "subagent": "Waiting for",
 }
 _CHANGES = ("edit", "write", "delete")
 _ALIASES = {
@@ -33,6 +34,7 @@ _ALIASES = {
     **dict.fromkeys(("list", "dir", "tree", "list_dir", "list_directory"), "ls"),
     **dict.fromkeys(("multi_edit", "multiedit"), "edit"),
     **dict.fromkeys(("todos", "todo_write", "todowrite", "update_todo", "update_todos", "plan"), "todo"),
+    **dict.fromkeys(("spawn_subagent", "task"), "subagent"),
     **dict.fromkeys(("webfetch", "fetch", "websearch", "web_search", "search_web"), "web"),
 }
 _ADDED, _REMOVED = "#6a9574", "#a87272"
@@ -93,7 +95,7 @@ class StepGroup(Static):
         self._background = self.in_background()
         self.update(self.label())
         # Such a command can end long after the turn, when nothing else redraws the line.
-        if self._background and self._watch is None and self.is_mounted:
+        if self._background and self._watch is None and self.is_attached:
             self._watch = self.set_interval(1.0, self._check_background)
 
     def _check_background(self) -> None:
@@ -109,10 +111,18 @@ class StepGroup(Static):
     def doing(self) -> str:
         """What the last step is doing right now, or nothing when all are done."""
         for tool in reversed(self.tools):
+            if getattr(tool, "waiting", False):
+                continue
             if getattr(tool, "tool_running", False) and not getattr(tool, "is_backgrounded", False):
                 kind = _kind(tool)
                 if kind == "todo":
                     return _KINDS[kind]
+                if kind == "subagent":
+                    busy = sum(
+                        _kind(t) == kind and t.tool_running and not getattr(t, "is_backgrounded", False)
+                        for t in self.tools
+                    )
+                    return f"{_KINDS[kind]} {f'{busy} subagents' if busy > 1 else tool.subagent_role or 'a subagent'}"
                 target = str(getattr(tool, "target", "") or "").split("\n")[0].strip()
                 if " " not in target:
                     target = target.replace("\\", "/").rstrip("/").split("/")[-1] or target
