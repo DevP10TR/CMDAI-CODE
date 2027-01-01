@@ -31,7 +31,14 @@ _RED, _GRAY, _BOLD, _OFF = "\033[91m", "\033[90m", "\033[1m", "\033[0m"
 
 def _output(out: Optional[IO[str]]) -> IO[str]:
     os.system("") if os.name == "nt" else None  # turns colours on in the Windows console
-    return out or sys.stdout
+    out = out or sys.stdout
+    try:
+        "●└".encode(getattr(out, "encoding", None) or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        # Output sent to a file or a pipe in an older Windows code page.
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(encoding="utf-8", errors="replace")
+    return out
 
 
 def _target(args: str) -> str:

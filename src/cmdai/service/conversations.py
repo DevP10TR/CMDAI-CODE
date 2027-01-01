@@ -370,7 +370,8 @@ class ConversationManager:
         low = str(name or "").lower().strip()
         workdir = str(getattr(ctx, "workdir", conv.workdir))
         if settings.get("read_only") and low not in READ_ONLY_TOOLS and low not in ("ask_user", "todo", "todo_write"):
-            return f"This program only reads, so the tool '{low}' is not allowed."
+            return (f"Read-only: '{low}' is not allowed. To allow changes use "
+                    'CMDAICode.create(mode="auto") or on_approval=...')
         if not is_within(conv.workdir, workdir):
             return "Subagents may only work in the folder of this conversation."
         blocked = [] if settings["browser"] else _BROWSER

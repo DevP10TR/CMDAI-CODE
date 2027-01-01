@@ -277,3 +277,5 @@ with CMDAICode.create() as code:
 By default the agent only reads. `mode="auto"` lets it write files and run commands; `on_approval(tool, target)` lets your program decide about each change. `code.sessions.stream()` gives text and tool events while the agent works.
 
 For a ready terminal look (tools and spacing, no input): `from cmdai_code import display`, then `display.show(code.sessions.stream(session.id, text))`. Give `tool_line=my_function(name, target, ok, error)` to change how tools look.
+
+Full documentation: [src/cmdai_code/readme_sdk.md](src/cmdai_code/readme_sdk.md).

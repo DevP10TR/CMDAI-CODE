@@ -78,3 +78,10 @@ def test_display_with_your_own_tool_line():
     display.show([ToolStart("read", "{'path': 'a.txt'}"), ToolEnd("read")], out,
                  tool_line=lambda name, target, ok, error: f"-> {name} {target}")
     assert out.getvalue() == "-> Read a.txt\n\n"
+
+
+def test_display_works_in_an_old_code_page():
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1250")
+    display.show([ToolStart("ls", "{}"), ToolEnd("ls")], out)
+    assert "● List()" in raw.getvalue().decode("utf-8")
