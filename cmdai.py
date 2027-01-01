@@ -359,7 +359,7 @@ def main():
         return
 
     _sub = bare[1] if len(bare) >= 2 and bare[0] in ("code", "launch") else (bare[0] if bare else "")
-    if _sub in ("run", "serve", "attach", "ci") or "-p" in raw_args or "--print" in raw_args:
+    if _sub in ("run", "serve", "attach", "ci", "acp", "sdk") or "-p" in raw_args or "--print" in raw_args:
         from cmdai.cli import main as _cli_main
         _cli_main()
         return

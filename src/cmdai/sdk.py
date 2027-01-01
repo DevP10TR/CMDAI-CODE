@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Union
 
 from .core.headless import run_headless
 from .service.conversations import ServiceError
@@ -39,6 +39,7 @@ class ToolEnd:
     tool: str
     ok: bool = True
     error: str = ""
+    seconds: float = 0.0
 
 
 @dataclass
@@ -78,6 +79,43 @@ def _dict_to_event(ev: Dict[str, Any]) -> Optional[SDKEvent]:
     if etype == "result":
         return _turn(ev)
     return None
+
+
+def sdk_events(events: Iterable[Dict[str, Any]], run: int, session_id: str,
+               answer: Callable[[Dict[str, Any]], Any]) -> Iterator[SDKEvent]:
+    """The events of one run as SDK events; the last one is a `TurnComplete`."""
+    shown = ""
+    started: List[str] = []
+    for event in events:
+        if event["run"] < run:
+            continue
+        kind = event["type"]
+        if kind == "delta":
+            shown += event["text"]
+            yield TextDelta(event["text"])
+        elif kind == "message":
+            # Pieces can be gone already; the whole message comes then.
+            text = event["text"]
+            if not shown or text.startswith(shown):
+                if text[len(shown):]:
+                    yield TextDelta(text[len(shown):])
+            shown = ""
+        elif kind == "tool_start":
+            started.append(event["tool"])
+            yield ToolStart(event["tool"], str(event.get("args") or ""))
+        elif kind == "tool":
+            result = event["result"] if isinstance(event["result"], dict) else {}
+            # A quick tool can end before its start was read.
+            if event["tool"] in started:
+                started.remove(event["tool"])
+            else:
+                yield ToolStart(event["tool"], str(event.get("args") or ""))
+            yield ToolEnd(event["tool"], bool(result.get("success", result.get("ok", True))),
+                          str(result.get("error") or ""), float(event.get("seconds") or 0.0))
+        elif kind == "question":
+            answer(event)
+        elif kind == "result":
+            yield _turn(event, session_id)
 
 
 class Conversation:
@@ -216,30 +254,9 @@ class CMDAIClient:
         else:
             chat = self.create(prompt, **options)
             run = 1
-        shown = ""
-        for event in chat.events(after, run):
-            if event["run"] < run:
-                continue
-            kind = event["type"]
-            if kind == "delta":
-                shown += event["text"]
-                yield TextDelta(event["text"])
-            elif kind == "message":
-                # After a lost connection the pieces are gone and the whole message comes instead.
-                text = event["text"]
-                if not shown or text.startswith(shown):
-                    yield TextDelta(text[len(shown):])
-                shown = ""
-            elif kind == "tool_start":
-                yield ToolStart(event["tool"], str(event.get("args") or ""))
-            elif kind == "tool":
-                result = event["result"] if isinstance(event["result"], dict) else {}
-                yield ToolEnd(event["tool"], bool(result.get("success", result.get("ok", True))), str(result.get("error") or ""))
-            elif kind == "question":
-                # Nobody watches a single prompt, so the agent has to decide on its own.
-                chat._call("/answer", "POST", {"question": event["id"], "answer": ""})
-            elif kind == "result":
-                yield _turn(event, chat.id)
+        # Nobody watches a single prompt, so the agent has to decide on its own.
+        yield from sdk_events(chat.events(after, run), run, chat.id,
+                              lambda question: chat._call("/answer", "POST", {"question": question["id"], "answer": ""}))
 
     def _headers(self) -> Dict[str, str]:
         hdrs = {"Content-Type": "application/json"}

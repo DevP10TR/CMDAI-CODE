@@ -184,6 +184,7 @@ class WorkerMixin:
         chat_scroll = self.query_one("#chat-scroll", VerticalScroll)
         block = ToolBlock("summarizing", "")
         block.styles.padding = (0, 3)
+        block.styles.margin = (1, 0, 1, 0)  # apart from the "Done" line above
         block.set_expanded(True)
         block.auto_expanded = True
         chat_scroll.mount(block)

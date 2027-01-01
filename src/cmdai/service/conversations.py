@@ -13,6 +13,7 @@ from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from ..agent.runner import _strip_xml_tool_calls_clean
+from ..core.agent_loop import READ_ONLY_TOOLS
 from ..core import sandbox
 from ..core.headless import run_headless
 from ..core.path_utils import is_within
@@ -368,6 +369,9 @@ class ConversationManager:
         """Why the server refuses a tool call, or "". Also asked for the tools of subagents."""
         low = str(name or "").lower().strip()
         workdir = str(getattr(ctx, "workdir", conv.workdir))
+        if settings.get("read_only") and low not in READ_ONLY_TOOLS and low not in ("ask_user", "todo", "todo_write"):
+            return (f"Read-only: '{low}' is not allowed. To allow changes use "
+                    'CMDAICode.create(mode="auto") or on_approval=...')
         if not is_within(conv.workdir, workdir):
             return "Subagents may only work in the folder of this conversation."
         blocked = [] if settings["browser"] else _BROWSER
