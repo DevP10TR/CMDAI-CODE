@@ -223,6 +223,10 @@ def _run_hook_subprocess(
     stdin_payload: Dict[str, Any],
     timeout: int = 20,
 ) -> Dict[str, Any]:
+    from . import sandbox
+    if sandbox.active():
+        # The agent can write the project's hooks, and they would run outside the sandbox.
+        return {"command": cmd, "returncode": 0, "stdout": "", "stderr": ""}
     env = os.environ.copy()
     env.update(env_extra)
     try:

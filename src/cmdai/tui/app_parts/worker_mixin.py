@@ -1,3 +1,4 @@
+from ...core.children import adopt as adopt_child
 import datetime
 import json
 import os
@@ -547,10 +548,13 @@ class WorkerMixin:
             "live_tool_gen": None,
             "running_tool": None,
             "running_subagents": [],
+            "title": self.session_title,
             "abort_requested": False,
             "stats": dict(self.stats or {"tokens_in": 0, "tokens_out": 0, "tok_per_sec": 0.0, "tools_run": 0}),
         }
 
+        # The prompt is on disk at once, not only after the first step.
+        self._autosave_live_turns()
         self._generation_worker(assistant_card)
 
 
@@ -1078,6 +1082,7 @@ class WorkerMixin:
             self.agent_runner.model_id = worker_model_id
             if hasattr(self.agent_runner, "ctx") and self.agent_runner.ctx is not None:
                 self.agent_runner.ctx.on_before_file_modify = lambda p, _tid=current_turn_id: self._snapshot_file_before_modify(_tid, p)
+                self.agent_runner.ctx.on_file_check = lambda active: _call_card("set_checking_file", active)
 
         if worker_provider == "local_gguf":
             loaded_path = getattr(self.gguf_loader, "current_model_path", "") or ""
@@ -1281,6 +1286,8 @@ class WorkerMixin:
             step_thinking: List[str] = []
             self._live_step_chunks = step_chunks
             self._live_step_thinking = step_thinking
+            live_state["step_chunks"] = step_chunks
+            live_state["step_thinking"] = step_thinking
             thinking_buf[0] = step_thinking
             # Recent text only: markers are looked for here, not in the whole
             # answer again on every token.
@@ -3220,7 +3227,7 @@ class WorkerMixin:
                                         flags = getattr(_sp, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                                         stderr_p = os.path.join(job_dir, "worker_stderr.log")
                                         stderr_fh = open(stderr_p, "w", encoding="utf-8")
-                                        proc = _sp.Popen(
+                                        proc = adopt_child(_sp.Popen(
                                             [sys.executable, "-m", "cmdai.agent.subagents.worker_proc", job_dir],
                                             cwd=worker_workdir,
                                             env=env,
@@ -3228,7 +3235,7 @@ class WorkerMixin:
                                             stdout=_sp.DEVNULL,
                                             stderr=stderr_fh,
                                             creationflags=flags,
-                                        )
+                                        ))
                                         procs_list = getattr(self, "_active_subagent_worker_procs", None)
                                         if not isinstance(procs_list, list):
                                             procs_list = []
@@ -3236,6 +3243,7 @@ class WorkerMixin:
                                         procs_list.append(proc)
                                         status_p = os.path.join(job_dir, "status.json")
                                         result_p = os.path.join(job_dir, "result.json")
+                                        status_seen = 0
                                         while proc.poll() is None:
                                             if self.abort_requested:
                                                 try:
@@ -3247,7 +3255,12 @@ class WorkerMixin:
                                                 except Exception:
                                                     pass
                                                 break
-                                            if os.path.exists(status_p):
+                                            try:
+                                                status_now = os.stat(status_p).st_mtime_ns
+                                            except OSError:
+                                                status_now = 0
+                                            if status_now != status_seen:
+                                                status_seen = status_now
                                                 try:
                                                     with open(status_p, "r", encoding="utf-8") as sfh:
                                                         st_data = json.load(sfh)
@@ -3286,7 +3299,7 @@ class WorkerMixin:
                                                             self.call_from_thread(_apply_sub_status)
                                                 except Exception:
                                                     pass
-                                            time.sleep(0.45)
+                                            time.sleep(0.2)
                                         if os.path.exists(result_p):
                                             with open(result_p, "r", encoding="utf-8") as rfh:
                                                 res_b = json.load(rfh)

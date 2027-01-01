@@ -370,17 +370,17 @@ def test_sanitize_model_session_title_rejects_thinking_and_echoes():
 
 
 def test_bg_count_excludes_foreground_subagents():
+    from cmdai.agent.tasks import BackgroundTaskManager
     from cmdai.tui.app import CMDAICodeTUI
 
-    mgr = MagicMock()
-    mgr.has_active_background.return_value = True
-    mgr.has_finished_notifications.return_value = False
-    mgr.list_tasks.return_value = [{"status": "running", "session_id": "s1"}]
-    mgr.list_subagents.return_value = [
-        {"status": "running", "background": False, "session_id": "s1"},
-        {"status": "running", "background": False, "session_id": "s1"},
-        {"status": "running", "background": False, "session_id": "s1"},
-    ]
+    mgr = BackgroundTaskManager()
+    task = MagicMock(session_id="s1")
+    task.is_running.return_value = True
+    task.poll.return_value = None
+    mgr.tasks["task_1"] = task
+    mgr._notified_tasks.add("task_1")
+    for sid in ("a", "b", "c"):
+        mgr.register_subagent(sid, "R", "goal", session_id="s1")
 
     bar = MagicMock()
     app = CMDAICodeTUI.__new__(CMDAICodeTUI)
@@ -399,17 +399,14 @@ def test_bg_count_excludes_foreground_subagents():
         app._tick_meta_spinner()
     bar.set_bg_count.assert_called_with(1)
 
-    mgr.list_subagents.return_value[0]["background"] = True
+    mgr.subagents["a"]["background"] = True
     with patch("cmdai.agent.tasks.BackgroundTaskManager.get_instance", return_value=mgr):
         app._tick_meta_spinner()
     bar.set_bg_count.assert_called_with(2)
 
     # A 3-member backgrounded team counts as 1 (plus 1 task = 2 total)
-    mgr.list_subagents.return_value = [
-        {"status": "running", "background": True, "session_id": "s1", "team": "Audyt Koled"},
-        {"status": "running", "background": True, "session_id": "s1", "team": "Audyt Koled"},
-        {"status": "running", "background": True, "session_id": "s1", "team": "Audyt Koled"},
-    ]
+    for info in mgr.subagents.values():
+        info.update(background=True, team="Audyt Koled")
     app._last_bottom_bg_count = None
     with patch("cmdai.agent.tasks.BackgroundTaskManager.get_instance", return_value=mgr):
         app._tick_meta_spinner()

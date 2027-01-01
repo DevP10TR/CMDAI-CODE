@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .sdk import (
         CMDAIClient,
+        Conversation,
         SDKEvent,
         TextDelta,
         ToolEnd,
@@ -17,6 +18,7 @@ __version__ = "1.0.0"
 __all__ = [
     "__version__",
     "CMDAIClient",
+    "Conversation",
     "SDKEvent",
     "TextDelta",
     "ToolStart",

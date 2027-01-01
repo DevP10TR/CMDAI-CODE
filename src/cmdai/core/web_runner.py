@@ -1,6 +1,7 @@
 """Standalone `cmdai code --web` runner combining CMDAI CODE's `desktop_bridge` FastAPI backend
 with the lightweight Rust `cmdai-web` host serving the authentic CMDAI CODE DESKTOP UI."""
 
+from .children import adopt as adopt_child
 import os
 import signal
 import socket
@@ -46,7 +47,7 @@ def start_desktop_bridge_process(workdir: str, port: int, token: str) -> subproc
     env[BRIDGE_TOKEN_ENV] = token
     src_dir = os.path.join(app_root, "src")
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    return subprocess.Popen(
+    return adopt_child(subprocess.Popen(
         [
             sys.executable,
             bridge_script,
@@ -58,7 +59,7 @@ def start_desktop_bridge_process(workdir: str, port: int, token: str) -> subproc
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-    )
+    ))
 
 
 def _resolve_initial_web_workdir(explicit_workdir: str) -> str:

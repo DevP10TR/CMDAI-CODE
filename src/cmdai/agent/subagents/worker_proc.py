@@ -189,6 +189,7 @@ def run_worker_job(job_dir: str) -> int:
     file_seq_counter: Dict[str, int] = {}
     cancelled_seen: set[str] = set()
     state_lock = threading.Lock()
+    last_status: List[str] = [""]
     stop_monitor = threading.Event()
 
     for c in calls:
@@ -309,14 +310,18 @@ def run_worker_job(job_dir: str) -> int:
             pass
 
         try:
-            _atomic_write_json(status_path, {"agents": agents_snap, "teams": teams_snap})
+            status = {"agents": agents_snap, "teams": teams_snap}
+            encoded = json.dumps(status, ensure_ascii=False, sort_keys=True, default=str)
+            if encoded != last_status[0]:
+                _atomic_write_json(status_path, status)
+                last_status[0] = encoded
         except Exception:
             pass
 
     def _monitor_loop() -> None:
         while not stop_monitor.is_set():
             _flush_streams_and_status()
-            stop_monitor.wait(0.45)
+            stop_monitor.wait(0.15)
 
     mon_thread = threading.Thread(target=_monitor_loop, daemon=True)
     mon_thread.start()

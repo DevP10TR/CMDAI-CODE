@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .children import adopt as adopt_child
 import atexit
 import os
 import queue
@@ -186,12 +187,12 @@ class PtyTerminalSession:
         env.setdefault("COLORTERM", "truecolor")
 
         if os.name == "nt" and winpty is not None:
-            proc = winpty.PtyProcess.spawn(
+            proc = adopt_child(winpty.PtyProcess.spawn(
                 argv,
                 cwd=wd,
                 env=env,
                 dimensions=(rows, cols),
-            )
+            ))
             self._proc = proc
             self._master_fd = None
             self._backend = "conpty"
@@ -210,7 +211,7 @@ class PtyTerminalSession:
                 if fcntl is not None and termios is not None and struct is not None:
                     winsize = struct.pack("HHHH", rows, cols, 0, 0)
                     fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
-                proc = subprocess.Popen(
+                proc = adopt_child(subprocess.Popen(
                     argv,
                     cwd=wd,
                     env=env,
@@ -219,7 +220,7 @@ class PtyTerminalSession:
                     stderr=slave_fd,
                     close_fds=True,
                     start_new_session=True,
-                )
+                ))
             finally:
                 try:
                     os.close(slave_fd)
@@ -239,7 +240,7 @@ class PtyTerminalSession:
             self._reader_thread.start()
         else:
             # Pipe fallback when winpty is unavailable
-            proc = subprocess.Popen(
+            proc = adopt_child(subprocess.Popen(
                 argv,
                 cwd=wd,
                 env=env,
@@ -247,7 +248,7 @@ class PtyTerminalSession:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
-            )
+            ))
             self._proc = proc
             self._master_fd = None
             self._backend = "pipe"

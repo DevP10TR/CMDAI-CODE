@@ -9,6 +9,7 @@ mainline `llama.cpp`'s `llama-server.exe`, enabling:
 
 from __future__ import annotations
 
+from .children import adopt as adopt_child
 import atexit
 import json
 import os
@@ -435,13 +436,13 @@ class LlamaServerProxy:
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self._port = port
         self._base_url = f"http://127.0.0.1:{port}"
-        self._proc = subprocess.Popen(
+        self._proc = adopt_child(subprocess.Popen(
             cmd,
             cwd=os.path.dirname(self.server_exe),  # type: ignore[arg-type]
             stdout=log_f,
             stderr=subprocess.STDOUT,
             creationflags=flags,
-        )
+        ))
         log_f.close()
 
         deadline = time.time() + max(10.0, float(startup_timeout))

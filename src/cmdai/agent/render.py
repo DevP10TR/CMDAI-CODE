@@ -452,15 +452,36 @@ def render_command_output(
 
 import re as _re
 
+# A quoted value may hold ">" (`2>&1`, `NR>=10`).  Its closing quote is the one
+# followed by the end of the tag or by the next `key=`.  An unterminated quote
+# falls through to the plain "up to the first >" reading.
+# The value cannot run past such a quote, so it has one possible end: otherwise a
+# failing match retries every `">` in a written file and a large write stalls.
+_ATTR_END = r"(?=\s*/>|>|\s+\w+\s*=)"
+_QUOTED_ATTR = "|".join(
+    rf"=\s*{q}(?:(?!</?tool:|{q}{_ATTR_END})[\s\S])*{q}{_ATTR_END}" for q in ('"', "'")
+)
+TOOL_ATTRS = rf"(?:{_QUOTED_ATTR}|(?!{_QUOTED_ATTR})[^>])*?"
+_BARRED_TOOL_RE = _re.compile(r"(?<!`)<[｜|]{1,2}[ \t]*(/?)tool:", _re.IGNORECASE)
+
+
+def normalize_tool_tags(text: str) -> str:
+    """DeepSeek writes `<｜tool:read ...>`; make it the ordinary `<tool:read ...>`."""
+    return _BARRED_TOOL_RE.sub(r"<\1tool:", text) if text else ""
+
+
 _TOOL_BLOCK_RE = _re.compile(
-    r"<(?:tool:[A-Za-z0-9_]+|tool_call|function_call)\b[\s\S]*?"
-    r"(?:/>|</(?:tool:)?[A-Za-z0-9_]+>|</tool_call>|</function_call>)",
+    rf"<tool:(?P<name>[A-Za-z0-9_]+)\b{TOOL_ATTRS}(?:/>|>[\s\S]*?</(?:tool:\w+|(?P=name)|tool)>)"
+    r"|<(?:tool_call|function_call)\b[\s\S]*?(?:/>|</tool_call>|</function_call>)",
     _re.IGNORECASE,
 )
 _TOOL_TAG_RE = _re.compile(
-    r"</?(?:tool:[A-Za-z0-9_]+|tool_call|function_call|tool_response)\b[^>]*>",
+    rf"</?(?:tool:[A-Za-z0-9_]+|tool_call|function_call|tool_response)\b{TOOL_ATTRS}>",
     _re.IGNORECASE,
 )
+_TOOL_OPEN_RE = _re.compile(rf"<tool:[A-Za-z0-9_]+\b{TOOL_ATTRS}(/?)>", _re.IGNORECASE)
+_CLOSING_TOOL_RE = _re.compile(r"</tool:[^>]*>", _re.IGNORECASE)
+_OPEN_QUOTE_RE = _re.compile(r"=\s*[\"']")
 _ARG_TAG_RE = _re.compile(
     r"</?(?:arg_key|arg_value)(?::[^>]*)?(?:\s[^>]*)?>",
     _re.IGNORECASE,
@@ -481,6 +502,10 @@ _PARTIAL_TAG_RE = _re.compile(
 _TAG_PREFIXES = (
     "tool:",
     "/tool:",
+    "｜tool:",
+    "|tool:",
+    "｜｜tool:",
+    "||tool:",
     "tool_call",
     "/tool_call",
     "|tool_call",
@@ -567,9 +592,21 @@ def _tag_end(tail: str) -> int:
                 return -1
         gt = tail.find(">")
         return gt + 1 if gt >= 0 else -1
+    if low.startswith("<tool:"):
+        opened = _TOOL_OPEN_RE.match(tail)
+        if opened is None:
+            return -1
+        # Mid-stream the "/>" of `cmd="echo '<br/>` is still inside its value.
+        unquoted = _re.sub(_QUOTED_ATTR, "", opened.group(0))
+        if _re.search(r"=\s*[\"']", unquoted) and len(tail) < 4000:
+            return -1
+        if opened.group(1):
+            return opened.end()
+        close = low.find("</tool:", opened.end())
+        gt = tail.find(">", close) if close >= 0 else -1
+        return gt + 1 if gt >= 0 else -1
     if (
-        low.startswith("<tool:")
-        or low.startswith("<tool_call")
+        low.startswith("<tool_call")
         or low.startswith("<function_call")
     ):
         self_close = low.find("/>")
@@ -605,7 +642,7 @@ def strip_internal_markup(text: str, keep_thinking: bool = False) -> str:
     """
     if not text:
         return ""
-    clean = str(text)
+    clean = normalize_tool_tags(str(text))
     clean = _DSML_BLOCK_RE.sub("", clean)
     clean = _DSML_TAG_RE.sub("", clean)
     clean = _PIPE_TOOL_BLOCK_RE.sub("", clean)
@@ -662,12 +699,37 @@ class StreamingMarkupFilter:
         self.keep_thinking = bool(keep_thinking)
         self.max_buffer = int(max_buffer)
         self._buf = ""
+        # Where to resume looking for "</tool:" while a tool body is streaming.
+        self._scan_from = 0
+
+    def _still_in_body(self) -> bool:
+        """True while the open tool tag has no closing tag yet.
+
+        Only the new text is searched: reading the whole buffer again for every
+        token made a large write quadratic.
+        """
+        if not self._scan_from:
+            return False
+        if _CLOSING_TOOL_RE.search(self._buf, self._scan_from):
+            self._scan_from = 0
+            return False
+        self._scan_from = max(self._scan_from, len(self._buf) - 8)
+        if len(self._buf) > self.max_buffer:
+            # A huge file write: keep the header (for the live row) and the end.
+            self._buf = self._buf[:2000] + self._buf[-64:]
+            self._scan_from = 2000
+        return True
 
     def feed(self, chunk: str) -> str:
         chunk = str(chunk or "")
         if not chunk and not self._buf:
             return ""
-        self._buf += chunk
+        # A barred tag can only be split across the last few characters.
+        cut = max(0, len(self._buf) - 16)
+        tail_new = self._buf[cut:] + chunk
+        self._buf = self._buf[:cut] + normalize_tool_tags(tail_new)
+        if self._still_in_body():
+            return ""
         out: List[str] = []
         while True:
             lt = self._buf.find("<")
@@ -686,6 +748,11 @@ class StreamingMarkupFilter:
                 continue
             end = _tag_end(tail)
             if end < 0:
+                opened = _TOOL_OPEN_RE.match(tail) if tail[:6].lower() == "<tool:" else None
+                if opened and not opened.group(1) and not _OPEN_QUOTE_RE.search(
+                        _re.sub(_QUOTED_ATTR, "", opened.group(0))):
+                    self._scan_from = opened.end()
+                    break
                 if len(self._buf) > self.max_buffer:
                     # A runaway tool call (huge file write).  It is still a
                     # tool call, not prose; drop it and wait for the next one.
@@ -754,5 +821,6 @@ class StreamingMarkupFilter:
 
     def reset(self) -> None:
         self._buf = ""
+        self._scan_from = 0
 
 

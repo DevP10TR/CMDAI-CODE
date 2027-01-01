@@ -7,12 +7,15 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any, List, Optional
 
 from .verifier import verify_code_syntax
 
 MAX_ERRORS = 20
 _TIMEOUT = 8.0
+# A check slower than this is named on the tool row, so it does not look stuck.
+_SLOW_AFTER = 0.7
 _SYNTAX_EXTS = (".py", ".pyw", ".json", ".toml")
 _NODE_EXTS = (".js", ".mjs", ".cjs")
 _TSC_EXTS = (".ts", ".tsx", ".mts", ".cts")
@@ -29,10 +32,35 @@ def check_file(path: str, content: str, ctx: Any = None) -> Optional[List[str]]:
 
     A checker that is missing, slow or broken never fails the write.
     """
+    notify = getattr(ctx, "on_file_check", None)
+    timer = None
+    shown = threading.Event()
+
+    def _slow() -> None:
+        shown.set()
+        _tell(notify, True)
+
+    if callable(notify):
+        timer = threading.Timer(_SLOW_AFTER, _slow)
+        timer.daemon = True
+        timer.start()
     try:
         return _check(path, content, ctx)
     except Exception:
         return None
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join(timeout=2.0)
+            if shown.is_set():
+                _tell(notify, False)
+
+
+def _tell(notify: Any, active: bool) -> None:
+    try:
+        notify(active)
+    except Exception:
+        pass
 
 
 def describe(errors: Optional[List[str]]) -> str:
@@ -55,6 +83,11 @@ def _check(path: str, content: str, ctx: Any) -> Optional[List[str]]:
         valid, error = verify_code_syntax(path, content)
         if not valid:
             return [error]
+
+    from ..core import sandbox
+    if sandbox.active():
+        # Language servers and project tools run code from the project, outside the sandbox.
+        return [] if checked else None
 
     found = _language_server(path, workdir)
     if found is None:

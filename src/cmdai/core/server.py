@@ -50,8 +50,8 @@ class BackgroundHTTPServer:
         self._thread: Optional[threading.Thread] = None
         self.is_running = False
 
-        # Every request needs one of these tokens. Until /tunnel, /live or
-        # `cmdai code --serve` sets one, the server refuses everything.
+        # Every request needs one of these tokens. Until /tunnel or /live sets
+        # one, the server refuses everything. The SDK has its own server.
         self._lock = threading.Lock()
         self._remote_token: str = ""
         self._remote_pin: str = ""
@@ -99,7 +99,7 @@ class BackgroundHTTPServer:
             return token, pin_val
 
     def enable_api(self, token: str = "") -> str:
-        """Let `cmdai code --serve` clients in with this token; returns it."""
+        """Let clients in with this token; returns it."""
         with self._lock:
             self._api_token = token.strip() or new_token()
             return self._api_token
@@ -454,17 +454,6 @@ class BackgroundHTTPServer:
                     sm = SessionManager()
                     sessions = sm.list_sessions(current_dir=server_self.workdir)
                     self._send_json({"ok": True, "sessions": sessions})
-                elif path == "/api/tags":
-                    self._send_json({
-                        "models": [
-                            {
-                                "name": getattr(server_self.app_ref, "current_model_id", "cmdai-code"),
-                                "model": getattr(server_self.app_ref, "current_model_id", "cmdai-code"),
-                                "modified_at": "2026-11-19T00:00:00Z",
-                                "size": 7000000000,
-                            }
-                        ]
-                    })
                 elif path == "/api/remote/state":
                     if not self._check_remote_auth():
                         return
@@ -565,80 +554,7 @@ class BackgroundHTTPServer:
                 except Exception:
                     data = {}
 
-                if path in ("/api/chat", "/api/generate", "/v1/chat/completions"):
-                    self._send_json({
-                        "id": "chatcmpl-cmdai",
-                        "object": "chat.completion",
-                        "choices": [
-                            {
-                                "message": {
-                                    "role": "assistant",
-                                    "content": "CMDAI CODE background server response.",
-                                },
-                                "finish_reason": "stop",
-                            }
-                        ],
-                    })
-                elif path == "/api/v1/run":
-                    if not self._check_remote_auth():
-                        return
-                    prompt = str(data.get("prompt", "")).strip()
-                    if not prompt:
-                        self._send_json({"ok": False, "error": "Empty prompt"}, status=400)
-                        return
-                    from .headless import run_headless
-                    req_workdir = str(data.get("workdir") or server_self.workdir)
-                    stream_sse = bool(data.get("stream", False))
-                    if stream_sse:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-
-                        def _on_ev(ev: Dict[str, Any]) -> None:
-                            try:
-                                line = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
-                                self.wfile.write(line)
-                                self.wfile.flush()
-                            except Exception:
-                                pass
-
-                        res = run_headless(
-                            prompt=prompt,
-                            workdir=req_workdir,
-                            provider=str(data.get("provider") or ""),
-                            model=str(data.get("model") or ""),
-                            continue_session=bool(data.get("continue_session", False)),
-                            session_id=str(data.get("session_id") or ""),
-                            title=str(data.get("title") or ""),
-                            files=data.get("files") if isinstance(data.get("files"), list) else None,
-                            max_turns=int(data.get("max_turns") or 0),
-                            allowed_tools=data.get("allowed_tools") if isinstance(data.get("allowed_tools"), list) else None,
-                            disallowed_tools=data.get("disallowed_tools") if isinstance(data.get("disallowed_tools"), list) else None,
-                            max_budget_usd=float(data.get("max_budget_usd") or 0.0),
-                            json_schema=data.get("json_schema") if isinstance(data.get("json_schema"), dict) else None,
-                            on_event=_on_ev,
-                        )
-                        _on_ev({"type": "result", **res})
-                    else:
-                        res = run_headless(
-                            prompt=prompt,
-                            workdir=req_workdir,
-                            provider=str(data.get("provider") or ""),
-                            model=str(data.get("model") or ""),
-                            continue_session=bool(data.get("continue_session", False)),
-                            session_id=str(data.get("session_id") or ""),
-                            title=str(data.get("title") or ""),
-                            files=data.get("files") if isinstance(data.get("files"), list) else None,
-                            max_turns=int(data.get("max_turns") or 0),
-                            allowed_tools=data.get("allowed_tools") if isinstance(data.get("allowed_tools"), list) else None,
-                            disallowed_tools=data.get("disallowed_tools") if isinstance(data.get("disallowed_tools"), list) else None,
-                            max_budget_usd=float(data.get("max_budget_usd") or 0.0),
-                            json_schema=data.get("json_schema") if isinstance(data.get("json_schema"), dict) else None,
-                        )
-                        self._send_json(res, status=200 if res.get("ok") else 500)
-                elif path == "/api/remote/prompt":
+                if path == "/api/remote/prompt":
                     if not self._check_remote_auth():
                         return
                     prompt = str(data.get("prompt", "")).strip()

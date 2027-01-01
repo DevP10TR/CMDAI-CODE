@@ -33,6 +33,8 @@ if _SRC_DIR in sys.path:
     sys.path.remove(_SRC_DIR)
 sys.path.insert(0, _SRC_DIR)
 
+from cmdai.core.children import adopt as adopt_child
+
 _tunnel_spec = importlib.util.spec_from_file_location(
     "_cmdai_code_tunnel_mod", os.path.join(_THIS_DIR, "tunnel.py")
 )
@@ -63,7 +65,7 @@ def _enable_ansi() -> None:
 def _copy_clipboard(text: str) -> bool:
     try:
         if sys.platform == "win32":
-            p = subprocess.Popen(["clip"], stdin=subprocess.PIPE, shell=False)
+            p = adopt_child(subprocess.Popen(["clip"], stdin=subprocess.PIPE, shell=False))
             p.communicate(input=text.encode("utf-8"))
             return p.returncode == 0
     except Exception:
@@ -197,7 +199,7 @@ def _wait_for_tunnel_ready(base_url: str, timeout: float = 18.0) -> bool:
 
 
 def _start_cloudflared(cf_bin: str, local_url: str, timeout: float = 28.0) -> tuple[subprocess.Popen, Optional[str]]:
-    proc = subprocess.Popen(
+    proc = adopt_child(subprocess.Popen(
         [cf_bin, "tunnel", "--url", local_url, "--protocol", "http2", "--no-autoupdate"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -205,7 +207,7 @@ def _start_cloudflared(cf_bin: str, local_url: str, timeout: float = 28.0) -> tu
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-    )
+    ))
     found_url: list[Optional[str]] = [None]
     url_done = threading.Event()
     conn_done = threading.Event()
@@ -372,7 +374,7 @@ def main() -> int:
                 input("\n  Press Enter to close...")
                 return 1
             web_port = _pick_free_port()
-            web_proc = subprocess.Popen(
+            web_proc = adopt_child(subprocess.Popen(
                 [
                     rust_web,
                     "--host", "127.0.0.1",
@@ -382,7 +384,7 @@ def main() -> int:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-            )
+            ))
             time.sleep(0.35)
             local_url = f"http://127.0.0.1:{web_port}"
             route_suffix = f"/l/{token}"
@@ -397,7 +399,7 @@ def main() -> int:
                 env = os.environ.copy()
                 env["CMDAI_BRIDGE_TOKEN"] = token
                 env["PYTHONPATH"] = _SRC_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-                bridge_proc = subprocess.Popen(
+                bridge_proc = adopt_child(subprocess.Popen(
                     [
                         sys.executable,
                         bridge_script,
@@ -409,7 +411,7 @@ def main() -> int:
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                )
+                ))
                 # Wait briefly for FastAPI bridge to accept connections
                 deadline = time.time() + 12.0
                 while time.time() < deadline:

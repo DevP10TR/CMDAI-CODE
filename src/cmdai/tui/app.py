@@ -5,6 +5,7 @@ import re
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from rich.text import Text
@@ -33,7 +34,10 @@ from ..core.capabilities import (
     get_model_capability,
     normalize_level,
 )
+from ..core import children
+from ..core.close_hook import on_terminal_close
 from ..core.engine import SimpleGGUFLoader
+from ..core.freeze_watch import FreezeWatch
 from ..core.providers import PROVIDERS_CATALOG, stream_chat_completion
 from ..core.resource_limits import (
     build_summarization_payload,
@@ -633,6 +637,12 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         self._ui_bus_timer = self.set_interval(0.033, self._drain_ui_bus)
         self._input_health_timer = self.set_interval(5.0, self._check_input_health)
         self._idle_sleep_timer = self.set_interval(10.0, self._check_idle_sleep)
+        self.set_interval(3.0, self._autosave_live_turns)
+        if not self.is_headless:
+            self._close_hook = on_terminal_close(self._save_before_close, self.exit)
+            self._freeze_watch = FreezeWatch(Path.home() / ".cmdai" / "freeze.log")
+            if self._freeze_watch.start():
+                self.set_interval(1.0, self._beat_freeze_watch)
         try:
             self.screen_change_signal.subscribe(self, lambda _s: self._sync_modal_visibility())
         except Exception:
@@ -665,10 +675,6 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                     lambda text: self.call_from_thread(self.notify, text, title="Bash", timeout=8.0),)).start()
             else:
                 self.notify(shell.MISSING_BASH, title="Bash", severity="warning", timeout=20, markup=False)
-
-        port = self.settings.config.get("server", {}).get("port", 8080)
-        self.http_server = BackgroundHTTPServer(port=port, app_ref=self)
-        self.http_server.start()
 
         hero_inp = self.query_one("#hero-prompt-input", AutoExpandingInput)
         self.set_focus(hero_inp)
@@ -778,7 +784,17 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
         except Exception:
             pass
 
+    def _beat_freeze_watch(self) -> None:
+        if self._freeze_watch.beat():
+            self.notify(f"The interface stalled. Details are in {self._freeze_watch.path}",
+                        title="Freeze", severity="warning", timeout=10.0, markup=False)
+
     def on_unmount(self) -> None:
+        watch = getattr(self, "_freeze_watch", None)
+        if watch is not None:
+            watch.stop()
+        # The turns of other sessions first; the visible one is flushed below.
+        self._autosave_live_turns(skip_current=True)
         self._flush_live_turn_to_session()
         try:
             self.abort_requested = True
@@ -794,6 +810,13 @@ class CMDAICodeTUI(UIMixin, SessionsMixin, CommandsMixin, WorkerMixin, App):
                 self.http_server.revoke_remote()
         except Exception:
             pass
+        # The session is on disk by now: stop the helpers, and do not let a
+        # stuck thread keep the app alive.
+        children.kill_all()
+        if not self.is_headless:
+            leave = threading.Timer(5.0, os._exit, (0,))
+            leave.daemon = True
+            leave.start()
 
     # --- Remote Rust Web UI & Cloudflare Tunnel Hooks ---
     def submit_remote_prompt(self, prompt: str) -> None:

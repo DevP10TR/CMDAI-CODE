@@ -5,6 +5,7 @@ Powers both:
 - `/share`  (Read-only session sharing served in an ephemeral terminal window)
 """
 
+from .children import adopt as adopt_child
 import hashlib
 import os
 import re
@@ -100,14 +101,14 @@ def start_web_host(rust_bin: str, port: int, backend_port: int, token: str,
         base.append("--local")
     quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     env = {**os.environ, "CMDAI_WEB_TOKEN": token, "CMDAI_WEB_PIN": pin}
-    proc = subprocess.Popen(base, env=env, **quiet)
+    proc = adopt_child(subprocess.Popen(base, env=env, **quiet))
     if not _answers_without_token(port):
         return proc
     # A host built before it read the token from the environment is now open.
     # It understands the same token as an argument, so restart it that way.
     proc.terminate()
     proc.wait(timeout=5)
-    return subprocess.Popen(base + ["--token", token] + (["--pin", pin] if pin else []), **quiet)
+    return adopt_child(subprocess.Popen(base + ["--token", token] + (["--pin", pin] if pin else []), **quiet))
 
 
 def _sha256(path: str) -> str:
@@ -528,7 +529,7 @@ def launch_tunnel_terminal(
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
 
-    return subprocess.Popen(cmd, creationflags=creationflags, cwd=get_app_root())
+    return adopt_child(subprocess.Popen(cmd, creationflags=creationflags, cwd=get_app_root()))
 
 
 def write_temp_share_html(html_content: str, session_id: str = "session") -> str:

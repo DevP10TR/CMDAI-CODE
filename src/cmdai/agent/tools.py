@@ -25,6 +25,7 @@ class AgentContext:
         self.mode: str = "auto"
         self.pending_images: List[Dict[str, str]] = []
         self.on_before_file_modify: Optional[Callable[[str], None]] = None
+        self.on_file_check: Optional[Callable[[bool], None]] = None
         # Lets the user stop a command that is still running.
         self.is_aborted: Optional[Callable[[], bool]] = None
         # Set by the runner: may the app run this command without asking?

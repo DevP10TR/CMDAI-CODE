@@ -6,6 +6,7 @@ a separate Linux system with other paths and other installed programs.
 
 from __future__ import annotations
 
+from .children import adopt as adopt_child
 import hashlib
 import os
 import platform
@@ -130,6 +131,9 @@ def _unpack(archive: str, folder: str) -> None:
 
 def popen(cmd: str, **kwargs: Any) -> "subprocess.Popen[Any]":
     """Start `cmd` in Bash. `kill_tree` later stops it with everything it started."""
+    from . import sandbox
+    if sandbox.active():
+        return _popen_isolated(cmd, kwargs)
     bash = find_bash()
     if not bash:
         raise FileNotFoundError(MISSING_BASH)
@@ -146,6 +150,25 @@ def popen(cmd: str, **kwargs: Any) -> "subprocess.Popen[Any]":
         os.unlink(script)
         raise
     proc._cmdai_script = script  # type: ignore[attr-defined]
+    adopt_child(proc)  # before its own job, which then nests inside the app's
+    if os.name == "nt":
+        proc._cmdai_job = _new_job(proc)  # type: ignore[attr-defined]
+    return proc
+
+
+def _popen_isolated(cmd: str, kwargs: Dict[str, Any]) -> "subprocess.Popen[Any]":
+    """`popen` inside the sandbox. It never falls back to running outside of it."""
+    from . import sandbox
+
+    argv, container = sandbox.isolated_command(cmd, kwargs.get("cwd") or os.getcwd())
+    kwargs = {**kwargs, "cwd": None, "env": sandbox.outer_environment()}
+    if os.name == "nt":
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+    else:
+        kwargs.setdefault("start_new_session", True)
+    proc = subprocess.Popen(argv, **kwargs)
+    proc._cmdai_container = container  # type: ignore[attr-defined]
+    adopt_child(proc)  # before its own job, which then nests inside the app's
     if os.name == "nt":
         proc._cmdai_job = _new_job(proc)  # type: ignore[attr-defined]
     return proc
@@ -167,6 +190,11 @@ def run(cmd: str, timeout: Optional[float] = None, **kwargs: Any) -> "subprocess
 
 def kill_tree(proc: "subprocess.Popen[Any]") -> None:
     """Stop a process from `popen` and every process it started."""
+    container = getattr(proc, "_cmdai_container", "")
+    if container:
+        # Ending the Docker client alone would leave the container running.
+        from .sandbox import kill_container
+        kill_container(container)
     job = getattr(proc, "_cmdai_job", None)
     if job is not None:
         job.terminate()
