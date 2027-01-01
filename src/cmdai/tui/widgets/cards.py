@@ -2431,7 +2431,8 @@ class ToolBlock(Vertical):
         self.details_widget.styles.display = "none"
         if is_sum_init:
             self.details_widget.styles.text_wrap = "wrap"
-            init_txt = Text("Summarizing conversation history…", style="dim #8b949e")
+            # No box until there is text: the row itself says what is running.
+            init_txt = Text("")
             self._original_details = init_txt
             self.details_text = init_txt.plain
         else:
@@ -2534,6 +2535,8 @@ class ToolBlock(Vertical):
             return
         self.summary_live_text += str(chunk)
         self.details_text = self.summary_live_text
+        if self.is_expanded:
+            self.details_widget.styles.display = "block"
         try:
             md = Markdown(self.summary_live_text)
             self._original_details = md
@@ -3862,6 +3865,9 @@ class ToolBlock(Vertical):
         # Expanding something with no details produced a visible empty box, which
         # reads as a broken click rather than as "nothing here yet". A block
         show = expanded and (bool(self._original_details) or bool(self.tool_running) or bool(getattr(self, "_lazy_code_payload", None)))
+        if show and self.tool_running and not self.summary_live_text and (self.tool_name or "").lower() in (
+                "summarizing", "summarize", "compact", "context_compact"):
+            show = False
         self.details_widget.styles.display = "block" if show else "none"
         if show and self._original_details:
             self._apply_horizontal_shift()

@@ -261,3 +261,19 @@ CMDAI CODE is **source-available, not open source**: the code is public, but res
 What you make with CMDAI CODE is yours. The full terms are in [LICENSE](LICENSE), and [CONTRIBUTING.md](CONTRIBUTING.md) explains how to send a change.
 
 Copyright (c) 2026 DevP10TR.
+
+## CMDAI Code as a library
+
+The agent runs inside your Python program. No server or port is needed.
+
+```python
+from cmdai_code import CMDAICode
+
+with CMDAICode.create() as code:
+    session = code.sessions.create(directory=".")
+    print(code.sessions.prompt(session.id, "What does this project do?").response)
+```
+
+By default the agent only reads. `mode="auto"` lets it write files and run commands; `on_approval(tool, target)` lets your program decide about each change. `code.sessions.stream()` gives text and tool events while the agent works.
+
+For a ready terminal look (tools and spacing, no input): `from cmdai_code import display`, then `display.show(code.sessions.stream(session.id, text))`. Give `tool_line=my_function(name, target, ok, error)` to change how tools look.

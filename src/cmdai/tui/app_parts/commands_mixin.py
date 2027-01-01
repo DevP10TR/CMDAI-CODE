@@ -145,7 +145,7 @@ class CommandsMixin:
             self._hide_hints()
             self._post_summary_prompt = prompt
             self.notify(
-                "Summarizing in progress — your message will be put back in the input.",
+                "Summarize is running — your message will be put back in the input.",
                 title="Summarize",
                 severity="warning",
                 timeout=3.0,

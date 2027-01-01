@@ -18,19 +18,21 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, Window
+from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, VSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.layout.processors import AfterInput, BeforeInput, ConditionalProcessor
 from prompt_toolkit.styles import Style, merge_styles
 from prompt_toolkit.utils import get_cwidth
+from rich.align import Align
 from rich.console import Console
 from rich.markup import escape
 from rich.padding import Padding
 from rich.text import Text
 
 from ..agent.runner import _strip_xml_tool_calls_clean
+from ..core.branding import get_hero_logo, get_plain_logo
 from ..core.capabilities import clean_model_name
 from ..core.releases import get_display_version
 from ..core.settings import get_settings
@@ -69,7 +71,13 @@ _MARKS = {
     "failed": ("✖", "class:bad", "failed"), "stopped": ("■", "class:meta-dim", "stopped"),
     "idle": ("○", "class:meta-dim", "new"),
 }
-_STYLE = merge_styles([_INLINE_STYLE, Style.from_dict({"bad": "#ff7b72 bold", "tab": "bg:#1c2430 #79c0ff bold"})])
+_STYLE = merge_styles([_INLINE_STYLE, Style.from_dict({
+    "bad": "#ff7b72 bold", "tab": "bg:#1c2430 #79c0ff bold",
+    # The input panel, the same flat one as on the main screen.
+    "box": "bg:#161b22", "model": "#58a6ff",
+    "key": "#e6edf3 bold",
+})])
+_HINTS = (("shift+tab", "mode"), ("ctrl+n", "new chat"), ("/", "commands"))
 
 
 def _cut(text: str, width: int) -> str:
@@ -273,7 +281,8 @@ class Screen:
                 out.append(event["item"])
             elif kind == "user":
                 self.state, self.stream = "working", ""
-                out.append(Text.from_markup(f"\n  [bold #58a6ff]›[/] [bold white]{escape(event['text'])}[/]"))
+                said = Text.from_markup(f"[bold #58a6ff]›[/] [bold white]{escape(event['text'])}[/]")
+                out.append(Padding(Padding(said, (1, 3), style="on #161b22"), (1, 2, 0, 2)))
             elif kind == "delta":
                 self.stream += event["text"]
             elif kind == "message":
@@ -311,14 +320,34 @@ class Screen:
             else:
                 self.console.print(item)
 
-    def header(self) -> None:
+    def version(self) -> str:
         version = get_display_version() or "v1.0.0"
-        version = version if version.lower().startswith("v") else f"v{version}"
-        info = self.info()
-        folder = _format_short_dir(info.get("workdir") or self.client.workdir)
+        return version if version.lower().startswith("v") else f"v{version}"
+
+    def folder(self) -> str:
+        return _format_short_dir(self.info().get("workdir") or self.client.workdir)
+
+    def margin(self, cols: int) -> int:
+        """A new chat sits in the middle, 80 wide like the main screen; an open one uses the window."""
+        return max(2, (cols - min(80, cols - 4)) // 2) if self.active is None else 2
+
+    def header(self) -> None:
+        address = f"[#3fb950]●[/] [dim]{self.client.base_url} · /connect shows the token[/]"
+        logo = get_hero_logo().strip("\n").splitlines()
+        width = max((len(line) for line in get_plain_logo().splitlines()), default=0)
         self.console.print()
-        self.console.print(f"  [#58a6ff]⌬[/]  [bold white]CMDAI[/] [bold #8b949e]CODE[/] [bold #58a6ff]SDK[/]  [dim]{version} · {escape(folder)}[/]")
-        self.console.print(f"     [#3fb950]●[/] [dim]{self.client.base_url} · /connect shows the token[/]")
+        if self.active is None and width and self.console.width >= width + 4:
+            # Down towards the middle: the panel follows right below.
+            for _ in range(max(0, (self.console.height - 20) // 3)):
+                self.console.print()
+            left = " " * ((self.console.width - width) // 2)
+            for line in logo:
+                self.console.print(Text(left) + Text.from_markup(line), overflow="crop", no_wrap=True)
+            self.console.print()
+            self.console.print(Align.center(Text.from_markup(f"[bold #58a6ff]SDK[/]  {address}")))
+            return
+        self.console.print("  [#58a6ff]⌬[/]  [bold white]CMDAI[/] [bold #8b949e]CODE[/] [bold #58a6ff]SDK[/]")
+        self.console.print(f"     {address}")
 
     def connection(self) -> None:
         try:
@@ -380,22 +409,46 @@ class Screen:
                 out += [(style, f" {labels[index][0]}"), ("class:meta-dim", f"{labels[index][1:]}   ")]
         return [*out, ("class:meta-dim", "+ ctrl+n")]
 
+    def mode(self) -> str:
+        return self.info().get("mode") or self.choice.mode
+
     def render_meta(self) -> List[Tuple[str, str]]:
-        info = self.info()
-        mode = info.get("mode") or self.choice.mode
-        name = clean_model_name(info["model"]) if info.get("model") else self.choice.resolve_effective_model()[2]
-        busy = self.state in _BUSY or info.get("status") == "queued"
-        lead = ("class:prompt", f"  {('⌬', '✻')[int(time.time() * 4) % 2]}  ") if busy else ("class:meta-dim", "  ⌬  ")
-        dot = ("  ·  ", "class:meta-dim")
-        out = [lead, ("class:meta-model", name), dot[::-1], (f"class:mode-{mode}", mode), dot[::-1],
-               ("class:mode-auto" if self.online else "class:bad", "● "), ("class:meta-dim", "SDK" if self.online else "offline"), dot[::-1]]
+        """Inside the panel: mode, model and provider of this chat."""
+        info, mode = self.info(), self.mode()
+        if info.get("model"):
+            name = clean_model_name(info["model"])
+        else:
+            name = self.choice.resolve_effective_model()[2]
+        return [("class:model", f"   {name}"), ("class:meta-dim", "  ·  "), (f"class:mode-{mode}", mode)]
+
+    def render_hints(self, width: int) -> List[Tuple[str, str]]:
+        """Below the panel: what happens now on the left, keys on the right."""
+        info, side = self.info(), self.margin(width)
+        inner = width - 2 * side
+        left: List[Tuple[str, str]] = []
+        if self.state in _BUSY or info.get("status") == "queued":
+            left += [("class:prompt", f"{('⌬', '✻')[int(time.time() * 4) % 2]}  ")]
         if self.notice[1] > time.time():
-            return [*out, ("class:meta-think", _cut(self.notice[0], 100))]
-        if info.get("status") == "queued":
-            return [*out, ("class:meta-think", "queued · esc cancel")]
-        if self.state in _BUSY:
-            return [*out, ("class:meta-think", "esc interrupt")]
-        return [*out, ("class:meta-dim", "ctrl+n new chat  ·  / commands")]
+            left += [("class:meta-think", _cut(self.notice[0], max(10, inner - 4)))]
+        elif info.get("status") == "queued":
+            left += [("class:meta-think", "queued · esc cancel")]
+        elif self.state in _BUSY:
+            left += [("class:key", "esc"), ("class:meta-dim", " interrupt")]
+        right: List[Tuple[str, str]] = []
+        for number, (key, what) in enumerate(_HINTS):
+            right += [("", "   " if number else ""), ("class:key", key), ("class:meta-dim", f" {what}")]
+        gap = inner - sum(get_cwidth(text) for _, text in left + right)
+        return [("", " " * side), *left, *([("", " " * gap), *right] if gap > 0 else [])]
+
+    def render_footer(self, width: int) -> List[Tuple[str, str]]:
+        """The folder under the panel, the connection and version in the corner."""
+        side = self.margin(width)
+        folder = _cut(self.folder(), max(10, width - 2 * side))
+        state = "SDK" if self.online else "offline"
+        tail = f" {state}  {self.version()}  "
+        return [("", " " * max(0, width - side - get_cwidth(folder))), ("class:meta-dim", folder),
+                ("", "\n\n" + " " * max(0, width - len(tail) - 1)),
+                ("class:mode-auto" if self.online else "class:bad", "●"), ("class:meta-dim", tail)]
 
 
 def _matches(text: str, files: Callable[[], List[str]]) -> Tuple[str, int, List[Tuple[str, str]]]:
@@ -563,6 +616,10 @@ def build_app(screen: Screen, history: Optional[InMemoryHistory] = None, pt_inpu
         return out
 
     live = Condition(lambda: screen.question is not None or screen.state in _BUSY)
+
+    def side() -> Dimension:
+        return Dimension.exact(screen.margin(app.output.get_size().columns))
+
     line = Window(height=1, char=" ")
     app: Application = Application(
         layout=Layout(HSplit([
@@ -575,17 +632,30 @@ def build_app(screen: Screen, history: Optional[InMemoryHistory] = None, pt_inpu
                 Window(FormattedTextControl(lambda: screen.render_tabs(app.output.get_size().columns)), height=1, dont_extend_height=True),
                 line,
             ]), filter=Condition(lambda: bool(screen.tabs()))),
-            Window(
-                BufferControl(buf, input_processors=[
-                    BeforeInput([("class:prompt", "  › ")]),
-                    ConditionalProcessor(AfterInput([("class:placeholder", "Type a message, / for commands, @ for files…")]),
-                                         Condition(lambda: not buf.text)),
-                ]),
-                height=Dimension(min=1, max=4), wrap_lines=True, dont_extend_height=True),
+            VSplit([
+                Window(width=side, char=" "),
+                HSplit([
+                    Window(height=1, char=" "),
+                    Window(
+                        BufferControl(buf, input_processors=[
+                            BeforeInput([("", "   ")]),
+                            ConditionalProcessor(
+                                AfterInput([("class:placeholder", "Type a message, / for commands, @ for files…")]),
+                                Condition(lambda: not buf.text)),
+                        ]),
+                        height=Dimension(min=1, max=6), wrap_lines=True, dont_extend_height=True),
+                    Window(height=1, char=" "),
+                    Window(FormattedTextControl(screen.render_meta), height=1),
+                    Window(height=1, char=" "),
+                ], style="class:box"),
+                Window(width=side, char=" "),
+            ], height=Dimension(min=5, max=10)),
             ConditionalContainer(Window(FormattedTextControl(dropdown), height=Dimension(min=1, max=6), dont_extend_height=True),
                                  filter=Condition(lambda: bool(matches()[2]))),
-            line,
-            Window(FormattedTextControl(screen.render_meta), height=1, dont_extend_height=True),
+            Window(FormattedTextControl(lambda: screen.render_hints(app.output.get_size().columns)),
+                   height=1, dont_extend_height=True),
+            Window(FormattedTextControl(lambda: screen.render_footer(app.output.get_size().columns)),
+                   height=3, dont_extend_height=True),
         ])),
         key_bindings=keys, style=_STYLE, full_screen=False, erase_when_done=True, input=pt_input, output=pt_output,
     )

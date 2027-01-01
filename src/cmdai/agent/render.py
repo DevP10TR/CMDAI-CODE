@@ -76,7 +76,7 @@ def render_tool_header(
         t_name = "MCP"
         summary = target_summary or ""
     elif tl in ("summarizing", "summarize", "compact", "context_compact"):
-        t_name = "Summarizing"
+        t_name = "Summarize"
         summary = target_summary or ""
     elif tl in ("agent_note", "note"):
         t_name = "Agent note"
@@ -237,13 +237,13 @@ def render_tool_header(
         if is_running:
             glyph = spinner_frame if spinner_frame in ("⌬", "✻") else ("⌬" if int((elapsed_s or 0.0) / 0.35) % 2 == 0 else "✻")
             text.append(f"{glyph}  ", style="#58a6ff")
-            text.append("Summarizing", style="#8b949e")
+            text.append("Summarize", style="bold #e6edf3")
             if elapsed_str:
-                text.append(f"  {elapsed_str}", style="dim #6e7681")
+                text.append(f"  {elapsed_str}", style="#58a6ff")
         else:
             glyph = "✻" if is_expanded else "⌬"
-            text.append(f"{glyph}  ", style="#8b949e")
-            text.append("Summarizing", style="#8b949e")
+            text.append(f"{glyph}  ", style="#58a6ff")
+            text.append("Summarize", style="bold #e6edf3")
             if should_show_time:
                 text.append(f"  {elapsed_str}", style="dim #6e7681")
         return text
