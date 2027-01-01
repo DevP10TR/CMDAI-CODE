@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import shutil
+import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 from .path_utils import from_bash_path, is_within, normalize_separators
 
@@ -164,69 +165,126 @@ def is_out_of_workspace_tool(
     return False, ""
 
 
+DEFAULT_IMAGE = "python:3.12"
+_CONTAINER_ROOT = "/workspace"
+# Longest command that still fits into the arguments of a Windows program.
+_MAX_COMMAND = 30_000
+
+# The sandbox of this process. `cmdai code --sdk` sets it once, before any agent runs.
+_backend = ""
+_image = DEFAULT_IMAGE
+_roots: Callable[[], List[str]] = list
+_hidden: List[str] = []
+
+
 def detect_available_sandbox() -> str:
-    """Return the best available OS-level sandbox backend on the current host."""
+    """The sandbox this computer can use: "bwrap", "docker" or "none"."""
     if sys.platform.startswith("linux") and shutil.which("bwrap"):
         return "bwrap"
-    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
-        return "seatbelt"
     if shutil.which("docker"):
-        return "docker"
+        try:
+            done = subprocess.run(
+                ["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True, timeout=20,
+                stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "none"
+        # Installed is not enough: Docker Desktop must be running, with Linux containers.
+        if done.returncode == 0 and done.stdout.strip() == "linux":
+            return "docker"
     return "none"
 
 
-def build_sandboxed_command(
-    cmd: str,
-    workdir: str,
-    sandbox_mode: str = "off",
-    docker_image: str = "python:3.12-slim",
-) -> Tuple[Optional[List[str]], str]:
-    """Wrap *cmd* in an OS-level sandbox argv if requested and available.
+def activate(backend: str, roots: Callable[[], List[str]], image: str = "", hidden: Sequence[str] = ()) -> None:
+    """Run every agent command of this process in the sandbox from now on.
 
-    Returns ``(argv_or_None, backend_used)``. When ``argv`` is ``None``, the
-    caller should run *cmd* normally without sandboxing.
+    ``roots`` returns the folders agents may work in. ``hidden`` are folders that
+    commands must not read, because they hold keys or tokens.
     """
-    mode = str(sandbox_mode or "off").lower().strip()
-    if mode in ("", "off", "none", "false"):
-        return None, "off"
+    global _backend, _roots, _image, _hidden
+    if backend not in ("", "bwrap", "docker"):
+        raise ValueError(f"Unknown sandbox: {backend}")
+    _backend, _roots, _image, _hidden = backend, roots, image or DEFAULT_IMAGE, list(hidden)
 
-    abs_work = os.path.abspath(workdir or ".")
-    if mode == "auto":
-        mode = detect_available_sandbox()
 
-    if mode == "bwrap" and sys.platform.startswith("linux") and shutil.which("bwrap"):
-        argv = [
-            "bwrap",
-            "--ro-bind", "/", "/",
-            "--bind", abs_work, abs_work,
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-            "--chdir", abs_work,
-            "--unshare-pid",
-            "--",
-            "sh", "-c", cmd,
-        ]
-        return argv, "bwrap"
+def active() -> str:
+    """The sandbox in use, or "" when commands run directly on this computer."""
+    return _backend
 
-    if mode == "seatbelt" and sys.platform == "darwin" and shutil.which("sandbox-exec"):
-        escaped = abs_work.replace('"', '\\"')
-        profile = (
-            "(version 1)"
-            "(allow default)"
-            "(deny file-write*)"
-            f'(allow file-write* (subpath "{escaped}") (subpath "/tmp") (subpath "/private/tmp"))'
-        )
-        return ["sandbox-exec", "-p", profile, "sh", "-c", cmd], "seatbelt"
 
-    if mode == "docker" and shutil.which("docker"):
-        argv = [
-            "docker", "run", "--rm",
-            "-v", f"{abs_work}:/workspace",
-            "-w", "/workspace",
-            docker_image,
-            "sh", "-c", cmd,
-        ]
-        return argv, "docker"
+def _root_of(cwd: str) -> str:
+    cwd = os.path.realpath(cwd)
+    found = [r for r in (os.path.realpath(r) for r in _roots()) if is_within(r, cwd)]
+    if not found:
+        raise PermissionError(f"The folder '{cwd}' is not allowed.")
+    return max(found, key=len)
 
-    return None, "none"
+
+def isolated_command(cmd: str, cwd: str) -> Tuple[List[str], str]:
+    """``(argv, container name)`` that runs ``cmd`` with access only to the project of ``cwd``."""
+    if len(cmd) > _MAX_COMMAND:
+        raise ValueError("The command is too long for the sandbox. Write it to a file and run the file.")
+    root, cwd = _root_of(cwd), os.path.realpath(cwd)
+    git = os.path.join(root, ".git")
+    if _backend == "bwrap":
+        home = os.path.realpath(os.path.expanduser("~"))
+        argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        for folder in dict.fromkeys([home, *(os.path.realpath(h) for h in _hidden)]):
+            if os.path.isdir(folder) and folder != "/":
+                argv += ["--tmpfs", folder]
+        argv += ["--bind", root, root]
+        if os.path.exists(git):
+            # Its config can name programs, which Git would start outside the sandbox.
+            argv += ["--ro-bind", git, git]
+        argv += ["--chdir", cwd, "--unshare-pid", "--die-with-parent", "--clearenv"]
+        for key, value in _inner_environment().items():
+            argv += ["--setenv", key, value]
+        return [*argv, "--", "bash", "-c", cmd], ""
+    if _backend == "docker":
+        name = f"cmdai-{uuid.uuid4().hex[:12]}"
+        inside = "/".join([_CONTAINER_ROOT, *(p for p in os.path.relpath(cwd, root).split(os.sep) if p != ".")])
+        argv = ["docker", "run", "--rm", "--init", "--name", name, "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "512", "-v", f"{root}:{_CONTAINER_ROOT}"]
+        if os.path.exists(git):
+            argv += ["-v", f"{git}:{_CONTAINER_ROOT}/.git:ro"]
+        if hasattr(os, "getuid"):
+            argv += ["--user", f"{os.getuid()}:{os.getgid()}"]
+        for key, value in _inner_environment().items():
+            if key != "PATH":
+                argv += ["-e", f"{key}={value}"]
+        # The agent knows the project by its path on this computer.
+        for spelling in dict.fromkeys([root, root.replace("\\", "/")]):
+            cmd = cmd.replace(spelling, _CONTAINER_ROOT)
+        return [*argv, "-w", inside, _image, "bash", "-c", cmd], name
+    raise RuntimeError("The sandbox is off.")
+
+
+def _inner_environment() -> Dict[str, str]:
+    """What a command may know about this computer: no keys and no tokens."""
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8",
+            "PYTHONUNBUFFERED": "1", "NO_COLOR": "1"}
+
+
+def outer_environment() -> Dict[str, str]:
+    """For the Docker client or bwrap itself; commands get `_inner_environment`."""
+    return dict(os.environ)
+
+
+def kill_container(name: str) -> None:
+    try:
+        subprocess.run(["docker", "kill", name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def instructions() -> str:
+    """What the agent has to know about the sandbox."""
+    if not _backend:
+        return ""
+    place = f"at {_CONTAINER_ROOT}" if _backend == "docker" else "at its usual path"
+    return ("### SANDBOX\n"
+            f"Commands run in an isolated Linux system with Bash. The project is {place}, everything outside of it "
+            "is hidden or read-only, and `.git` is read-only, so you cannot commit. Programs that you start "
+            "there are not reachable from the user's browser.")

@@ -634,8 +634,10 @@ CLI_HELP = """
   Commands:
     cmdai code [workdir]             Launch interactive TUI (default)
     cmdai code --run <prompt>          Run non-interactive headless agent
-    cmdai code --serve                 Start headless HTTP/SSE server
-    cmdai code --attach <url> [prompt] Attach to a running cmdai code server
+    cmdai code --sdk                   Chats that go on in the background
+    cmdai code --sdk --background      Only the SDK server (also: --serve)
+    cmdai code --sdk --stop            Stop the SDK server
+    cmdai code --attach <url> [prompt] Use an SDK server on another computer
     cmdai code --ci review             Review current PR/branch diff (CI bot)
     cmdai code --editor [folder]       Launch CMDAI EDITOR
     cmdai code --mcp <subcommand>      Manage MCP servers (list, add, remove)
@@ -750,8 +752,10 @@ def print_cli_help() -> None:
             ("cmdai code --web [--port 8787]", "Launch Rust-hosted Web UI locally"),
             ("cmdai code --automations install", "Install scheduled automations (also: update, remove)"),
             ("cmdai code --run <prompt>", "Run non-interactive headless agent"),
-            ("cmdai code --serve", "Start headless HTTP/SSE API server"),
-            ("cmdai code --attach <url> --token <token> [prompt]", "Connect to a running cmdai code server"),
+            ("cmdai code --sdk [--sandbox]", "Chats that go on in the background, also from your programs"),
+            ("cmdai code --sdk --background", "Only the SDK server, without the chat (also: --serve)"),
+            ("cmdai code --sdk --stop", "Stop the SDK server and its chats"),
+            ("cmdai code --attach <url> --token <token> [prompt]", "Use an SDK server on another computer"),
             ("cmdai code --ci review", "Automated PR/branch diff code review"),
             ("cmdai code --doctor", "Run system, GPU, voice & API diagnostics"),
             ("cmdai code --map [dir]", "Interactive AST Mind Map & dependency graph"),
@@ -785,7 +789,7 @@ def print_cli_help() -> None:
         _section("Examples", [
             ("cmdai code --run \"fix failing tests\"", "Run headless task in current directory"),
             ("cmdai code --run --format stream-json -f src/app.py \"explain\"", "Stream NDJSON events with file"),
-            ("cmdai code --serve --port 4096", "Expose headless server on port 4096"),
+            ("cmdai code --sdk --background --port 4096", "Run the SDK server on port 4096"),
             ("cmdai code --ci review --base origin/main --post", "Review PR diff & post GitHub comment"),
         ])
         console.print(f"  [dim]{REPO_URL}[/]\n", markup=True, highlight=False)
@@ -841,7 +845,7 @@ def _bare_words(argv: List[str]) -> List[str]:
 
 _COMMANDS = frozenset({
     "run", "serve", "attach", "ci", "doctor", "map", "editor", "mcp",
-    "tunnel", "addlocal", "update", "web", "tiny", "automations",
+    "tunnel", "addlocal", "update", "web", "tiny", "automations", "sdk",
 })
 
 
@@ -906,6 +910,34 @@ def _editor_target_args(argv: List[str]) -> List[str]:
     return [a for a in _bare_words(argv) if a not in ("editor", "code", "launch")]
 
 
+def handle_sdk(args: argparse.Namespace, server_only: bool) -> int:
+    """`cmdai code --sdk`: the chat, only the server (`--background`), or `--stop`."""
+    from .service.conversations import ServiceError
+    from .service.server import DEFAULT_PORT, ensure_server, serve, stop_server
+
+    workdir = os.path.abspath(normalize_separators(args.workdir))
+    try:
+        if args.stop:
+            stopped, text = stop_server()
+            print(f"  ⌬  {text}")
+            return 0 if stopped else 1
+        if server_only:
+            return serve(workdir, args.host, args.port, args.token, args.sandbox)
+        if args.host != "127.0.0.1" or args.port != DEFAULT_PORT or args.token:
+            print("[!] --host, --port and --token are for the server alone. Add --background.", file=sys.stderr)
+            return 1
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print("[!] The chat needs a terminal. For the server alone: cmdai code --sdk --background", file=sys.stderr)
+            return 1
+        state = ensure_server(workdir, args.sandbox)
+        from .sdk import CMDAIClient
+        from .service.screen import run_screen
+        return run_screen(CMDAIClient(workdir, args.provider, args.model, state["url"], state["token"]))
+    except ServiceError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 1
+
+
 def main():
     setup_crash_logger()
     # Windows PL console (cp1250) can't encode box glyphs — force UTF-8 output.
@@ -914,6 +946,8 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        if "acp" in sys.argv[1:4] and hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
@@ -985,9 +1019,12 @@ def main():
     parser.add_argument("--json-schema", dest="json_schema", default="", help="JSON schema string or path")
     parser.add_argument("--title", default="", help="Custom session title")
     parser.add_argument("--attach", default="", help="Attach to running cmdai code --serve URL")
-    parser.add_argument("--port", type=int, default=4096, help="Port for cmdai code --serve")
-    parser.add_argument("--host", default="127.0.0.1", help="Host for cmdai code --serve")
-    parser.add_argument("--token", default="", help="Access token for --serve and --attach (or CMDAI_SERVER_TOKEN)")
+    parser.add_argument("--port", type=int, default=4096, help="Port for cmdai code --sdk --background")
+    parser.add_argument("--host", default="127.0.0.1", help="Host for cmdai code --sdk --background")
+    parser.add_argument("--token", default="", help="Access token for the SDK server and --attach (or CMDAI_SERVER_TOKEN)")
+    parser.add_argument("--background", action="store_true", help="With --sdk: only the server, without the chat")
+    parser.add_argument("--stop", action="store_true", help="With --sdk: stop the server and every chat")
+    parser.add_argument("--sandbox", action=argparse.BooleanOptionalAction, default=None, help="With --sdk: run commands isolated")
     parser.add_argument("--base", default="origin/main", help="Base git ref for cmdai code --ci review")
     parser.add_argument("--post", action="store_true", help="Post review comment to GitHub PR")
     parser.add_argument("--pr", default="", help="PR number for cmdai code --ci review")
@@ -1025,62 +1062,39 @@ def main():
     subcmd = words[1] if len(words) > 1 and words[0] in ("code", "launch") else first
     sub_rest = words[2:] if len(words) > 1 and words[0] in ("code", "launch") else words[1:]
 
-    if subcmd == "serve":
-        import time as _time
-        from .core.server import BackgroundHTTPServer
-        workdir = os.path.abspath(normalize_separators(args.workdir))
-        srv = BackgroundHTTPServer(host=args.host, port=args.port, app_ref=None, workdir=workdir)
-        token = srv.enable_api(args.token)
-        if not srv.start():
-            print(f"[!] Failed to start server on {args.host}:{args.port}", file=sys.stderr)
-            sys.exit(1)
-        print(f"  ⌬  CMDAI CODE headless server listening on http://{srv.host}:{srv.port}")
-        print(f"     Workspace: {workdir}")
-        print(f"     Token:     {token}")
-        print("     Clients need the token: pass --token to `cmdai code --attach`, or set CMDAI_SERVER_TOKEN.")
-        print("     Press Ctrl+C to stop.")
-        try:
-            while srv.is_running:
-                _time.sleep(0.5)
-        except KeyboardInterrupt:
-            print("\n[*] Stopping server...")
-        finally:
-            srv.stop()
-        sys.exit(0)
+    if subcmd in ("sdk", "serve"):
+        sys.exit(handle_sdk(args, server_only=subcmd == "serve" or args.background))
 
     if subcmd == "attach":
+        from .core.local_auth import is_loopback
         from .sdk import CMDAIClient
+        from .service.conversations import ServiceError
         if not sub_rest:
-            print("Usage: cmdai code --attach <url> [prompt]", file=sys.stderr)
+            print("Usage: cmdai code --attach <url> --token <token> [prompt]", file=sys.stderr)
             sys.exit(1)
-        target_url = sub_rest[0]
+        # As typed, not from `sub_rest`: those words are in lower case.
+        target_url = next((a for a in unknown if a.lower() == sub_rest[0]), sub_rest[0])
+        prompt = " ".join(a for a in unknown if a not in ("code", "launch", "attach", target_url)).strip()
         if not target_url.startswith(("http://", "https://")):
             target_url = f"http://{target_url}"
-        client = CMDAIClient(workdir=os.path.abspath(normalize_separators(args.workdir)), provider=args.provider, model=args.model, base_url=target_url, token=args.token)
-        prompt_parts = [a for a in unknown if a not in ("code", "launch", "attach", sub_rest[0])]
-        inline_prompt = " ".join(prompt_parts).strip()
-        if inline_prompt:
-            res = client.run(inline_prompt, max_turns=args.max_turns, max_budget_usd=args.max_budget_usd)
-            if res.response:
-                print(res.response)
-            if res.error:
-                print(f"Error: {res.error}", file=sys.stderr)
-            sys.exit(0 if res.ok else 1)
-        print(f"  ⌬  Attached to {target_url} (type 'exit' or Ctrl+C to quit)")
-        while True:
-            try:
-                line = input("cmdai> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
-            if not line or line.lower() in ("exit", "quit", "/exit"):
-                break
-            res = client.run(line, continue_session=True, max_turns=args.max_turns)
-            if res.response:
-                print(res.response)
-            if res.error:
-                print(f"Error: {res.error}", file=sys.stderr)
-        sys.exit(0)
+        # A folder of this computer means nothing to a server somewhere else.
+        local = is_loopback(target_url.split("//", 1)[1].split("/", 1)[0])
+        workdir = os.path.abspath(normalize_separators(args.workdir)) if local else "."
+        client = CMDAIClient(workdir=workdir, provider=args.provider, model=args.model, base_url=target_url, token=args.token)
+        try:
+            client.health()
+            if not prompt:
+                from .service.screen import run_screen
+                sys.exit(run_screen(client, owner=False))
+            res = client.run(prompt, max_turns=args.max_turns, max_budget_usd=args.max_budget_usd)
+        except ServiceError as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            sys.exit(1)
+        if res.response:
+            print(res.response)
+        if res.error:
+            print(f"Error: {res.error}", file=sys.stderr)
+        sys.exit(0 if res.ok else 1)
 
     if subcmd == "ci" and sub_rest and sub_rest[0] == "review":
         from .core.ci_review import run_ci_review

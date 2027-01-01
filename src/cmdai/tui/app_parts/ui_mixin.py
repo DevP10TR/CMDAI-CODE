@@ -205,38 +205,9 @@ class UIMixin:
             from ...agent.tasks import BackgroundTaskManager
             mgr = BackgroundTaskManager.get_instance()
             curr_sid = str(getattr(self, "current_session_id", "") or "")
-            bg_active = mgr.has_active_background(session_id=curr_sid)
+            bg_count = len(mgr.active_background(session_id=curr_sid))
+            bg_active = bg_count > 0
             has_notifs = mgr.has_finished_notifications(session_id=curr_sid)
-            try:
-                task_cnt = sum(
-                    1 for t in mgr.list_tasks()
-                    if str(t.get("status") or "").lower() == "running"
-                    and (
-                        not curr_sid
-                        or not str(t.get("session_id") or "").strip()
-                        or str(t.get("session_id") or "").strip() == curr_sid
-                    )
-                )
-                bg_teams = set()
-                standalone_subs = 0
-                for s in mgr.list_subagents():
-                    if str(s.get("status") or "").lower() != "running":
-                        continue
-                    if not bool(s.get("background", False)):
-                        continue
-                    s_sid = str(s.get("session_id") or "").strip()
-                    if curr_sid and s_sid and s_sid != curr_sid:
-                        continue
-                    team_name = str(s.get("team") or s.get("team_name") or "").strip().lower()
-                    if team_name:
-                        bg_teams.add(team_name)
-                    else:
-                        standalone_subs += 1
-                bg_count = task_cnt + len(bg_teams) + standalone_subs
-                if bg_count == 0 and bg_active:
-                    bg_count = 1
-            except Exception:
-                bg_count = 1 if bg_active else 0
         except Exception:
             pass
 

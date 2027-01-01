@@ -237,6 +237,64 @@ class SessionsMixin:
         self._wait_for_session_saves()
 
 
+    def _autosave_live_turns(self, skip_current: bool = False) -> None:
+        """Save every turn still being generated, as far as it has got.
+
+        A closed terminal or a killed process runs no exit code, so what is not
+        on disk by then is lost. This only reads the live state: it is also
+        called from the console's close handler, on another thread.
+        """
+        if getattr(self, "_session_flushed_on_exit", False):
+            return
+        current = str(getattr(self, "current_session_id", "") or "")
+        for sid, info in list((getattr(self, "_active_generation_data", None) or {}).items()):
+            is_current = sid == current
+            if is_current and skip_current:
+                continue
+            try:
+                self._autosave_turn(sid, info, is_current)
+            except Exception:
+                pass
+
+    def _autosave_turn(self, sid: str, info: Dict[str, Any], is_current: bool) -> None:
+        messages = list(self.messages if is_current else info.get("messages") or [])
+        transcript = list(self._transcript if is_current else info.get("transcript") or [])
+        think = "".join(list(info.get("step_thinking") or [])).strip()
+        live = "".join(list(info.get("step_chunks") or []))
+        if live and self.agent_runner:
+            live = self.agent_runner.strip_xml_tool_calls(live)
+        live = live.strip()
+        recent = [str(t.get("text", "")) for t in transcript[-5:] if isinstance(t, dict)]
+        if think and think not in recent:
+            transcript.append({"kind": "thinking", "text": think})
+        if live and live not in recent:
+            transcript.append({"kind": "assistant", "text": live})
+            messages.append({"role": "assistant", "content": live})
+        if not messages and not transcript:
+            return
+        # Nothing new since the last time: do not rewrite the file.
+        mark = (len(messages), len(transcript), len(think), len(live))
+        if info.get("autosaved") == mark:
+            return
+        info["autosaved"] = mark
+        self._queue_session_save({
+            "session_id": sid,
+            "messages": messages,
+            "transcript": transcript,
+            "model_id": info.get("model_id") or self.current_model_id,
+            "provider_id": info.get("provider_id") or self.current_provider,
+            "workdir": info.get("workdir") or self.workdir,
+            "agent_mode": info.get("agent_mode") or self.agent_mode,
+            "title": self.session_title if is_current else str(info.get("title") or ""),
+            "stats": dict(info.get("stats") or {}),
+        })
+
+    def _save_before_close(self) -> None:
+        """The terminal is closing: a few seconds are left at most."""
+        self._autosave_live_turns()
+        self._wait_for_session_saves(timeout=4.0)
+
+
     def _record_user_turn(self, text: str, turn_id: int, time_str: str = "", timestamp: Optional[float] = None) -> None:
         now_ts = timestamp if timestamp is not None else time.time()
         t_str = time_str or time.strftime("%H:%M", time.localtime(now_ts))

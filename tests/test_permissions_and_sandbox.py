@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 from cmdai.agent.runner import AgentRunner
 from cmdai.core.sandbox import (
-    build_sandboxed_command,
     is_command_out_of_workspace,
     is_out_of_workspace_tool,
 )
@@ -99,12 +98,6 @@ def test_auto_mode_respects_explicit_allow_and_deny_outside(tmp_path):
     assert runner.check_tool_permission("write", {"path": "../other/x.txt"}, "auto") == "allow"
     assert runner.check_tool_permission("write", {"path": "my_secret.env"}, "auto") == "deny"
     assert runner.check_tool_permission("command", {"cmd": "rm -rf /"}, "auto") == "deny"
-
-
-def test_sandbox_off_returns_none(tmp_path):
-    argv, backend = build_sandboxed_command("echo hi", str(tmp_path), sandbox_mode="off")
-    assert argv is None
-    assert backend == "off"
 
 
 def test_bypass_on_allows_all_tools_and_mcp_without_asking(tmp_path):

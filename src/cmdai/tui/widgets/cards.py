@@ -1460,6 +1460,14 @@ class AssistantTurnCard(FreezableTurn, Vertical):
                 b.add_live_capture(cap)
                 break
 
+    def set_checking_file(self, active: bool) -> None:
+        """Name the slow check that runs after a write, on that write's row."""
+        for block in reversed(list(self.flow_container.query(ToolBlock)) or self.tool_blocks):
+            if block.tool_running and (block.tool_name or "").lower() in ("write", "edit", "multi_edit"):
+                block.checking_file = bool(active)
+                block.update_header()
+                return
+
     def finish_tool(self, result: Dict[str, Any], tool_name: str = "", target: str = "") -> None:
         self._tool_gen_epoch = int(getattr(self, "_tool_gen_epoch", 0)) + 1
         self.clear_generating_tool()
@@ -1470,12 +1478,13 @@ class AssistantTurnCard(FreezableTurn, Vertical):
             matched_bg = None
             for b in reversed(blocks):
                 b_name = (getattr(b, "tool_name", "") or "").lower().strip()
-                if (getattr(b, "tool_running", False) or getattr(b, "is_backgrounded", False)) and b_name in cmd_names:
+                # A row already in the background belongs to an earlier command.
+                if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False) and b_name in cmd_names:
                     matched_bg = b
                     break
             if matched_bg is None:
                 for b in reversed(blocks):
-                    if getattr(b, "tool_running", False) or getattr(b, "is_backgrounded", False):
+                    if getattr(b, "tool_running", False) and not getattr(b, "is_backgrounded", False):
                         matched_bg = b
                         break
             if matched_bg is not None:
@@ -2602,6 +2611,12 @@ class ToolBlock(Vertical):
                     mgr = BackgroundTaskManager.get_instance()
                     sid = str(getattr(self, "subagent_id", "") or getattr(self, "bg_task_id", "") or "").strip()
                     sub_info = mgr.get_subagent(sid) if sid else None
+                    if sub_info is None and sid.startswith("subagent_"):
+                        # Left over from an earlier run of the app: nothing works on it.
+                        self.is_backgrounded = False
+                        self.finish_subagent({"role": self.subagent_role or "Subagent", "goal": self.subagent_goal,
+                                              "subagent_id": sid, "status": "stopped", "elapsed": 0.0})
+                        return
                     if sub_info is not None:
                         st = str(sub_info.get("status", "running") or "running").lower()
                         if st == "running":
@@ -2645,6 +2660,10 @@ class ToolBlock(Vertical):
                                 if tid:
                                     self.bg_task_id = tid
                                 break
+                    if matched is None and tid.startswith("task_"):
+                        self.is_backgrounded = False
+                        self.finish({"success": True, "output": "This background command is no longer tracked."})
+                        return
                     if matched is not None and not matched.get("running", False):
                         self.is_backgrounded = False
                         final_el = float(matched.get("elapsed") or elapsed or 0.0)
@@ -2917,6 +2936,8 @@ class ToolBlock(Vertical):
                     pass
             target = ("  " + str(target).strip()) if str(target).strip() else ""
         is_exp = self.is_expanded if self.is_tool_expandable() else False
+        if self.tool_running and getattr(self, "checking_file", False):
+            target = f"{target}  · checking file…"
         if (self.tool_name or "").lower().strip() == "browser":
             t_clean = str(target or "").strip()
             target = f"{t_clean}  · click to open" if t_clean else "click to open"

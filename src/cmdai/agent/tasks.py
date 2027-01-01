@@ -291,19 +291,35 @@ class BackgroundTaskManager:
     def get_task(self, task_id: str) -> Optional[BackgroundTask]:
         return self.tasks.get(task_id)
 
+    def active_background(self, session_id: Optional[str] = None) -> List[str]:
+        """One key per thing still working in the background: what `&bg N` counts.
+
+        A team counts once, and a subagent that is done no longer counts even
+        while its report waits for the rest of the batch.
+        """
+        want = str(session_id or "").strip()
+
+        def _ours(owner: Any) -> bool:
+            owner = str(owner or "").strip()
+            return not want or not owner or owner == want
+
+        keys = [
+            tid for tid, t in list(self.tasks.items())
+            if t.is_running() and _ours(getattr(t, "session_id", ""))
+        ]
+        for sid, s in list(self.subagents.items()):
+            if not s.get("background") or s.get("status") != "running" or s.get("done"):
+                continue
+            if not _ours(s.get("session_id")):
+                continue
+            team = str(s.get("team") or s.get("team_name") or "").strip().lower()
+            key = f"team:{team}" if team else sid
+            if key not in keys:
+                keys.append(key)
+        return keys
+
     def has_active_background(self, session_id: Optional[str] = None) -> bool:
-        sid_str = str(session_id or "").strip()
-        for t in self.tasks.values():
-            if t.is_running():
-                t_sid = str(getattr(t, "session_id", "") or "").strip()
-                if not sid_str or not t_sid or t_sid == sid_str:
-                    return True
-        for s in self.subagents.values():
-            if bool(s.get("background")) and s.get("status") == "running":
-                s_sid = str(s.get("session_id") or "").strip()
-                if not sid_str or not s_sid or s_sid == sid_str:
-                    return True
-        return False
+        return bool(self.active_background(session_id))
 
     def register_subagent(
         self,

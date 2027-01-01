@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from typing import Dict, Any, List, Optional
 from textual import events, on
@@ -220,6 +221,23 @@ class SubagentChatScroll(VerticalScroll):
         event.stop()
 
 
+# A long run opens on its newest steps; the rest mounts when asked for.
+REPLAY_TAIL_STEPS = 40
+
+
+class _EarlierSteps(Static):
+    """Line above the newest steps that mounts the whole run."""
+
+    DEFAULT_CSS = "_EarlierSteps { width: 100%; height: 1; margin: 0 0 1 0; color: #8b949e; }"
+
+    def __init__(self, hidden: int) -> None:
+        super().__init__(f"⌬  {hidden} earlier steps · click to show", classes="earlier-steps")
+
+    def on_click(self, event: Any) -> None:
+        event.stop()
+        self.screen.show_earlier_steps()
+
+
 class SubagentChatModal(ModalScreen[None]):
     """Normal-agent-looking read-only chat for one subagent, with left/right
     navigation between sibling subagents and the system prompt dock."""
@@ -410,6 +428,7 @@ class SubagentChatModal(ModalScreen[None]):
         # 56.8s, while its text never changed.
         self._stream_has_reasoning = False
         self._stored_thinking = ""
+        self._all_steps_index = None  # agent whose whole run was asked for
         self._think_open = False
         self._think_started_ts = 0.0
         self._think_last_ts = 0.0
@@ -889,16 +908,53 @@ class SubagentChatModal(ModalScreen[None]):
             return True
         return False
 
+    def show_earlier_steps(self) -> None:
+        self._all_steps_index = self.agent_index
+        self.auto_scroll_enabled = False
+        self._render_agent()
+
+    def _skip_to_tail(self, card: Any, stream: Any) -> None:
+        """Start the replay at the newest steps of a long run."""
+        if self._all_steps_index == self.agent_index:
+            return
+        starts = [ev.seq for ev in stream.events if getattr(ev, "kind", "") == "tool_start"]
+        hidden = len(starts) - REPLAY_TAIL_STEPS
+        if hidden > 0:
+            self._stream_seq = int(starts[hidden]) - 1
+            card.flow_container.styles.display = "block"
+            card.flow_container.mount(_EarlierSteps(hidden))
+
+    def _load_then_render(self) -> None:
+        """Read a worker's stream file off the UI thread, then draw it once."""
+        cur = self._current()
+        self._ensure_stream_hydrated(cur)
+        stream = cur.get("stream") if isinstance(cur, dict) else None
+        if stream is None or not hasattr(stream, "poll_file") or getattr(stream, "events", None):
+            self.call_after_refresh(self._render_agent_and_hide_loading)
+            return
+        self._show_loading_overlay()
+
+        def _read() -> None:
+            try:
+                stream.poll_file()
+            except Exception:
+                pass
+            try:
+                self.app.call_from_thread(self._render_agent_and_hide_loading)
+            except Exception:
+                pass  # closed while reading
+
+        threading.Thread(target=_read, daemon=True).start()
+
     def on_mount(self) -> None:
         self._spin_idx = 0
         from ..widgets.helpers import SPINNER_INTERVAL
         self._spin_timer = self.set_interval(SPINNER_INTERVAL, self._advance_spinner)
         if self._needs_loading_overlay():
             self._is_loading_agent = True
-            self.set_timer(0.06, self._render_agent_and_hide_loading)
         else:
             self._hide_loading_overlay()
-            self.call_after_refresh(self._render_agent_and_hide_loading)
+        self._load_then_render()
         self.call_after_refresh(self._focus_chat)
         if self.live_agent is not None or any(b is not None and self._agent_running(b) for b in self._live_agents):
             self._refresh_timer = self.set_interval(0.06, self._refresh_live)
@@ -1320,6 +1376,7 @@ class SubagentChatModal(ModalScreen[None]):
                 pass
         if stream is not None and getattr(stream, "events", None):
             self._reset_stream_state()
+            self._skip_to_tail(card, stream)
             self._apply_stream_events(card, stream, cur)
             # Some providers expose reasoning only on the task rather than as
             # events. Feed it once through the phase machine; when the stream
@@ -1483,7 +1540,8 @@ class SubagentChatModal(ModalScreen[None]):
         self._ensure_stream_hydrated(cur)
         live = self._current_is_live() and self._agent_running()
         try:
-            self._build_card(cur, live=live)
+            with self.app.batch_update():
+                self._build_card(cur, live=live)
         except Exception:
             pass
 
@@ -1919,10 +1977,9 @@ class SubagentChatModal(ModalScreen[None]):
         self._last_stream_seq = 0
         if self._needs_loading_overlay():
             self._show_loading_overlay()
-            self.set_timer(0.06, self._render_agent_and_hide_loading)
         else:
             self._hide_loading_overlay()
-            self.call_after_refresh(self._render_agent_and_hide_loading)
+        self._load_then_render()
 
     def action_prev_agent(self) -> None:
         if len(self.agents) > 1:

@@ -20,7 +20,13 @@ from ..mcp.client import (
     image_blocks,
 )
 from .file_check import describe as describe_file_check
-from .render import render_command_output, render_edit_diff_opencode, render_tool_header
+from .render import (
+    TOOL_ATTRS,
+    normalize_tool_tags,
+    render_command_output,
+    render_edit_diff_opencode,
+    render_tool_header,
+)
 from .tool_specs import unwrap_text
 from .tools import (
     AgentContext,
@@ -369,6 +375,8 @@ class AgentRunner:
         self.on_shot_captured: Optional[Callable[[Dict[str, Any]], None]] = None
         self.ask_handler = ask_handler
         self.mcp = mcp_client
+        # Returns why a call must be refused, or "". Covers subagents as well.
+        self.guard: Optional[Callable[[str, Dict[str, Any], Any], str]] = None
         self.permissions = getattr(ctx, "permissions", None)
         if not self.permissions:
             try:
@@ -795,7 +803,7 @@ class AgentRunner:
         if not text:
             return []
 
-        text = _truncate_hallucinated_turns(text)
+        text = _truncate_hallucinated_turns(normalize_tool_tags(text))
 
         def _inside_inline_code(pos: int) -> bool:
             """True when `pos` sits inside an inline `...` span on the same line."""
@@ -1059,7 +1067,7 @@ class AgentRunner:
             raw_matches.append((match.start(), match.end(), tool_name, attrs))
 
         body_pattern = re.compile(
-            r'<tool:(\w+)(?:\s+([^>]*?))?\s*/?>(.*?)</(?:tool:)?(?:\1|tool)>',
+            rf'<tool:(\w+)(?:\s+({TOOL_ATTRS}))?\s*/?>(.*?)</(?:tool:)?(?:\1|tool)>',
             re.DOTALL | re.IGNORECASE,
         )
         for match in body_pattern.finditer(text):
@@ -1075,7 +1083,7 @@ class AgentRunner:
             raw_matches.append((match.start(), match.end(), tool_name, attrs))
 
         unclosed_body_pattern = re.compile(
-            r'<tool:(write|edit|command|shell|bash|terminal|cmd|sh|run_command|subagent)\b(?:\s+([^>]*?))?\s*/?>\s*((?:(?!</?(?:tool:|tool_call|\|tool_call)).)+)$',
+            r'<tool:(write|edit|command|shell|bash|terminal|cmd|sh|run_command|subagent)\b(?:\s+(' + TOOL_ATTRS + r'))?\s*/?>\s*((?:(?!</?(?:tool:|tool_call|\|tool_call)).)+)$',
             re.DOTALL | re.IGNORECASE,
         )
         for match in unclosed_body_pattern.finditer(text):
@@ -1090,7 +1098,7 @@ class AgentRunner:
                 _normalize_attrs(tool_name, attrs, body)
                 raw_matches.append((match.start(), match.end(), tool_name, attrs))
 
-        single_tag_pattern = re.compile(r'<tool:(\w+)(?:\s+([^>]*?))?\s*(/?)>', re.DOTALL | re.IGNORECASE)
+        single_tag_pattern = re.compile(rf'<tool:(\w+)(?:\s+({TOOL_ATTRS}))?\s*(/?)>', re.DOTALL | re.IGNORECASE)
         for match in single_tag_pattern.finditer(text):
             if _inside_inline_code(match.start()):
                 continue
@@ -1483,6 +1491,10 @@ class AgentRunner:
         # search...) got None and died on "NoneType has no attribute
         # resolve_path". The subagent window showed it twice in a row.
         ctx = ctx if ctx is not None else self.ctx
+
+        refused = self.guard(name, args or {}, ctx) if self.guard is not None else ""
+        if refused:
+            return {"success": False, "error": refused}
 
         mode = getattr(ctx, "mode", "auto")
         if mode == "plan" and name in ("write", "edit", "multi_edit", "command", "subagent", "spawn_subagent", "task"):
@@ -2602,7 +2614,7 @@ class AgentRunner:
     def strip_xml_tool_calls(self, text: str) -> str:
         if not text:
             return ""
-        clean = _truncate_hallucinated_turns(text)
+        clean = _truncate_hallucinated_turns(normalize_tool_tags(text))
         # Protect inline code mentions like `<tool:write>` from being stripped as real calls.
         inline_spans: List[str] = []
         def _stash_inline(m: re.Match) -> str:
@@ -2665,12 +2677,12 @@ class AgentRunner:
             flags=re.DOTALL | re.IGNORECASE,
         )
         clean = re.sub(
-            r'<tool:(\w+)(?:\s+[^>]*?)?\s*/?>.*?</(?:tool:)?(?:\1|tool)>',
+            rf'<tool:(\w+)(?:\s+{TOOL_ATTRS})?\s*/?>.*?</(?:tool:)?(?:\1|tool)>',
             '',
             clean,
             flags=re.DOTALL | re.IGNORECASE,
         )
-        clean = re.sub(r'<tool:\w+(?:\s+[^>]*?)?\s*/>', '', clean, flags=re.IGNORECASE)
+        clean = re.sub(rf'<tool:\w+(?:\s+{TOOL_ATTRS})?\s*/>', '', clean, flags=re.IGNORECASE)
         # A server-side subagent reports back as prose, not as an event: the
         # model writes `<subagent sessionID="..." state="completed">` into its
         # answer, and without this it was printed verbatim in the chat as if it

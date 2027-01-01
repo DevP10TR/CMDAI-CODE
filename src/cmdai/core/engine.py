@@ -1,3 +1,4 @@
+from .children import adopt as adopt_child
 import os
 import sys
 import threading
@@ -70,7 +71,7 @@ class SimpleGGUFLoader:
             except Exception:
                 self._stderr_file = None
 
-            self._proc = subprocess.Popen(
+            self._proc = adopt_child(subprocess.Popen(
                 [sys.executable, worker_script],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -78,7 +79,7 @@ class SimpleGGUFLoader:
                 text=True,
                 creationflags=flags,
                 env=env,
-            )
+            ))
             return True
         except Exception:
             return False

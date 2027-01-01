@@ -29,6 +29,7 @@ a queue. Writers take a lock only for the duration of a write, never
 across a read, so a slow server cannot block other callers.
 """
 
+from ..core.children import adopt as adopt_child
 import base64
 import json
 import os
@@ -353,7 +354,7 @@ class MCPServer:
         if self.cwd and os.path.isdir(self.cwd):
             kwargs["cwd"] = self.cwd
 
-        self.proc = subprocess.Popen([self.command, *self.args], **kwargs)
+        self.proc = adopt_child(subprocess.Popen([self.command, *self.args], **kwargs))
         for target, name in ((self._reader_stdout, "mcp-out"), (self._reader_stderr, "mcp-err")):
             thread = threading.Thread(target=target, daemon=True, name=name)
             thread.start()

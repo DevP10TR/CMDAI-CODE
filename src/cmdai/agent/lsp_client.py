@@ -1,3 +1,4 @@
+from ..core.children import adopt as adopt_child
 import atexit
 import json
 import os
@@ -9,6 +10,8 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+
+WRITE_TIMEOUT = 3.0
 
 _LSP_SERVERS: Dict[str, List[List[str]]] = {
     "python": [
@@ -120,14 +123,14 @@ class PersistentLSPClient:
             self.stop()
             try:
                 cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-                self._proc = subprocess.Popen(
+                self._proc = adopt_child(subprocess.Popen(
                     self.command,
                     cwd=self.workdir,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     creationflags=cflags,
-                )
+                ))
             except Exception:
                 self._proc = None
                 return False
@@ -176,17 +179,35 @@ class PersistentLSPClient:
             self._proc = None
 
     def _send_raw(self, payload: Dict[str, Any]) -> bool:
-        if not self._proc or not self._proc.stdin:
+        proc = self._proc
+        if not proc or not proc.stdin:
             return False
         body = json.dumps(payload).encode("utf-8")
         header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-        try:
-            with self._io_lock:
-                self._proc.stdin.write(header + body)
-                self._proc.stdin.flush()
-            return True
-        except Exception:
+        sent = threading.Event()
+        done = threading.Event()
+
+        def _write() -> None:
+            try:
+                with self._io_lock:
+                    proc.stdin.write(header + body)
+                    proc.stdin.flush()
+                sent.set()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        # A server that stops reading fills the pipe and the write never returns.
+        threading.Thread(target=_write, daemon=True).start()
+        if not done.wait(timeout=WRITE_TIMEOUT):
+            self._initialized = False
+            try:
+                proc.kill()
+            except Exception:
+                pass
             return False
+        return sent.is_set()
 
     def _notify(self, method: str, params: Any) -> None:
         msg: Dict[str, Any] = {"jsonrpc": "2.0", "method": method}

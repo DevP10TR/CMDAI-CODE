@@ -8,6 +8,7 @@ Tap Burst click events, JPEG frames, and JS console errors to both CLI and Web U
 
 from __future__ import annotations
 
+from ..core.children import adopt as adopt_child
 import asyncio
 import atexit
 import base64
@@ -346,12 +347,12 @@ class BrowserEngine:
             "about:blank",
         ]
         try:
-            self._proc = subprocess.Popen(
+            self._proc = adopt_child(subprocess.Popen(
                 args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=0x08000000 if os.name == "nt" else 0,
-            )
+            ))
         except Exception as exc:
             return f"Failed to launch headless browser: {exc}"
         port_file = os.path.join(self._profile_dir, "DevToolsActivePort")
